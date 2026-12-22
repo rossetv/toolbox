@@ -8,6 +8,7 @@
 import CoreGraphics
 import Foundation
 import PDFKit
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -434,8 +435,10 @@ struct HeavyEnv {
     }
 
     /// Waits until every quality of the first row has been measured, so that what a test reads
-    /// does not depend on which was measured first.
-    func waitForEveryEstimate() async throws {
+    /// does not depend on which was measured first. A finished row is priced only when asked for;
+    /// pass false where the pricing has to have begun by itself.
+    func waitForEveryEstimate(asking: Bool = true) async throws {
+        if asking { model.priceFinishedRows() }
         try await waitUntil(timeout: 5) {
             self.model.jobs.first.flatMap { self.model.analysis(for: $0) }?.estimates.count
                 == CompressPreset.allCases.count
@@ -473,4 +476,15 @@ struct HeavyEnv {
         try await waitUntil(timeout: 5) { !model.isRunning }
         return try XCTUnwrap(doneHeavyJob(model))
     }
+}
+
+/// A window that is never shown, which is enough for the view in it to appear and to react.
+@MainActor
+func offScreenWindow(_ view: some View) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: view)
+    window.contentView?.layoutSubtreeIfNeeded()
+    return window
 }

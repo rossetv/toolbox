@@ -84,9 +84,9 @@ struct CompressEstimator {
     ///   - mrcEligible: the row's `rebuildScan` override, defaulted to `true` where the user has
     ///     expressed no preference. Deliberately has NO default: the opt-out is only honest if every
     ///     call site states it.
-    ///   - keepsRebuilt: whether a rebuilt scan is delivered even when the other version is smaller.
+    ///   - keeps: the version of a scan delivered even when the other is smaller; nil for the smaller.
     ///   - onlyFirst: measure `first` and no other.
-    func analyse(_ input: URL, mrcEligible: Bool, keepsRebuilt: Bool,
+    func analyse(_ input: URL, mrcEligible: Bool, keeps: EngineVariant?,
                  first: CompressPreset, onlyFirst: Bool = false) -> AsyncStream<Analysis> {
         AsyncStream { continuation in
             let work = Task.detached(priority: .utility) {
@@ -101,7 +101,7 @@ struct CompressEstimator {
                     _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
-                                          keepsRebuilt: keepsRebuilt, first: first,
+                                          keeps: keeps, first: first,
                                           onlyFirst: onlyFirst) { continuation.yield($0) }
                         }
                     }
@@ -132,7 +132,7 @@ struct CompressEstimator {
 
     /// Reports after each preset. The engine is never started once the task is cancelled.
     private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
-                         keepsRebuilt: Bool, first: CompressPreset, onlyFirst: Bool,
+                         keeps: EngineVariant?, first: CompressPreset, onlyFirst: Bool,
                          report: (Analysis) -> Void) async {
         guard let engine else { return }
         let inputSize = Self.fileSize(input)
@@ -162,7 +162,7 @@ struct CompressEstimator {
                         mrcReport: nil) { _ in }
                 }
                 var delivered = outcome.finalBytes
-                if keepsRebuilt, let other = outcome.runnerUp, other.kind == .mrc { delivered = other.bytes }
+                if let keeps, let other = outcome.runnerUp, other.kind == keeps { delivered = other.bytes }
                 let ratio = Double(delivered) / Double(outcome.originalBytes)
                 let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
                 analysis.estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)

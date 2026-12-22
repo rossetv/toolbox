@@ -41,9 +41,10 @@ enum WindowSetup {
     /// current event is not a key press is cleared a turn later. Tab/arrow navigation arrives
     /// as `.keyDown` and survives, rings and all, per DESIGN.md §6.
     ///
-    /// Costs, taken deliberately: focus POSITION (never the rings) is lost on non-key paths,
-    /// so Tab restarts from the top after e.g. ⌘-Tab away and back; and a future text field
-    /// focused by mouse click would need an exemption here — today the main window has none.
+    /// Editable text is exempt: a click is how a person starts typing.
+    ///
+    /// Cost, taken deliberately: focus POSITION (never the rings) is lost on non-key paths,
+    /// so Tab restarts from the top after e.g. ⌘-Tab away and back.
     private static var responderObservation: NSKeyValueObservation?
     private static weak var observedWindow: NSWindow?
 
@@ -76,6 +77,7 @@ enum WindowSetup {
         DispatchQueue.main.async { window.makeFirstResponder(nil) }
         responderObservation = window.observe(\.firstResponder) { window, _ in
             guard let responder = window.firstResponder, responder !== window else { return }
+            if isEditableText(responder) { return }
             if NSApp.currentEvent?.type == .keyDown { return }
             // Deferred one turn: AppKit is mid-assignment when the observation fires, and a
             // synchronous clear can be overwritten by the very change it reacts to.
@@ -85,6 +87,13 @@ enum WindowSetup {
                 window.makeFirstResponder(nil)
             }
         }
+    }
+
+    /// A text field, or the field editor that does its typing. Selectable text is not editable.
+    private static func isEditableText(_ responder: NSResponder) -> Bool {
+        if let field = responder as? NSTextField { return field.isEditable }
+        guard let editor = responder as? NSText else { return false }
+        return editor.isFieldEditor && editor.isEditable
     }
 
     /// Shows a hidden or minimised window again. Leaves alone which app is in front.

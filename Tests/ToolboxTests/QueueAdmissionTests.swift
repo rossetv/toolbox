@@ -267,7 +267,7 @@ final class QueueAdmissionTests: XCTestCase {
         env.model.preset = .smallestSize
         env.model.compress()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
         func note() throws -> (text: String, colour: Color) {
             let now = try XCTUnwrap(env.model.jobs.first)
@@ -312,13 +312,13 @@ final class QueueAdmissionTests: XCTestCase {
 
     func testARowStillOffersItsVersionsAfterSwitchingPastAnEditedFile() async throws {
         let (env, job, _) = try await deliveredThenEdited()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
 
         await env.model.useVersion(.runnerUp, for: job)
 
         let now = try XCTUnwrap(env.model.jobs.first)
         let row = QueueRowsView.describe(job: now, model: env.model, state: .finished)
-        XCTAssertEqual(row.capsuleTitle, "2 versions")
+        XCTAssertEqual(row.capsuleTitle, "Balanced")
     }
 
     func testSwitchingToTheOriginalLeavesAnEditedFile() async throws {
@@ -411,14 +411,15 @@ final class QueueAdmissionTests: XCTestCase {
 
     // MARK: a read cancelled and resumed
 
-    private func readingEnv() throws -> (env: HeavyEnv, ocr: StubOCREngine) {
+    private func readingEnv(isUpdating: @escaping () -> Bool = { false }) throws
+        -> (env: HeavyEnv, ocr: StubOCREngine) {
         let ocr = StubOCREngine(document: RecognisedDocument(
             pageText: [0: [PositionedText(text: "HELLO",
                                           boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
             geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
             pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
         ocr.growthBytes = 10
-        let env = try HeavyEnv(ocrEngine: ocr)
+        let env = try HeavyEnv(ocrEngine: ocr, isUpdating: isUpdating)
         env.model.ocrOn = true
         return (env, ocr)
     }
@@ -671,7 +672,7 @@ final class QueueAdmissionTests: XCTestCase {
         let (env, ocr) = try readingEnv()
         ocr.throwOnAppendCall = 1
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         func row() throws -> QueueRowsView.RowDescriptor {
             let now = try XCTUnwrap(env.model.jobs.first)
             return QueueRowsView.describe(job: now, model: env.model, state: .finished)
@@ -691,7 +692,7 @@ final class QueueAdmissionTests: XCTestCase {
         let (env, ocr) = try readingEnv()
         ocr.throwOnAppendCall = 1
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         _ = try await addOne(env, try Fixtures.imagePDF())
 
         env.model.retryRead(job.id)
@@ -708,6 +709,38 @@ final class QueueAdmissionTests: XCTestCase {
 
         env.model.ocrOn = false
         XCTAssertEqual(meta(), "Not searchable", "nothing stopped it")
+    }
+
+    func testAReadLeftForStartNamesNoButtonWhileToolboxUpdates() async throws {
+        var updating = false
+        let (env, ocr) = try readingEnv(isUpdating: { updating })
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keeping: .mrc)
+        _ = try await addOne(env, try Fixtures.imagePDF())
+        env.model.retryRead(job.id)
+
+        updating = true
+
+        XCTAssertEqual(QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .ready).meta,
+                       "Will be read once Toolbox has updated")
+    }
+
+    func testTheButtonCountsTheReadsThatGoWithTheRedos() async throws {
+        let (env, ocr) = try readingEnv()
+        env.model.preset = .balanced
+        _ = try await env.runToDone()
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 2
+        let second = try await addOne(env, try Fixtures.imagePDF())
+        env.model.setOverride(RowOverride(preset: .smallestSize), for: second)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        env.model.preset = .smallestSize
+
+        XCTAssertEqual(env.model.armedCount, 1, "precondition")
+        XCTAssertEqual(QueueFooterView.startTitle(model: env.model), "Start 2")
     }
 
     func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
@@ -731,7 +764,7 @@ final class QueueAdmissionTests: XCTestCase {
     func testComingForwardSeesFilesThatHaveComeBack() async throws {
         let (env, _, job) = try await deliveredUnread()
         // A scan's question comes before anything else its row has to say.
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         let aside = env.input.appendingPathExtension("aside")
         try FileManager.default.moveItem(at: env.input, to: aside)
         XCTAssertEqual(env.model.settled.nextStep, .showInFinder)
@@ -1543,26 +1576,6 @@ final class QueueAdmissionTests: XCTestCase {
 
         XCTAssertEqual(model.inspections[id]?.problem, .missing)
         XCTAssertEqual(model.inspections[id]?.metaLine, "Moved or renamed since you added it")
-    }
-
-    // MARK: the arming exclusion (spec §7's "Choose which files…")
-
-    func testArmedExclusionRemovesTheRowFromTheArmedSet() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        let job = try await env.runToDone()
-        model.preset = .smallestSize
-        XCTAssertEqual(model.armedCount, 1)
-
-        model.setArmedExclusion(true, for: job.id)
-
-        XCTAssertTrue(model.armedExclusions.contains(job.id))
-        XCTAssertEqual(model.recompressState(for: try XCTUnwrap(model.jobs.first)), .none)
-        XCTAssertEqual(model.armedCount, 0, "an excluded row is not re-run")
-
-        model.setArmedExclusion(false, for: job.id)
-        XCTAssertEqual(model.armedCount, 1)
     }
 
     // MARK: the mid-run reservation switch (the ledger surface F5a's rescue drives)

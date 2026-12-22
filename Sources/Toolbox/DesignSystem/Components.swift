@@ -14,7 +14,7 @@ import SwiftUI
 /// Both this file and `QueueComponents.swift` are presentation-only: neither depends on
 /// `ToolJob`/`CompressPreset`/view-model state. The real split is size: the app's small, generic
 /// controls (buttons, thumbnails, section labels) live here; the larger, queue-specific rows and
-/// cards (`QueueRow`, `VerbChip`, `OptionCard`, etc.) live in `QueueComponents.swift`. Consumed by
+/// cards (`QueueRow`, `VerbChip`, `RadioRow`, etc.) live in `QueueComponents.swift`. Consumed by
 /// the unified queue's views (`QueueComponents.swift`, `Queue/*`) and the app chrome (`App/*`).
 
 // MARK: - Hover tracking
@@ -281,19 +281,13 @@ struct SecondaryButton: View {
 struct PDFThumbnail: View {
     let url: URL?
     var width: CGFloat = 30
-    /// Suppresses the red "PDF" label band, leaving a bare page render — `QueueComponents`'
-    /// `VariantCard` (the scan-choice page-preview panel) wants the page itself with no
-    /// file-type badge competing with it.
-    var plain: Bool = false
-
     @State private var preview: NSImage?
     @State private var loadedURL: URL?
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
     /// A fifth of the card. Deep enough to hold the label comfortably, shallow enough that the
     /// thumbnail still reads as a page with a footer rather than a label with a picture above it.
-    /// Zero in `plain` mode — there is no label band to reserve space for.
-    private var bandHeight: CGFloat { plain ? 0 : (height * 0.21).rounded() }
+    private var bandHeight: CGFloat { (height * 0.21).rounded() }
     private let radius: CGFloat = 4.5
 
     var body: some View {
@@ -301,14 +295,12 @@ struct PDFThumbnail: View {
             page
             // Flush to the card's edges and centred by its own frame, so the label sits in the
             // base of the document rather than floating under it.
-            if !plain {
-                Text("PDF")
-                    .font(.system(size: 6, weight: .heavy))
-                    .kerning(0.35)
-                    .foregroundStyle(.white)
-                    .frame(width: width, height: bandHeight)
-                    .background(Theme.Colors.documentBadge)
-            }
+            Text("PDF")
+                .font(.system(size: 6, weight: .heavy))
+                .kerning(0.35)
+                .foregroundStyle(.white)
+                .frame(width: width, height: bandHeight)
+                .background(Theme.Colors.documentBadge)
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
@@ -562,8 +554,8 @@ private struct ParallaxStageModifier: ViewModifier {
 ///
 /// Depth rather than registration order ALONE, which was the first shape of this: order only
 /// matches nesting while every presentation opens inside the one below it, and this app can break
-/// that — a consent sheet arrives mid-run (`QueueView`'s `pendingConsents` observer) while a
-/// versions popover is open, registering *after* the popover it sits behind. Apple documents
+/// that — the compare and change-quality screens register their own Escape in front of the one the
+/// presenter registers around them. Apple documents
 /// `onAppear`/`onDisappear` timing as "depends on the specific view type", so leaning on order for
 /// correctness would have been the same class of guess as the window check.
 ///

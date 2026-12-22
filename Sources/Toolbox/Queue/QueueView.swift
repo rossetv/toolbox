@@ -28,9 +28,9 @@ enum QueueScreenState: Equatable {
 
 /// The main window's single content view (handoff: "the window is one thing"). Hosts every
 /// screen the design specifies as one state machine over `QueueViewModel` + `HistoryStore`, and
-/// constructs the sheets it presents directly — `ChangeQualitySheet`, `ScanConsentSheet`,
+/// constructs what it presents over itself directly — `ChangeQualityView`, `CompareView`,
 /// `RecentBatchesSheet`, `AboutView` — since all of them live in this module. `QualityPopover`,
-/// `OCRPopover`, `PerFileSettingsPopover`, `VersionsPopoverContent` are constructed by
+/// `OCRPopover`, `PerFileSettingsPopover` are constructed by
 /// `QueueHeaderView`/`QueueRowsView` themselves, each with exactly one caller. `showAbout` is the
 /// one genuinely externally-owned piece of state — `QueueView` presents the About sheet off it,
 /// the `⋯` menu's "About Toolbox" item and `ToolboxApp`'s app-menu command both toggle the SAME
@@ -134,15 +134,14 @@ struct QueueView: View {
         // One optional enum drives it — NOT four booleans, which is a known SwiftUI failure mode
         // when stacked as `.sheet(isPresented:)` modifiers. `.id(sheet.id)` is load-bearing and
         // carries over from the `.sheet(item:)` this replaces: it forces a clean teardown+rebuild
-        // on every id change, including consent → consent (spec §7's multi-scan case), which a
-        // bare `if let` would not — SwiftUI would reuse the view and its `@State` across two
-        // different rows' consents.
+        // on every id change, including one file's comparison → another's, which a bare `if let`
+        // would not — SwiftUI would reuse the view and its `@State` across two different rows.
         // The dim and the fade belong to the container, which stays while one sheet replaces
         // another: only the card inside changes, the old one leaving at once.
         .overlay {
             if let sheet = activeSheet {
                 ZStack {
-                    Color.black.opacity(0.22).ignoresSafeArea()
+                    if !sheet.fillsWindow { Color.black.opacity(0.22).ignoresSafeArea() }
                     sheetContent(sheet)
                         .id(sheet.id)
                         .transition(.identity)
@@ -151,13 +150,6 @@ struct QueueView: View {
             }
         }
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: activeSheet)
-        // A question the person escapes is not put again by itself: its row offers it.
-        .onChange(of: model.pendingConsents) { old, new in
-            var open: ToolJob.ID?
-            if case .consent(let id) = activeSheet { open = id }
-            let asked = Self.question(open: open, before: old, after: new)
-            if asked != open { activeSheet = asked.map(QueueSheet.consent) }
-        }
         // Bridges the externally-owned `showAbout` binding (shared with `ToolboxApp`'s app-menu
         // command) onto the single sheet surface, both directions. Each branch only writes when the
         // value would actually change, so the two handlers below settle in one hop and never ping-pong.
@@ -189,30 +181,19 @@ struct QueueView: View {
         }
     }
 
-    /// One presented sheet, plus the Escape path a system sheet used to give for free — including
-    /// the consent sheet, which spec §7 explicitly allows to be escaped without resolving.
+    /// One presented sheet, plus the Escape path a system sheet used to give for free.
     @ViewBuilder
     private func sheetContent(_ sheet: QueueSheet) -> some View {
         let close = { activeSheet = nil }
         Group {
             switch sheet {
-            case .changeQuality: ChangeQualitySheet(model: model, onClose: close)
+            case .changeQuality: ChangeQualityView(model: model, onClose: close)
             case .recentBatches: RecentBatchesSheet(history: history, onClose: close)
             case .about: AboutView(onClose: close)
-            case .consent(let id): ScanConsentSheet(model: model, jobID: id)
+            case .compare(let id): CompareView(model: model, jobID: id, onClose: close)
             }
         }
         .escapeToDismiss(depth: .sheet, close)
-    }
-
-    /// The scan question to have on screen once the waiting ones have changed: the open one until
-    /// it is answered, else a newly added first one, or the next when the first was just answered.
-    static func question(open: ToolJob.ID?, before: [ToolJob.ID], after: [ToolJob.ID]) -> ToolJob.ID? {
-        if let open, after.contains(open) { return open }
-        guard let first = after.first else { return nil }
-        if !before.contains(first) { return first }
-        // One moved up by a removal was escaped before, and is not put again by itself.
-        return open != nil && open == before.first ? first : nil
     }
 
     /// Screens 03/05/06/10 — header, rows, footer. One property rather than an inline `else`
@@ -233,8 +214,13 @@ struct QueueView: View {
             .background(Theme.Colors.surface)
             .zIndex(1)
             Divider().zIndex(1)
+            if !model.waitingScans.isEmpty {
+                ScanBanner(count: model.waitingScans.count) {
+                    if let first = model.waitingScans.first { activeSheet = .compare(first) }
+                }
+            }
             QueueRowsView(model: model, state: screenState,
-                          onChoose: { activeSheet = .consent($0) }, onAtTop: { isListAtTop = $0 })
+                          onCompare: { activeSheet = .compare($0) }, onAtTop: { isListAtTop = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
             Divider()
@@ -255,7 +241,7 @@ struct QueueView: View {
     /// The one deliberate exception to "drop works everywhere": while `FilePicker`'s Choose
     /// Files/Choose Folder panel is up. That panel is a synchronous, blocking `NSOpenPanel.runModal()`
     /// call (`FilePicker.swift`) — a drop accepted underneath it mutates the queue while the modal
-    /// session is still live and left the panel (and any consent sheet it triggers) unable to
+    /// session is still live and left the panel unable to
     /// dismiss, Escape/Cancel dead, reproduced live. `NSApp.modalWindow` is non-nil for exactly the
     /// duration of that `runModal()` call, so it's read as the default here — overridable so the
     /// gate itself (`shouldAcceptDrop`) is testable without a real panel on screen.
@@ -270,7 +256,7 @@ struct QueueView: View {
     /// Pure gate backing `acceptDrop`: refuse while a modal panel (`FilePicker`) is presented, since
     /// it — not the drop target underneath — is the active affordance. An in-window sheet counts as
     /// well and must be passed explicitly: `NSApp.modalWindow` is nil for one by construction (no
-    /// modal session exists), and a sheet like Change quality snapshots the queue when it opens —
+    /// modal session exists), and a screen like Change quality snapshots the queue when it opens —
     /// a drop landing underneath it would leave that snapshot describing a queue that has moved.
     static func shouldAcceptDrop(modalWindowPresented: Bool, sheetPresented: Bool) -> Bool {
         !modalWindowPresented && !sheetPresented
@@ -386,21 +372,29 @@ extension AnyTransition {
     private static let swapExit = 0.08
 }
 
-/// The single presentation surface for every sheet `QueueView` owns — see the doc comment on the
+/// The single presentation surface for every sheet and full-window screen `QueueView` owns — see the doc comment on the
 /// `.overlay` that presents it for why this replaces four separately-toggled
 /// `.sheet(isPresented:)` modifiers.
 private enum QueueSheet: Identifiable, Equatable {
     case changeQuality
     case recentBatches
     case about
-    case consent(ToolJob.ID)
+    case compare(ToolJob.ID)
+
+    /// Covers the whole window itself, where the others are cards over a dim.
+    var fillsWindow: Bool {
+        switch self {
+        case .changeQuality, .compare: return true
+        case .recentBatches, .about: return false
+        }
+    }
 
     var id: String {
         switch self {
         case .changeQuality: return "changeQuality"
         case .recentBatches: return "recentBatches"
         case .about: return "about"
-        case .consent(let jobID): return "consent-\(jobID)"
+        case .compare(let jobID): return "compare-\(jobID)"
         }
     }
 }

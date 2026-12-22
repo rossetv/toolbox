@@ -79,10 +79,10 @@ final class QueueRowSpeechTests: XCTestCase {
                        "Working, 90 percent, 1 second left")
     }
 
-    func testARowSaysHowManyVersionsItHas() {
-        let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "3 versions")
+    func testARowSaysWhichVersionIsInUse() {
+        let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "Sharp text")
         XCTAssertEqual(QueueRowsView.speech(for: row, hasResult: true).value,
-                       "1 megabyte, Needs attention, 3 versions")
+                       "1 megabyte, Needs attention, Sharp text")
     }
 
     func testRowsWithoutAMarkSayTheirOwnState() {
@@ -90,7 +90,13 @@ final class QueueRowSpeechTests: XCTestCase {
         stopped.spokenState = "Not started"
 
         XCTAssertEqual(QueueRowsView.speech(for: stopped, hasResult: false).value, "4 megabytes, Not started")
-        XCTAssertEqual(speech(.question(action("Choose…"))).value, "Has a question")
+    }
+
+    func testAScanToChooseForSaysBothSizesAndThatItNeedsAChoice() {
+        let asking = speech(.question(action("Compare…"), current: "4 MB", target: "1 MB"), hasResult: true)
+
+        XCTAssertEqual(asking.value, "4 megabytes, 1 megabyte after, Needs a choice")
+        XCTAssertEqual(asking.actions.map(\.title), ["Compare…"])
     }
 
     func testSkippedRowNoLongerNeedsAttention() {

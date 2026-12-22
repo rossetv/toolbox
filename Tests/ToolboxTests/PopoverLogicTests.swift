@@ -104,6 +104,7 @@ final class PopoverLogicTests: XCTestCase {
         let env = try HeavyEnv()
         _ = try await env.runToDone()
         try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        env.model.priceFinishedRows()
         try await waitUntil(timeout: 30) {
             env.model.jobs.allSatisfy { env.model.analysis(for: $0)?.isFinal == true }
         }
@@ -220,96 +221,29 @@ final class PopoverLogicTests: XCTestCase {
             PerFileSettingsPopover.rebuildToggleDomain(contentType: .scanColour, preset: .smallestSize), .enabled)
     }
 
-    // MARK: VersionsPopoverContent
+    // MARK: the quality popover's prices
 
-    /// Spec §6.4's honest-label requirement, composed exactly (Global Constraints' recorded
-    /// divergence, owner P-B): the fixed subtitle drops its terminal full stop and appends the
-    /// claim; no OCR claim leaves the design copy untouched, stop and all.
-    func testComposedSubtitleAppendsSearchableClaim() {
-        XCTAssertEqual(
-            VersionsPopoverContent.composedSubtitle(
-                base: "Never modified, still in its folder.", searchable: true),
-            "Never modified, still in its folder · Searchable")
-    }
+    func testTheQualityPopoverPricesFinishedFilesOnlyWhileItIsOpen() async throws {
+        // Samples that never finish, so a price asked for stays visibly on its way.
+        let samples = StubCompressEngine(outcome: .compressed(before: 100, after: 50),
+                                         shippedBytes: 50, runnerUpBytes: 0)
+        let gate = Gate()
+        samples.gate = gate
+        addTeardownBlock { await gate.open() }
+        let env = try HeavyEnv(sampleEngine: samples)
+        let job = try await env.runToDone()
+        XCTAssertFalse(env.model.isPricing(job.id), "precondition: nothing is priced unasked")
 
-    func testComposedSubtitleAppendsNotSearchableClaim() {
-        XCTAssertEqual(
-            VersionsPopoverContent.composedSubtitle(
-                base: "Never modified, still in its folder.", searchable: false),
-            "Never modified, still in its folder · Not searchable")
-    }
+        let window = offScreenWindow(QualityPopover(model: env.model))
+        try await waitUntil(timeout: 5) { env.model.isPricing(job.id) }
+        window.contentView = nil
 
-    func testComposedSubtitleLeavesDesignCopyUntouchedWhenOCRNeverRan() {
-        XCTAssertEqual(
-            VersionsPopoverContent.composedSubtitle(
-                base: "Never modified, still in its folder.", searchable: nil),
-            "Never modified, still in its folder.")
-    }
-
-    /// The card-title/description mapping stays honest even for `.original`, which
-    /// `surfaceConsent` never actually pairs into this popover today — a defensive test of the
-    /// pure function, not a reachable runtime state.
-    func testCardCopyHandlesOriginalKindHonestly() {
-        XCTAssertEqual(VersionsPopoverContent.cardTitle(bytes: 1_000_000, variant: .original),
-                       "Original · 1 MB")
-        XCTAssertFalse(VersionsPopoverContent.cardDescription(variant: .original, isShipped: false).isEmpty)
-        XCTAssertTrue(VersionsPopoverContent.cardDescription(variant: .original, isShipped: true)
-            .hasPrefix("In use."))
+        try await waitUntil(timeout: 5) { !env.model.isPricing(job.id) }
     }
 
     private func fileVersion(_ bytes: Int, variant: EngineVariant = .plain) -> FileVersion {
         FileVersion(url: URL(fileURLWithPath: "/tmp/\(UUID().uuidString).pdf"),
                    bytes: bytes, preset: .balanced, variant: variant)
-    }
-
-    /// Three highlight cases plus the disabled state (plan step 2's `testCompareVersionsPairSelection`).
-    func testCompareVersionsPairSelection() {
-        let shipped = fileVersion(100, variant: .mrc)
-        let runnerUp = fileVersion(200, variant: .plain)
-        let original = fileVersion(400, variant: .original)
-        let cards: [(key: VersionCardKey, version: FileVersion)] = [
-            (.shipped, shipped), (.runnerUp, runnerUp), (.originalReference, original),
-        ]
-
-        // No highlight yet: in-use + first parked.
-        XCTAssertEqual(VersionsPopoverContent.compareVersionsPair(cards: cards, highlighted: nil)?.0,
-                       shipped.url)
-        XCTAssertEqual(VersionsPopoverContent.compareVersionsPair(cards: cards, highlighted: nil)?.1,
-                       runnerUp.url)
-
-        // The in-use row itself highlighted: same fallback, never "compare a file with itself".
-        let selfHighlight = VersionsPopoverContent.compareVersionsPair(cards: cards, highlighted: .shipped)
-        XCTAssertEqual(selfHighlight?.0, shipped.url)
-        XCTAssertEqual(selfHighlight?.1, runnerUp.url)
-
-        // A specific parked row highlighted: pairs with THAT row, not the first one.
-        let originalHighlight = VersionsPopoverContent.compareVersionsPair(cards: cards, highlighted: .originalReference)
-        XCTAssertEqual(originalHighlight?.0, shipped.url)
-        XCTAssertEqual(originalHighlight?.1, original.url)
-
-        // Disabled: only one file on this row at all.
-        XCTAssertNil(VersionsPopoverContent.compareVersionsPair(
-            cards: [(.shipped, shipped)], highlighted: nil))
-    }
-
-    func testAVersionMadeFromAnOlderOriginalSaysSoWhateverItIs() throws {
-        let original = try Fixtures.uniqueURL("lease.pdf")
-        try Data("first".utf8).write(to: original)
-        let source = FileStamp(original)
-        var row = RowVersions(originalBytes: 5, lastAttemptPreset: .balanced)
-        row.originalURL = original
-        let versions = [EngineVariant.mrc, .plain, .original].map {
-            FileVersion(url: original, bytes: 1, preset: .balanced, variant: $0, source: source)
-        }
-        XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, versions[2], of: row),
-                       "Never modified, still in its folder.")
-
-        try Data("edited since".utf8).write(to: original)
-
-        for version in versions {
-            XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, version, of: row),
-                           "Made from the original before it changed.", "\(version.variant)")
-        }
     }
 
     // MARK: VersionPreview
@@ -324,11 +258,12 @@ final class PopoverLogicTests: XCTestCase {
         let original = folder.appendingPathComponent("lease.pdf")
 
         for key in [VersionCardKey.runnerUp, .previous] {
-            let opened = try await VersionPreview.url(for: key, version: version, of: original)
+            let opened = try await VersionPreview.url(for: key, version: version, named: "Sharp text",
+                                                      of: original)
             defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
 
             XCTAssertNotEqual(opened.path, slot.path)
-            XCTAssertEqual(opened.lastPathComponent, "lease (Rebuilt).pdf")
+            XCTAssertEqual(opened.lastPathComponent, "lease (Sharp text).pdf")
             XCTAssertEqual(try Data(contentsOf: opened), Data("parked".utf8))
             XCTAssertFalse(FileManager.default.isWritableFile(atPath: opened.path))
         }
@@ -346,7 +281,8 @@ final class PopoverLogicTests: XCTestCase {
         }
         let version = FileVersion(url: slot, bytes: 6, preset: .balanced, variant: .original)
 
-        let opened = try await VersionPreview.url(for: .previous, version: version, of: slot)
+        let opened = try await VersionPreview.url(for: .previous, version: version, named: "Original",
+                                                  of: slot)
         defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
 
         XCTAssertFalse(FileManager.default.isLocked(opened), "a locked copy could never be removed")
@@ -355,7 +291,8 @@ final class PopoverLogicTests: XCTestCase {
     func testTheDeliveredFileAndTheOriginalOpenAsTheyAre() async throws {
         for key in [VersionCardKey.shipped, .originalReference] {
             let version = fileVersion(100)
-            let opened = try await VersionPreview.url(for: key, version: version, of: version.url)
+            let opened = try await VersionPreview.url(for: key, version: version, named: "Original",
+                                                      of: version.url)
             XCTAssertEqual(opened, version.url)
         }
     }
@@ -373,250 +310,31 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(env.model.versions(for: job), before)
     }
 
-    // MARK: ChangeQualitySheet
+    // MARK: the two ways a scan came out
 
-    /// An OCR-only row (compress verb off, so `outcome.compress == nil`) has nothing this sheet
-    /// can price or re-run, regardless of whether a `VersionStore` entry exists for it (spec
-    /// §6.5) — matches `recompressState`'s own `case nil, .skipped: return .none` arming rule.
-    func testChangeQualityEligibilityExcludesOCROnlyRow() {
-        XCTAssertFalse(ChangeQualitySheet.isEligible(compress: nil, hasVersionsRecorded: true),
-                       "an OCR-only row must not be eligible even though it has a VersionStore entry")
-        XCTAssertFalse(ChangeQualitySheet.isEligible(compress: nil, hasVersionsRecorded: false))
-    }
-
-    /// A rescued row (compress `.skipped`) is likewise ineligible.
-    func testChangeQualityEligibilityExcludesSkippedRow() {
-        XCTAssertFalse(ChangeQualitySheet.isEligible(compress: .skipped(problem: .compressFailed),
-                                                      hasVersionsRecorded: false))
-    }
-
-    /// A `.compressed` or `.noGain` row stays eligible as long as a `VersionStore` entry exists —
-    /// `.noGain` has no `shipped` version either, but it can still be re-run at a new preset.
-    func testChangeQualityEligibilityIncludesCompressedAndNoGainRows() {
-        XCTAssertTrue(ChangeQualitySheet.isEligible(compress: .compressed(before: 100, after: 50),
-                                                     hasVersionsRecorded: true))
-        XCTAssertTrue(ChangeQualitySheet.isEligible(compress: .noGain(bytes: 100), hasVersionsRecorded: true))
-    }
-
-    /// A rescue with no `VersionStore` entry at all (nothing to price/re-run from) stays
-    /// ineligible even if it somehow reported a compress outcome.
-    func testChangeQualityEligibilityRequiresVersionsRecorded() {
-        XCTAssertFalse(ChangeQualitySheet.isEligible(compress: .compressed(before: 100, after: 50),
-                                                      hasVersionsRecorded: false))
-    }
-
-    private func rowSummary(currentBytes: Int, ownPreset: CompressPreset,
-                            predictions: [CompressPreset: Int] = [:],
-                            isExcluded: Bool = false,
-                            futileAt: Set<CompressPreset> = []) -> ChangeQualitySheet.RowSummary {
-        ChangeQualitySheet.RowSummary(currentBytes: currentBytes, ownPreset: ownPreset,
-                                      prediction: { predictions[$0] }, isExcluded: isExcluded,
-                                      isFutile: { futileAt.contains($0) })
-    }
-
-    /// The render's own numbers (screen 08): current total 10.4 MB (Balanced), Smallest predicts
-    /// 6.2 MB, High quality predicts 23.0 MB.
-    func testChangeQualityTotalsMatchRenderFigures() {
-        let mb = 1_000_000
-        let rows = [
-            rowSummary(currentBytes: Int(4.1 * Double(mb)), ownPreset: .balanced,
-                      predictions: [.smallestSize: Int(2.4 * Double(mb)), .maximumQuality: Int(8.9 * Double(mb))]),
-            rowSummary(currentBytes: Int(6.1 * Double(mb)), ownPreset: .balanced,
-                      predictions: [.smallestSize: Int(3.6 * Double(mb)), .maximumQuality: Int(13.9 * Double(mb))]),
-            rowSummary(currentBytes: 184_000, ownPreset: .balanced,
-                      predictions: [.smallestSize: 184_000, .maximumQuality: 184_000]),
-        ]
-        XCTAssertEqual(ChangeQualitySheet.total(rows, at: nil), rows.reduce(0) { $0 + $1.currentBytes })
-        XCTAssertEqual(ChangeQualitySheet.total(rows, at: .balanced), rows.reduce(0) { $0 + $1.currentBytes })
-    }
-
-    /// A row already at the candidate preset contributes its EXACT current bytes, never a
-    /// recomputed (and potentially drifted) estimate.
-    func testChangeQualityTotalUsesActualBytesWhenAlreadyAtCandidate() {
-        let rows = [rowSummary(currentBytes: 1000, ownPreset: .balanced, predictions: [.balanced: 999])]
-        XCTAssertEqual(ChangeQualitySheet.total(rows, at: .balanced), 1000)
-    }
-
-    /// An excluded row ("Choose which files…") never moves, regardless of candidate.
-    func testChangeQualityTotalSkipsExcludedRows() {
-        let rows = [rowSummary(currentBytes: 1000, ownPreset: .balanced,
-                              predictions: [.smallestSize: 400], isExcluded: true)]
-        XCTAssertEqual(ChangeQualitySheet.total(rows, at: .smallestSize), 1000)
-    }
-
-    /// A row already proven futile at the candidate preset (came back with no saving there) must
-    /// price the SAME as the per-row list's own "nothing to change" reading — its exact current
-    /// bytes, never a re-predicted (possibly smaller) estimate the row already disproved.
-    func testChangeQualityTotalUsesActualBytesForAFutileCandidate() {
-        let rows = [rowSummary(currentBytes: 1000, ownPreset: .balanced,
-                              predictions: [.smallestSize: 400], futileAt: [.smallestSize])]
-        XCTAssertEqual(ChangeQualitySheet.total(rows, at: .smallestSize), 1000)
-    }
-
-    func testChangeQualityDeltaCurrentPresetReadsWhatYouHave() {
-        let delta = ChangeQualitySheet.delta(current: 1000, candidate: 1000, presetIsMaximumQuality: false)
-        XCTAssertEqual(delta.text, "what you have")
-        XCTAssertEqual(delta.tone, .muted)
-    }
-
-    func testChangeQualityDeltaSmallerReadsGreenLess() {
-        let delta = ChangeQualitySheet.delta(current: 1000, candidate: 600, presetIsMaximumQuality: false)
-        XCTAssertTrue(delta.text.hasSuffix("less"))
-        XCTAssertEqual(delta.tone, .success)
-    }
-
-    /// Maximum quality's larger total always reads its aspirational tagline, never a raw delta —
-    /// it is the one preset in this trio nobody picks to save space.
-    func testChangeQualityDeltaMaximumQualityReadsForPrinting() {
-        let delta = ChangeQualitySheet.delta(current: 1000, candidate: 2300, presetIsMaximumQuality: true)
-        XCTAssertEqual(delta.text, "for printing")
-        XCTAssertEqual(delta.tone, .plain)
-    }
-
-    func testChangeQualityDeltaLargerNonMaximumReadsMore() {
-        let delta = ChangeQualitySheet.delta(current: 1000, candidate: 1300, presetIsMaximumQuality: false)
-        XCTAssertTrue(delta.text.hasSuffix("more"))
-        XCTAssertEqual(delta.tone, .plain)
-    }
-
-    // MARK: ChangeQualitySheet mechanism lines
-
-    func testMechanismLineArmedWithMeasuredDuration() {
-        let line = ChangeQualitySheet.mechanismLine(state: .armed(.maximumQuality), preset: .maximumQuality,
-                                                    measuredRate: 0.5, pageCount: 50)
-        XCTAssertEqual(line, "Redone from the original at 300 DPI · about 25 seconds")
-    }
-
-    /// Duration source, pinned (spec §6.7 honest-progress rule): no measured rate → the
-    /// mechanism line, never a fabricated duration.
-    func testMechanismLineArmedWithoutMeasuredRateOmitsDuration() {
-        let line = ChangeQualitySheet.mechanismLine(state: .armed(.balanced), preset: .balanced,
-                                                    measuredRate: nil, pageCount: 50)
-        XCTAssertEqual(line, "Redone from the original at 150 DPI")
-    }
-
-    func testMechanismLineInstantSwitch() {
-        let line = ChangeQualitySheet.mechanismLine(state: .instantSwitch(.balanced), preset: .balanced,
-                                                    measuredRate: nil, pageCount: nil)
-        XCTAssertEqual(line, "Already on disk — swapped in immediately")
-    }
-
-    func testMechanismLineNoneAndFutileReadAlreadyOptimised() {
-        XCTAssertEqual(ChangeQualitySheet.mechanismLine(state: .none, preset: .balanced,
-                                                        measuredRate: nil, pageCount: nil),
-                      "Already optimised — nothing to change")
-        XCTAssertEqual(ChangeQualitySheet.mechanismLine(state: .futile(.balanced), preset: .balanced,
-                                                        measuredRate: nil, pageCount: nil),
-                      "Already optimised — nothing to change")
-    }
-
-    /// An excluded row ("Choose which files…" unticked it) is a different condition from a
-    /// genuinely futile row — it must read "Not included", never borrow the futile caption.
-    func testMechanismLineExcludedRowReadsNotIncludedRegardlessOfState() {
-        XCTAssertEqual(ChangeQualitySheet.mechanismLine(state: .none, preset: .balanced,
-                                                        measuredRate: nil, pageCount: nil, isExcluded: true),
-                      "Not included")
-        XCTAssertEqual(ChangeQualitySheet.mechanismLine(state: .armed(.balanced), preset: .balanced,
-                                                        measuredRate: nil, pageCount: nil, isExcluded: true),
-                      "Not included")
-    }
-
-    // MARK: ChangeQualitySheet size pinning / CTA gating (render 08 nothing-to-change rows)
-
-    func testRowIsUnchangedForNoneAndFutileOnly() {
-        XCTAssertTrue(ChangeQualitySheet.rowIsUnchanged(.none))
-        XCTAssertTrue(ChangeQualitySheet.rowIsUnchanged(.futile(.balanced)))
-        XCTAssertFalse(ChangeQualitySheet.rowIsUnchanged(.armed(.balanced)))
-        XCTAssertFalse(ChangeQualitySheet.rowIsUnchanged(.instantSwitch(.balanced)))
-    }
-
-    /// The bug this fixes: a "nothing to change" row must never show a changed projection,
-    /// even when a stale/different estimator prediction is available.
-    func testRowTargetBytesPinsToCurrentWhenUnchanged() {
-        XCTAssertEqual(ChangeQualitySheet.rowTargetBytes(state: .none, currentBytes: 66_000, prediction: 83_000),
-                      66_000)
-        XCTAssertEqual(ChangeQualitySheet.rowTargetBytes(state: .futile(.balanced), currentBytes: 184_000,
-                                                         prediction: 200_000), 184_000)
-    }
-
-    func testRowTargetBytesUsesPredictionWhenChanged() {
-        XCTAssertEqual(ChangeQualitySheet.rowTargetBytes(state: .armed(.balanced), currentBytes: 66_000,
-                                                         prediction: 83_000), 83_000)
-        // No confident estimate: falls back to current bytes, same as the footer's `total`.
-        XCTAssertEqual(ChangeQualitySheet.rowTargetBytes(state: .armed(.balanced), currentBytes: 66_000,
-                                                         prediction: nil), 66_000)
-    }
-
-    func testCanSwitchFalseWhenEveryRowIsUnchanged() {
-        XCTAssertFalse(ChangeQualitySheet.canSwitch([.none, .futile(.balanced), .none]))
-    }
-
-    func testCanSwitchTrueWhenAnyRowWouldChange() {
-        XCTAssertTrue(ChangeQualitySheet.canSwitch([.none, .armed(.smallestSize), .futile(.balanced)]))
-    }
-
-    // MARK: ScanConsentSheet
-
-    func testScanConsentResolvedPairFindsMRCAndPlainEitherOrder() {
+    func testAScanPairIsFoundWhicheverWayIsInUse() {
         let mrc = fileVersion(410_000, variant: .mrc)
         let plain = fileVersion(680_000, variant: .plain)
+        for (shipped, runnerUp) in [(mrc, plain), (plain, mrc)] {
+            let row = RowVersions(originalBytes: 1_870_000, lastAttemptPreset: .balanced,
+                                  shipped: shipped, runnerUp: runnerUp, previous: nil)
 
-        // MRC shipped, plain parked as runner-up.
-        var row = RowVersions(originalBytes: 1_870_000, lastAttemptPreset: .balanced,
-                              shipped: mrc, runnerUp: plain, previous: nil)
-        var resolved = ScanConsentSheet.resolvedPair(row: row)
-        XCTAssertEqual(resolved?.mrc.url, mrc.url)
-        XCTAssertEqual(resolved?.plain.url, plain.url)
-        XCTAssertEqual(resolved?.shipped.url, mrc.url)
-
-        // Plain shipped, MRC parked — the R7-reversal case (spec §5): still resolves, in the
-        // other order.
-        row = RowVersions(originalBytes: 1_870_000, lastAttemptPreset: .balanced,
-                          shipped: plain, runnerUp: mrc, previous: nil)
-        resolved = ScanConsentSheet.resolvedPair(row: row)
-        XCTAssertEqual(resolved?.mrc.url, mrc.url)
-        XCTAssertEqual(resolved?.plain.url, plain.url)
-        XCTAssertEqual(resolved?.shipped.url, plain.url)
+            XCTAssertEqual(row.scanPair?.sharp.url, mrc.url)
+            XCTAssertEqual(row.scanPair?.paper.url, plain.url)
+            XCTAssertEqual(row.scanPair?.shipped.url, shipped.url)
+        }
     }
 
-    /// A withdrawn/mismatched pair — no runner-up, or a runner-up that isn't the {.mrc,.plain}
-    /// shape — must not render a stale sheet.
-    func testScanConsentResolvedPairNilWhenPairWithdrawn() {
-        XCTAssertNil(ScanConsentSheet.resolvedPair(row: nil))
-
+    func testAFileWithoutBothWaysIsNotAScanPair() {
         let noRunnerUp = RowVersions(originalBytes: 1000, lastAttemptPreset: .balanced,
                                      shipped: fileVersion(400, variant: .mrc), runnerUp: nil, previous: nil)
-        XCTAssertNil(ScanConsentSheet.resolvedPair(row: noRunnerUp))
+        XCTAssertNil(noRunnerUp.scanPair)
 
-        // Original-park pair (gs bloated, §6.3/§6.4) is not a rebuild-choice pair.
+        // The original set beside a version is no second way.
         let originalPark = RowVersions(originalBytes: 1000, lastAttemptPreset: .balanced,
                                        shipped: fileVersion(400, variant: .mrc),
                                        runnerUp: fileVersion(1000, variant: .original), previous: nil)
-        XCTAssertNil(ScanConsentSheet.resolvedPair(row: originalPark))
-    }
-
-    func testScanConsentPercentTextNeverLies() {
-        XCTAssertEqual(ScanConsentSheet.percentText(bytes: 410_000, originalBytes: 1_870_000), "78% smaller")
-        // A variant that grew past the input states the truth rather than a nonsense negative
-        // "smaller" figure (spec §7: "percentages never lie").
-        XCTAssertEqual(ScanConsentSheet.percentText(bytes: 1_200_000, originalBytes: 1_000_000), "20% bigger")
-        XCTAssertEqual(ScanConsentSheet.percentText(bytes: 1_000_000, originalBytes: 1_000_000), "same size")
-    }
-
-    /// Defensive: `.original` is not a pair `surfaceConsent` ever produces, but the copy
-    /// functions must still be honest if fed it.
-    func testScanConsentCopyHandlesOriginalKindHonestly() {
-        XCTAssertFalse(ScanConsentSheet.variantTitle(.original).isEmpty)
-        XCTAssertFalse(ScanConsentSheet.variantExplanation(.original).isEmpty)
-        let badge = ScanConsentSheet.variantBadge(.original)
-        XCTAssertFalse(badge.text.isEmpty)
-    }
-
-    func testScanConsentBadgesAreFixedByVariant() {
-        XCTAssertEqual(ScanConsentSheet.variantBadge(.mrc).text, "BEST FOR SCANS")
-        XCTAssertTrue(ScanConsentSheet.variantBadge(.mrc).isAccent)
-        XCTAssertEqual(ScanConsentSheet.variantBadge(.plain).text, "NOTHING REDRAWN")
-        XCTAssertFalse(ScanConsentSheet.variantBadge(.plain).isAccent)
+        XCTAssertNil(originalPark.scanPair)
     }
 
     // MARK: RecentBatchesSheet / EmptyStateView (F6b: successCount/failureNote)
@@ -732,12 +450,5 @@ final class PopoverLogicTests: XCTestCase {
         let label = RecentBatchesSheet.dayLabel(lastWeek, now: now, calendar: calendar)
         XCTAssertNotEqual(label, "TODAY")
         XCTAssertNotEqual(label, "YESTERDAY")
-    }
-
-    func testChangeQualityRowSpeaksItsSizes() {
-        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "12.3 MB", target: "2 MB", sameSize: false).value,
-                       "12.3 megabytes, 2 megabytes after")
-        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "1 MB", target: "1 MB", sameSize: true).value,
-                       "1 megabyte")
     }
 }

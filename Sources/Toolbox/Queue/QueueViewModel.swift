@@ -33,6 +33,7 @@ final class QueueViewModel: ObservableObject {
             // OR NOT: a failed attempt leaves the row armed at the same preset, and suppressing
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
+            restingRows = []
             forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
@@ -81,30 +82,48 @@ final class QueueViewModel: ObservableObject {
     /// Rows the user has skipped on the Problems screen: excluded from the run and from
     /// `canStart`'s healthy count, but left in the list.
     @Published private(set) var skippedRows: Set<ToolJob.ID> = []
-    /// Rows unchecked in Change quality's "Choose which files…" — they report `.none` from
-    /// `recompressState` and so never arm (spec §7).
-    @Published private(set) var armedExclusions: Set<ToolJob.ID> = []
+    /// Finished rows a change of quality left out or failed on. Start leaves them alone too, until
+    /// the batch's quality changes or the row is given one of its own.
+    private var restingRows: Set<ToolJob.ID> = []
+    /// The last change of quality, until an ordinary run begins.
+    @Published private(set) var qualityRun: QualityRun?
+    /// Rows a change of quality failed on, each with the quality it was for.
+    @Published private(set) var failedChanges: [ToolJob.ID: CompressPreset] = [:]
+    /// Versions kept from earlier are being put back, ahead of the run for the other files.
+    /// `cancel()` stops this too.
+    private(set) var isPuttingKeptVersionsBack = false
+    /// The files the run after them is to make again, while they are.
+    private(set) var waitingToBeRemade: Set<ToolJob.ID> = []
+    /// Cancelled while they were: no file not yet reached is changed.
+    private var isChangeStopped = false
+    private typealias Change = (id: ToolJob.ID, target: CompressPreset)
 
     // MARK: the scan-rebuild consent queue (spec §7 Scan choice)
 
-    /// Rows whose scan came out two ways and are waiting for the user's choice, oldest first. The
-    /// sheet surfaces ONE at a time — the head — and each entry arrives as its own file's delivery
-    /// completes, mid-run (spec §7): a batch of scans asks about the first while the rest are still
-    /// being compressed, rather than saving every question for the end.
+    /// Rows whose scan came out two ways and are waiting for the user's choice, oldest first. Each
+    /// entry arrives as its own file's delivery completes, mid-run (spec §7), so the scans can be
+    /// chosen between while the rest are still being compressed.
     @Published private(set) var pendingConsents: [ToolJob.ID] = []
 
-    /// "Rebuild scans from now on without asking" (spec §7). Persisted, so the promise outlives the
-    /// session that made it: no further sheets, and the REBUILT variant is kept whenever one exists
-    /// — the retained descriptor is that evidence, since the engine only retains a variant that
-    /// passed validation (the engine's retention rule). The versions capsule stays as the undo.
-    @Published var rebuildWithoutAsking: Bool {
+    /// The waiting questions the person has put off: the rows still offer them.
+    @Published private(set) var postponedScans: Set<ToolJob.ID> = []
+
+    /// The waiting questions with a version gone from the disk when it was last looked at.
+    @Published private var scansMissingAVersion: Set<ToolJob.ID> = []
+    /// Rows whose question the person has answered, until that answer has taken effect.
+    private var answersUnderWay: Set<ToolJob.ID> = []
+    /// Rows a saved preference is switching.
+    private var settlingByPreference: Set<ToolJob.ID> = []
+
+    /// What a scan that came out two ways keeps, remembered between launches. Choose with
+    /// `setScanPreference`, which also answers the questions already waiting.
+    @Published private(set) var scanPreference: ScanPreference {
         didSet {
-            guard rebuildWithoutAsking != oldValue else { return }
-            defaults.set(rebuildWithoutAsking, forKey: Self.rebuildWithoutAskingKey)
-            priceScansAgain()
+            scanPreference.save(to: defaults)
+            if oldValue != scanPreference { priceScansAgain() }
         }
     }
-    private static let rebuildWithoutAskingKey = "rebuildScansWithoutAsking"
+
     private let defaults: UserDefaults
 
     @Published private(set) var jobs: [ToolJob] = []
@@ -145,7 +164,7 @@ final class QueueViewModel: ObservableObject {
     /// defaults closed so every other construction site (tests, previews) is unaffected.
     private let isUpdating: () -> Bool
     /// How much the run works at once.
-    private let lanes: Int
+    let lanes: Int
 
     /// The preset each in-flight queue job was dispatched at, consumed once when the job's outcome
     /// is ingested into the store. Not display state — the store owns that.
@@ -232,8 +251,7 @@ final class QueueViewModel: ObservableObject {
 
     /// Whether `id` already came back with no saving at `preset` under its current verb set — the
     /// same closed-set check `recompressState` itself makes, exposed so a caller pricing a
-    /// candidate preset that is not necessarily the live selection (`ChangeQualitySheet.total`,
-    /// pricing all three option cards) can treat that row as unchanged too, rather than
+    /// quality that is not the chosen one can treat that row as unchanged too, rather than
     /// re-predicting a number the row already proved wrong.
     func isFutileAttempt(_ id: ToolJob.ID, at preset: CompressPreset) -> Bool {
         futileAttempts.contains(futileKey(id, at: preset))
@@ -515,7 +533,7 @@ final class QueueViewModel: ObservableObject {
         self.estimator = estimator
         self.defaults = defaults
         self.isUpdating = isUpdating
-        self.rebuildWithoutAsking = defaults.bool(forKey: Self.rebuildWithoutAskingKey)
+        self.scanPreference = ScanPreference.saved(in: defaults)
         // Built here (not as a default argument) because a default value expression is evaluated in
         // a nonisolated context, and `RunnerUpStore.init`/`HistoryStore.init` are `@MainActor`.
         let store = store ?? RunnerUpStore()
@@ -605,7 +623,7 @@ final class QueueViewModel: ObservableObject {
                 recordRowProvenance(job, searchable: searchable)
                 // Last, and only here: the other two arms ship no compress artefact at all, so
                 // neither can hold the pair of scan variants the choice is between.
-                surfaceConsent(for: job.id, outcome: outcome)
+                surfaceConsent(for: job.id)
             case .noGain(let bytes):
                 // Nothing shipped, but the attempt still fixes the row's preset (R1). A wholesale
                 // `record` is safe here: only `.queued` rows ever reach this path, and a row
@@ -642,13 +660,12 @@ final class QueueViewModel: ObservableObject {
     }
 
     /// The facts only the completed job knows, written onto the row AFTER `record` has replaced its
-    /// versions wholesale: where the untouched input lives (the popover's always-present Original
-    /// reference row, spec §6.4) and what each of the row's files can honestly claim.
+    /// versions wholesale: where the untouched input lives (the Original that is always
+    /// offered, spec §6.4) and what each of the row's files can honestly claim.
     ///
-    /// `setOriginalURL` runs for every recorded row, OCR or not — the reference row is a property of
+    /// `setOriginalURL` runs for every recorded row, OCR or not — the Original is a property of
     /// the row, not of the verb set. A no-gain row records one too: it ships nothing today, but a
-    /// later re-run can give it a shipped version, and the reference row must not be missing from
-    /// the popover that then appears.
+    /// later re-run can give it a shipped version, and the Original must not be missing then.
     private func recordRowProvenance(_ job: ToolJob, searchable: [VersionCardKey: Bool]?) {
         versionStore.setOriginalURL(job.url, for: job.id)
         for (card, isSearchable) in searchable ?? [:] {
@@ -658,40 +675,111 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: the scan-rebuild consent (spec §7 Scan choice)
 
-    /// Ask about this row's scan — or, when the preference says not to, settle it silently.
-    ///
-    /// The pair the sheet is about is a REBUILT variant and a plain-compressed one, in either
-    /// order: the DESCRIPTOR decides, never which of the two won the size gate (spec §5's R7
-    /// reversal — the hybrid that lost is retained exactly as the one that won). The untouched
-    /// original park is deliberately not that pair: it exists precisely because the gs candidate
-    /// bloated past the input and was withheld (spec §6.3), so there is no "left as photographs,
-    /// just lighter" variant to put on a card and no valid gs output for §7's gate to find.
-    private func surfaceConsent(for id: ToolJob.ID, outcome: RowOutcome) {
-        guard let parked = outcome.runnerUp?.kind else { return }
-        // The same normalisation the shipped card is recorded with just above, so the sheet and the
-        // popover can never disagree about which variant the delivered file is.
-        let shipped = outcome.shippedVariant ?? .plain
-        guard (shipped == .mrc && parked == .plain) || (shipped == .plain && parked == .mrc) else {
+    /// The scans still to be asked about, oldest first: those not put off whose two versions are
+    /// both still the choice, and were on disk when last looked for.
+    var waitingScans: [ToolJob.ID] {
+        pendingConsents.filter {
+            !postponedScans.contains($0) && !scansMissingAVersion.contains($0) && isScanUnanswered($0)
+        }
+    }
+
+    private func lookForWaitingScans() {
+        let missing = Set(pendingConsents.filter { id in
+            guard let pair = versionStore.versions(for: id)?.scanPair else { return false }
+            return [pair.sharp, pair.paper].contains { !FileManager.default.fileExists(atPath: $0.url.path) }
+        })
+        if missing != scansMissingAVersion { scansMissingAVersion = missing }
+    }
+
+    /// Whether this row still has its question to answer, put off or not.
+    func isScanUnanswered(_ id: ToolJob.ID) -> Bool {
+        pendingConsents.contains(id) && switchFailures[id] == nil
+            && versionStore.versions(for: id)?.scanPair != nil
+    }
+
+    func postponeScan(_ id: ToolJob.ID) {
+        if pendingConsents.contains(id) { postponedScans.insert(id) }
+    }
+
+    /// Remember what to do with such scans. Anything but asking also answers every waiting one
+    /// whose versions are there. What the person chose for a file is never taken back.
+    func setScanPreference(_ preference: ScanPreference) async {
+        scanPreference = preference
+        guard let kept = preference.variant, !isUpdating() else { return }
+        defer { lookForWaitingScans() }
+        // A file being read or made again can take minutes, which the others need not wait for.
+        let busy = switchesInFlight
+        let waiting = pendingConsents
+        for id in waiting.filter({ !busy.contains($0) }) + waiting.filter(busy.contains) {
+            // Chosen again while an earlier file waited its turn.
+            guard scanPreference == preference else { return }
+            if isScanUnanswered(id) {
+                await settle(id, keeping: kept)
+            } else {
+                // Another version is in use by now, which no preference takes away.
+                pendingConsents.removeAll { $0 == id }
+            }
+        }
+    }
+
+    /// Answers a waiting question by the saved preference. The question stays until that is done, so
+    /// that a version chosen by hand meanwhile can answer it first.
+    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async {
+        await waitToSwitch(id)
+        guard pendingConsents.contains(id), scanPreference.variant == kept, isFinishedFileThere(id),
+              let pair = versionStore.versions(for: id)?.scanPair,
+              pair.shipped.variant == kept || FileManager.default.fileExists(
+                atPath: (kept == .mrc ? pair.sharp : pair.paper).url.path) else {
+            endSwitch(id)
             return
         }
-        guard rebuildWithoutAsking else {
-            // One entry per row, never one per delivery: a row whose sheet is still unanswered can
-            // be re-run (the quality selector arms it, the consent queue does not block a run), and
-            // the sheet reads the row's CURRENT versions — so the waiting entry already asks about
-            // the pair this run has just replaced.
+        settlingByPreference.insert(id)
+        _ = await keep(kept, for: id)
+        settlingByPreference.remove(id)
+    }
+
+    /// Puts back a question whose answer did not take effect, while there is still a choice.
+    private func askAgain(_ id: ToolJob.ID, at place: Int) {
+        guard switchFailures[id] == nil, versionStore.versions(for: id)?.scanPair != nil else { return }
+        if !pendingConsents.contains(id) {
+            pendingConsents.insert(id, at: min(place, pendingConsents.count))
+        }
+        lookForWaitingScans()
+    }
+
+    /// Ask about this row's scan, or, where the person has chosen for every scan, settle it.
+    private func surfaceConsent(for id: ToolJob.ID) {
+        // The DESCRIPTOR decides what the pair is, never which of the two won the size gate. The
+        // untouched original parked beside a bloated result is not one.
+        guard let pair = versionStore.versions(for: id)?.scanPair else { return }
+        // A new pair is a new question, whatever was put off about the last one.
+        postponedScans.remove(id)
+        scansMissingAVersion.remove(id)
+        guard let kept = scanPreference.variant else {
+            // One entry per row: the question reads the row's CURRENT versions.
             if !pendingConsents.contains(id) { pendingConsents.append(id) }
             return
         }
-        // The toggle's promise (spec §7): keep the rebuilt one. Nothing to do when it is already
-        // the file the user has — the size gate only ordered the provisional delivery.
-        guard shipped != .mrc else { return }
-        // The guard is taken HERE, synchronously, and never inside the task: between this sink and
-        // the task's first line the batch can end, and `useVersion`'s `!isRunning` guard stops
-        // covering a row whose swap has not yet announced itself. A capsule tap landing in that
-        // window would run a second `switchVersions` over the same pair, and a `⊗ Clear` would
-        // discard the parked file this swap is about to move.
-        guard beginSwitch(id) else { return }
-        Task { await keepVariant(.mrc, for: id) }
+        pendingConsents.removeAll { $0 == id }
+        // An answer still waiting its turn is about to choose between these two.
+        guard pair.shipped.variant != kept, !answersUnderWay.contains(id) else { return }
+        // The guard is taken HERE, synchronously, and never inside the task: a switch or a Clear
+        // could otherwise get between.
+        guard beginSwitch(id) else {
+            // Something else was already waiting for the row: look again after it.
+            Task {
+                await waitToSwitch(id)
+                endSwitch(id)
+                surfaceConsent(for: id)
+            }
+            return
+        }
+        settlingByPreference.insert(id)
+        Task {
+            let isKept = await keep(kept, for: id)
+            settlingByPreference.remove(id)
+            if !isKept { askAgain(id, at: .max) }
+        }
     }
 
     /// Take the row's switch guard, or refuse because something else already holds it. Every
@@ -701,6 +789,15 @@ final class QueueViewModel: ObservableObject {
     private func beginSwitch(_ id: ToolJob.ID) -> Bool {
         guard !switchesInFlight.contains(id) else { return false }
         switchesInFlight.insert(id)
+        return true
+    }
+
+    /// Take the row's switch guard for a version chosen by hand. The person's choice comes after a
+    /// preference that is switching the row, so it waits for that; anything else refuses it, and so
+    /// does a choice already waiting.
+    private func beginSwitchByHand(_ id: ToolJob.ID) async -> Bool {
+        guard settlingByPreference.remove(id) != nil else { return beginSwitch(id) }
+        await waitToSwitch(id)
         return true
     }
 
@@ -727,22 +824,39 @@ final class QueueViewModel: ObservableObject {
         next.resume()
     }
 
-    /// The sheet's two buttons: Keep rebuilt / Keep photographs (spec §7). Both files are already
-    /// on disk, so the choice is an instant version switch — which is what makes "nothing is
-    /// decided yet" honest right up to this call. `async` because the switch is; the sheet's
-    /// buttons call it from a `Task`, exactly as they call `useCard`.
+    /// The person's answer to a scan's question. Both files are already on disk, so the choice is
+    /// an instant version switch.
     ///
-    /// The row leaves the queue before the switch is attempted: a choice the user has just made
-    /// must not re-surface as a sheet if the swap fails. A failure is reported beside the row
-    /// instead, and the versions capsule still offers the same switch.
-    func resolveConsent(_ id: ToolJob.ID, keepRebuilt: Bool) async {
+    /// The row leaves the queue before the switch is attempted, so that no preference answers it
+    /// meanwhile. A failure is reported beside the row and puts the question back.
+    func resolveConsent(_ id: ToolJob.ID, keeping kind: EngineVariant) async {
         // Ahead of the removal: a choice refused here is still the user's to make. A question
-        // already answered is not: two taps on the sheet's buttons must land one switch.
-        guard !isUpdating(), pendingConsents.contains(id) else { return }
-        pendingConsents.removeAll { $0 == id }
+        // already answered is not: two taps on the buttons must land one switch.
+        guard !isUpdating(), let place = pendingConsents.firstIndex(of: id) else { return }
+        pendingConsents.remove(at: place)
+        answersUnderWay.insert(id)
+        let quality = versionStore.versions(for: id)?.shipped?.preset
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
-        await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
+        // Unless the file's quality was changed meanwhile: the second version may be of the old
+        // one, and taking it would undo the change.
+        if let row = versionStore.versions(for: id), row.shipped?.preset != quality {
+            answersUnderWay.remove(id)
+            endSwitch(id)
+            // A new pair is a new question. A kept version put back has no second of its quality.
+            if let pair = row.scanPair, pair.sharp.preset == pair.paper.preset { surfaceConsent(for: id) }
+            return
+        }
+        let isKept = await keep(kind, for: id)
+        answersUnderWay.remove(id)
+        if !isKept { askAgain(id, at: place) }
+    }
+
+    /// Put `kind` in use and record what that changes. The caller holds the row's guard, which this
+    /// releases. Returns whether `kind` is in use, which answers the row's question.
+    private func keep(_ kind: EngineVariant, for id: ToolJob.ID) async -> Bool {
+        let isKept = await keepVariant(kind, for: id)
+        if isKept { pendingConsents.removeAll { $0 == id } }
         // A run still on records what was chosen, or corrects the earlier entry when it ends.
         if runIDs.contains(id) {
             runAnswered.insert(id)
@@ -750,6 +864,7 @@ final class QueueViewModel: ObservableObject {
             settleTotal([id])
             correctHistory(for: id)
         }
+        return isKept
     }
 
     /// Make `kind` the delivered file, when the row is not already shipping it. The caller holds
@@ -759,12 +874,12 @@ final class QueueViewModel: ObservableObject {
     /// membership rather than `useVersion`'s `!isRunning` guard: that guard exists to keep a switch
     /// away from a recompress commit for the same row, and this row's work is over. Membership is
     /// also what keeps a later popover switch, and `⊗ Clear`, from interleaving with this one.
-    private func keepVariant(_ kind: EngineVariant, for id: ToolJob.ID) async {
+    private func keepVariant(_ kind: EngineVariant, for id: ToolJob.ID) async -> Bool {
         defer { endSwitch(id) }
         guard let job = jobs.first(where: { $0.id == id }),
-              let row = versions(for: job),
-              let shipped = row.shipped, shipped.variant != kind,
-              let parked = row.runnerUp, parked.variant == kind else { return }
+              let row = versions(for: job), let shipped = row.shipped else { return false }
+        if shipped.variant == kind { return true }
+        guard let parked = row.runnerUp, parked.variant == kind else { return false }
 
         do {
             try await makeShipped(.runnerUp, for: job)
@@ -773,9 +888,10 @@ final class QueueViewModel: ObservableObject {
             // report. An explicit choice never fails silently, and the version they still
             // have is named so the message is actionable.
             reportKeptVersion(id, error)
-            return
+            return false
         }
         publishJobs()
+        return true
     }
 
     /// Every QUEUED row of this run that has reached a terminal state. Separate from
@@ -956,6 +1072,10 @@ final class QueueViewModel: ObservableObject {
         let fileCount = runIDs.filter { !onlyRead.contains($0) }.count
         // A file stopped part way is as unfinished as one never started.
         if successCount + failures.count < fileCount { cutShortEntries.insert(entry) }
+        // A file whose read was cut short is not finished either. Only the reads owed to an earlier
+        // entry being stopped leaves this one whole.
+        let isStopped = runCancelled
+            && (cutShortEntries.contains(entry) || rows.values.contains(where: \.unread))
         // What the list calls not started is every new file left waiting, under way or not. Only
         // with none of those is it the redos that never began.
         let left = runQueuedIDs.filter { id in
@@ -968,9 +1088,9 @@ final class QueueViewModel: ObservableObject {
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
             savedBytes: rows.values.reduce(0) { $0 + $1.saved }, searchableCount: searchableCount,
             successCount: successCount,
-            failureNote: batchNote(failures: failures, skipped: skipped,
+            failureNote: batchNote(stopped: isStopped, failures: failures, skipped: skipped,
                                    notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).subtracting(runReadOnly).count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
+            partial: partial, problem: !failures.isEmpty, cancelled: isStopped))
         return Set(rows.keys)
     }
 
@@ -986,8 +1106,9 @@ final class QueueViewModel: ObservableObject {
     }
 
     /// The batch card's phrase for what did not go to plan (design screens 01/11), or nil.
-    private func batchNote(failures: [FailureCause], skipped: Int, notStarted: Int) -> String? {
-        var parts: [String] = runCancelled ? ["cancelled"] : []
+    private func batchNote(stopped: Bool, failures: [FailureCause], skipped: Int,
+                           notStarted: Int) -> String? {
+        var parts: [String] = stopped ? ["cancelled"] : []
         func count(_ n: Int) -> String { n == 1 ? "one" : "\(n)" }
         for cause in FailureCause.allCases {
             let n = failures.filter { $0 == cause }.count
@@ -1084,7 +1205,8 @@ final class QueueViewModel: ObservableObject {
     /// not a delivery decision, so an absent analysis just reads as "assume no rebuild" — the
     /// same "Compressing…" a born-digital document gets.
     private func attemptsScanRebuild(for id: ToolJob.ID) -> Bool {
-        guard let contentType = analyses[id]?.contentType else { return false }
+        guard let contentType = analyses[id]?.contentType,
+              inspections[id]?.canRebuild(contentType) != false else { return false }
         if contentType == .scanBilevel { return true }
         return contentType == .scanColour
             && (overrides[id]?.rebuildScan ?? true)
@@ -1200,8 +1322,7 @@ final class QueueViewModel: ObservableObject {
         // it. Two such rules were tried — drop an `ocr: false` the verb floor would refuse, drop a
         // preset while Compress is off — and both destroyed user settings, because every control
         // in the per-file popover writes the WHOLE `RowOverride` back: with Compress off, one tap
-        // on the OCR toggle silently took the row's stored quality with it, and
-        // `ChangeQualitySheet`'s cancel path did the same to every row it restored. Whether a
+        // on the OCR toggle silently took the row's stored quality with it. Whether a
         // field is worth MARKING the row for is `differsFromBatch`'s question, asked at read time
         // where it costs nothing to be wrong.
         return collapsed
@@ -1213,7 +1334,13 @@ final class QueueViewModel: ObservableObject {
     func setOverride(_ override: RowOverride?, for id: ToolJob.ID) {
         let collapsed = override.map(collapsingBatchMatches)
         let normalised = (collapsed?.isEmpty ?? true) ? nil : collapsed
-        guard overrides[id] != normalised else { return }
+        // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
+        let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
+        if isWantedAgain { failedChanges[id] = nil }
+        guard overrides[id] != normalised else {
+            if isWantedAgain { publishJobs() }
+            return
+        }
         let rebuildChanged = (overrides[id]?.rebuildScan ?? true) != (normalised?.rebuildScan ?? true)
         overrides[id] = normalised
         forgetStopsForAnotherQuality()
@@ -1231,19 +1358,16 @@ final class QueueViewModel: ObservableObject {
             if case .done = job.state { analyses[id] = nil }
             scheduleEstimate(for: job)
         } else {
-            priceTheChosenQuality(of: queue.jobs.filter { $0.id == id })
+            // A finished file's figures wait until they are asked for.
+            priceTheChosenQuality(of: queue.jobs.filter { $0.id == id && !isDone($0) })
         }
         publishJobs()
     }
 
-    /// A stopped redo is no longer wanted once its row is set to another quality.
+    /// A stopped or failed redo is no longer wanted once its row is set to another quality.
     private func forgetStopsForAnotherQuality() {
         stoppedRedos = stoppedRedos.filter { effectivePreset(for: $0.key) == $0.value }
-    }
-
-    /// For a sheet that tries other qualities and is then left without applying one.
-    func restoreStoppedRedos(_ stops: [ToolJob.ID: CompressPreset]) {
-        stoppedRedos = stops
+        failedChanges = failedChanges.filter { effectivePreset(for: $0.key) == $0.value }
     }
 
     /// Vision's `.fast` recognition covers only the six Latin-script entries of
@@ -1434,9 +1558,13 @@ final class QueueViewModel: ObservableObject {
     /// `SelfUpdater`) refuses an update while a batch runs, but nothing previously refused a batch
     /// started AFTER the update began — the aside-swap + terminate would then land mid-batch.
     var canStart: Bool {
-        engine != nil && !isRunning && switchesInFlight.isEmpty && !isUpdating()
-            && (compressOn || ocrOn)
+        canChangeQuality && (compressOn || ocrOn)
             && (healthyQueuedCount > 0 || armedCount > 0 || !unreadJobs.isEmpty)
+    }
+
+    /// Whether finished files can be given another quality: nothing else may be at work.
+    var canChangeQuality: Bool {
+        engine != nil && !isRunning && switchesInFlight.isEmpty && !isUpdating()
     }
 
     private var unreadJobs: [ToolJob] { jobs.filter(isUnread) }
@@ -1576,24 +1704,6 @@ final class QueueViewModel: ObservableObject {
         if skipped { skippedRows.insert(id) } else { skippedRows.remove(id) }
     }
 
-    /// Change quality's "Choose which files…": an unchecked row reports `.none` from
-    /// `recompressState`, so it neither arms nor contributes to the armed banner's arithmetic.
-    func setArmedExclusion(_ excluded: Bool, for id: ToolJob.ID) {
-        guard !isRunning else { return }
-        if excluded { armedExclusions.insert(id) } else { armedExclusions.remove(id) }
-        publishJobs()
-    }
-
-    /// Change quality sheet lifecycle (spec §7: the checked subset is scoped to THE RE-RUN,
-    /// never beyond it) — the whole-set counterpart to `setArmedExclusion`'s per-row toggle, used
-    /// both to restore the pre-sheet snapshot on a cancelled/escaped exit and to consume the
-    /// entire set once a re-run has actually started. Deliberately no `!isRunning` guard: the
-    /// consume call lands right after `compress()`, by which point `isRunning` is already true.
-    func setArmedExclusions(_ exclusions: Set<ToolJob.ID>) {
-        armedExclusions = exclusions
-        publishJobs()
-    }
-
     /// "Find it…" — re-point a row at a file the user has located (spec §7's Problems screen).
     ///
     /// A FULL state reset, not a URL swap: the row is describing a different document, so every
@@ -1612,6 +1722,9 @@ final class QueueViewModel: ObservableObject {
         rerunReports[id] = nil
         readOutcomes[id] = nil
         refusedReads.remove(id)
+        restingRows.remove(id)
+        failedChanges[id] = nil
+        qualityRun = qualityRun?.keeping { $0 != id }
         versionStore.discardRow(id)
         futileAttempts = futileAttempts.filter { $0.id != id }
         // The old file's leg/duration measurements describe a document this row no longer names.
@@ -1634,6 +1747,7 @@ final class QueueViewModel: ObservableObject {
     /// Nothing watches the disk, so files that were away are looked for again when the app comes
     /// forward.
     func lookForReturnedFiles() {
+        lookForWaitingScans()
         for job in queue.jobs where isStillQueued(job) && inspections[job.id]?.problem == .missing
             && FileManager.default.fileExists(atPath: job.url.path) {
             scheduleEstimate(for: job)
@@ -1695,6 +1809,7 @@ final class QueueViewModel: ObservableObject {
             var pageCount: Int?
             var hasTextLayer: Bool?
             var problem: RowProblem?
+            var rebuildable: Set<PDFContentType>?
             do {
                 switch try OpenGuard.inspect(url) {
                 case .ok(let count):
@@ -1702,6 +1817,7 @@ final class QueueViewModel: ObservableObject {
                     // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
                     // without re-parsing the document once per page.
                     hasTextLayer = try? PDFService().pageHasText(url, index: 0)
+                    rebuildable = RowInspection.rebuildableKinds(of: url)
                 case .encrypted:
                     problem = .locked
                 case .corrupt:
@@ -1712,14 +1828,16 @@ final class QueueViewModel: ObservableObject {
                 // all; only the first is a "moved or renamed" story.
                 problem = FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing
             }
-            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem)
+            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem,
+                            rebuildable: rebuildable)
             await MainActor.run { [weak self] in
                 guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url })
                 else { return }   // the row was removed, or rebound onto a different file
                 self.inspections[id] = RowInspection(pageCount: resolved.pageCount,
                                                      hasTextLayer: resolved.hasTextLayer,
                                                      contentType: self.analyses[id]?.contentType,
-                                                     problem: resolved.problem)
+                                                     problem: resolved.problem,
+                                                     rebuildable: resolved.rebuildable)
                 self.publishJobsSoon()
             }
         }
@@ -1776,6 +1894,26 @@ final class QueueViewModel: ObservableObject {
             publishJobs()
             return
         }
+        let carriesOn = continuesQualityChange
+        if !carriesOn { qualityRun = nil }
+        // Read while nothing runs: arming is suppressed for the duration of a run (R9).
+        makeChanges(armedJobs.map { ($0.id, effectivePreset(for: $0.id)) }, isQualityChange: carriesOn,
+                    engine: engine)
+    }
+
+    /// Whether Start would only finish a change of quality that was stopped.
+    var continuesQualityChange: Bool {
+        guard let qualityRun, healthyQueuedCount == 0, unreadJobs.isEmpty else { return false }
+        let armed = armedJobs
+        return !armed.isEmpty && armed.allSatisfy {
+            qualityRun.before[$0.id] != nil && stoppedRedos[$0.id] == qualityRun.target
+        }
+    }
+
+    /// Begin a run: `redos` are the finished rows to make again, each with its quality. A change of
+    /// quality is those alone; any other run takes the waiting files and the owed reads as well.
+    private func start(_ redos: [(job: ToolJob, target: CompressPreset)], isQualityChange: Bool,
+                       engine: any Compressing) {
         // The run's settings lock here, before anything reads them (spec §6.5): every job of this
         // batch — including any added while it is live — resolves its destination, verb set and
         // preset through `activeSettings`, so a control the user moves mid-run cannot retarget
@@ -1796,15 +1934,16 @@ final class QueueViewModel: ObservableObject {
         // misattribute it — and a later R10 re-run would rewrite that row's delivered file under a
         // preset it was never compressed at. The preset is the ROW's (spec §6.1): an overridden
         // row records what it actually ran at, or `recompressState` reads it against the wrong one.
+        // Every other waiting row is kept out of the queue's own pass too.
+        runSkipped = Set(queue.jobs.filter {
+            isStillQueued($0) && (isQualityChange || skippedRows.contains($0.id))
+        }.map(\.id))
         let runnableIDs = queue.jobs
-            .filter { isStillQueued($0) && !skippedRows.contains($0.id) }
+            .filter { isStillQueued($0) && !runSkipped.contains($0.id) }
             .map(\.id)
         for id in runnableIDs { pendingPresets[id] = effectivePreset(for: id) }
         stoppedRows.subtract(runnableIDs)
-        // `armedJobs` is read BEFORE `isRunning` goes true: arming is suppressed for the duration
-        // of a run (R9), so the set must be captured while it still exists.
-        let armed = armedJobs
-        let plans: [RecompressPlan] = armed.map { job in
+        let plans: [RecompressPlan] = redos.map { job, target in
             let shipped = versionStore.versions(for: job.id)?.shipped
             // R11: the row's own result path, even if "Save to" changed since. A row that shipped
             // nothing (no-gain) has none, so it takes the name it reserved at add time — every row
@@ -1814,25 +1953,23 @@ final class QueueViewModel: ObservableObject {
                 ?? FileNaming.output(for: job.url, suffix: "compressed",
                                      folder: activeSettings.folder, reserving: &reserved)
             return RecompressPlan(
-                id: job.id, url: job.url, target: effectivePreset(for: job.id), output: output,
+                id: job.id, url: job.url, target: target, output: output,
                 temp: output.deletingLastPathComponent()
                     .appendingPathComponent(".toolbox-recompress-\(UUID().uuidString).pdf"),
                 parked: versionStore.reservePreviousURL(for: job.url, reserving: &reserved),
                 runnerUp: store.reserveURL(for: job.url, reserving: &reserved))
         }
-        heldNames = reserved.subtracting(owned)
+        // Beside those of a version being made again on a file this run leaves alone.
+        let planned = reserved.subtracting(owned)
+        heldNames.formUnion(planned)
         let queuedIDs = runnableIDs
-        for plan in plans { stoppedRedos[plan.id] = nil }
-        let unread = unreadJobs.map(\.id)
+        let unread = isQualityChange ? [] : unreadJobs.map(\.id)
         queuedReads.subtract(unread)
         runReadOnly = Set(unread)
         // The batch's runner-up names, snapshotted from the ledger for a cancel's discard sweep.
         let alternates = Dictionary(uniqueKeysWithValues: queuedIDs.compactMap { id in
             reservations[id]?.alternate.map { (id, $0) }
         })
-        // Only those this run would have worked on: not ones that failed or finished before.
-        runSkipped = Set(queue.jobs.filter { isStillQueued($0) && skippedRows.contains($0.id) }
-            .map(\.id))
         runIDs = queuedIDs + plans.map(\.id) + unread
         // The queued subset is tracked separately: see `runQueuedIDs`. An armed row is `.done`
         // throughout, so only `recompress` may mark one finished.
@@ -1927,7 +2064,7 @@ final class QueueViewModel: ObservableObject {
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
-            let recorded = recordBatchHistory(skipped: runSkipped.count)
+            let recorded = recordBatchHistory(skipped: runSkipped.intersection(skippedRows).count)
             for id in runAnswered.subtracting(recorded) { correctHistory(for: id) }
             settleTotal(runCompleted.union(runAnswered))
             // A cancel before the read phase leaves its rows still waiting.
@@ -1943,8 +2080,13 @@ final class QueueViewModel: ObservableObject {
                     stoppedRedos[plan.id] = plan.target
                 }
             }
+            if isQualityChange {
+                for plan in plans where runRedoFailed.contains(plan.id) {
+                    noteFailedChange(plan.id, to: plan.target)
+                }
+            }
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
-            heldNames = []
+            heldNames.subtract(planned)
             lockedRun = nil
             runIDs = []
             runQueuedIDs = []
@@ -1964,11 +2106,161 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    // MARK: a change of quality for finished files
+
+    /// Give the finished files among `ids` another quality, and the batch with them. A version kept
+    /// from earlier is put back; the others are made again. No other file is touched, and those
+    /// left out are not offered again until the batch's quality changes or they get their own.
+    func changeQuality(to target: CompressPreset, ids: Set<ToolJob.ID>) async {
+        guard canChangeQuality, let engine else {
+            publishJobs()
+            return
+        }
+        // Looked at afresh: the disk may have changed since the files were ticked.
+        let files = qualityFiles()
+        let changing = qualityChange(of: files, to: target, ticked: ids).changingIDs
+        guard !changing.isEmpty else {
+            publishJobs()
+            return
+        }
+        for id in changing {
+            guard var own = overrides[id], own.preset != nil else { continue }
+            own.preset = nil
+            setOverride(own, for: id)
+        }
+        preset = target
+        restingRows = Set(files.map(\.id)).subtracting(changing)
+        stoppedRedos = stoppedRedos.filter { !restingRows.contains($0.key) }
+        qualityRun = QualityRun(target: target, files: files.filter { changing.contains($0.id) },
+                                listed: jobs.map(\.id))
+        await makeChanges(changing.map { ($0, target) }, isQualityChange: true, engine: engine)?.value
+    }
+
+    /// This looks at the disk: without its original, a file can only take a version kept from earlier.
+    func canTryChangeAgain(_ id: ToolJob.ID) -> Bool {
+        guard canChangeQuality, let target = failedChanges[id] else { return false }
+        return !qualityChange(of: qualityFiles(only: [id]), to: target, ticked: [id]).changingIDs.isEmpty
+    }
+
+    /// The same change once more for the one file it failed on.
+    func tryChangeAgain(_ id: ToolJob.ID) async {
+        guard canTryChangeAgain(id), let target = failedChanges[id], let engine else {
+            // The original may have gone since the button was drawn: draw it again.
+            publishJobs()
+            return
+        }
+        let files = qualityFiles(only: [id])
+        // The change it belonged to may have been ended by an ordinary run, or followed by another
+        // to the same quality, whose files stay counted.
+        if let run = qualityRun, run.target == target {
+            qualityRun = run.adding(files)
+        } else {
+            qualityRun = QualityRun(target: target, files: files, listed: jobs.map(\.id))
+        }
+        restingRows.remove(id)
+        await makeChanges([(id, target)], isQualityChange: true, engine: engine)?.value
+    }
+
+    /// Gives finished files their new quality: versions kept from earlier are put back, then a run
+    /// makes the others again. An ordinary run takes the waiting files and the owed reads as well.
+    ///
+    /// Returns the work of putting versions back, or nil when there are none and the run has begun.
+    @discardableResult
+    private func makeChanges(_ changes: [Change], isQualityChange: Bool,
+                             engine: any Compressing) -> Task<Void, Never>? {
+        let ids = Set(changes.map(\.id))
+        stoppedRedos = stoppedRedos.filter { !ids.contains($0.key) }
+        failedChanges = failedChanges.filter { !ids.contains($0.key) }
+        isChangeStopped = false
+        let listed = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        let kept = changes.filter { change in
+            // Without its delivered file there is nothing to swap with: it is made again.
+            guard let job = listed[change.id], let row = versions(for: job),
+                  isFinishedFileThere(change.id) else { return false }
+            return keptVersion(of: row, original: job.url)?.preset == change.target
+        }
+        guard !kept.isEmpty else {
+            startChanges(changes, isQualityChange: isQualityChange, engine: engine)
+            return nil
+        }
+        // All of them at once, or Start could come between two.
+        for change in kept { _ = beginSwitch(change.id) }
+        waitingToBeRemade = ids.subtracting(kept.map(\.id))
+        isPuttingKeptVersionsBack = true
+        return Task {
+            var settled: Set<ToolJob.ID> = []
+            for (id, target) in kept {
+                guard !isChangeStopped, let job = jobs.first(where: { $0.id == id }),
+                      isFinishedFileThere(id) else {
+                    endSwitch(id)
+                    continue
+                }
+                settled.insert(id)
+                if await !putInUse(.previous, for: job) { noteFailedChange(id, to: target) }
+            }
+            let rest = changes.filter { !settled.contains($0.id) }
+            // A switch asked for meanwhile on one of these is let finish, as both write its files.
+            while !isChangeStopped, let id = rest.first(where: { switchesInFlight.contains($0.id) })?.id {
+                await waitToSwitch(id)
+                endSwitch(id)
+            }
+            isPuttingKeptVersionsBack = false
+            waitingToBeRemade = []
+            if !isRebuildingVersion { isStopping = false }
+            startChanges(rest, isQualityChange: isQualityChange, engine: engine)
+        }
+    }
+
+    private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
+        guard !isChangeStopped, !isUpdating() else {
+            for (id, target) in changes { stoppedRedos[id] = target }
+            publishJobs()
+            return
+        }
+        let listed = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        let redos = changes.compactMap { change -> (job: ToolJob, target: CompressPreset)? in
+            guard let job = listed[change.id], hasQualityToChange(job) else { return nil }
+            return (job, change.target)
+        }
+        guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
+            publishJobs()
+            return
+        }
+        start(redos, isQualityChange: isQualityChange, engine: engine)
+    }
+
+    private func noteFailedChange(_ id: ToolJob.ID, to target: CompressPreset) {
+        failedChanges[id] = target
+        restingRows.insert(id)
+    }
+
+    /// Whether the run under way is only a change of quality: a file dropped meanwhile joins it.
+    var isChangingQuality: Bool { isRunning && qualityRun != nil && runQueuedIDs.isEmpty }
+
+    /// Where a finished file stands in the last change of quality, or nil without one.
+    func qualityStanding(of id: ToolJob.ID) -> QualityRun.Standing? {
+        guard let qualityRun else { return nil }
+        // A file added since the change was asked for was never part of it.
+        guard qualityRun.before[id] != nil else { return qualityRun.listed.contains(id) ? .stayed : nil }
+        if isRunning, runIDs.contains(id), !runCompleted.contains(id) {
+            return recompressProgress[id] == nil ? .waiting : .remaking
+        }
+        if failedChanges[id] != nil { return .failed }
+        if stoppedRedos[id] != nil { return .notReached }
+        guard let row = versionStore.versions(for: id) else { return .stayed }
+        if let shipped = row.shipped, shipped.preset == qualityRun.target, shipped.variant != .original {
+            return .changed
+        }
+        if isPuttingKeptVersionsBack { return .waiting }
+        return isFutileAttempt(id, at: qualityRun.target) ? .noSmaller : .stayed
+    }
+
     func cancel() {
         // Set FIRST: `queue.cancel()` can let phase 1 return before the next line runs, and the
         // phase-2 guard reads this flag.
         runCancelled = true
-        isStopping = isRunning || isRebuildingVersion
+        isChangeStopped = isPuttingKeptVersionsBack
+        isStopping = isRunning || isRebuildingVersion || isPuttingKeptVersionsBack
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
         readTask?.cancel()
@@ -2416,7 +2708,7 @@ final class QueueViewModel: ObservableObject {
                                                       reading: runnerUpFile, writing: runnerUpFile,
                                                       of: original, for: id)
                     flags[.runnerUp] = claim
-                    // The consent sheet's two cards must be measured at the same moment.
+                    // The two ways a scan came out must be measured at the same moment.
                     if let bytes { outcome.runnerUp?.bytes = bytes }
                 } catch {
                     flags[.runnerUp] = false
@@ -2877,11 +3169,10 @@ final class QueueViewModel: ObservableObject {
             // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything
             // else came back `.noGain`.
             //
-            // Last, once both descriptions are recorded and the row is released: the sheet and the
-            // preference's silent keep-rebuilt read the row's versions, and the latter switches
-            // them. A re-run's pair is a FRESH choice: the preset selector chooses quality, this
-            // sheet chooses how the page looks, and neither answers the other (spec §7).
-            if case .compressed = outcome.compress { surfaceConsent(for: plan.id, outcome: outcome) }
+            // Last, once both descriptions are recorded and the row is released: the question and the
+            // saved preference read the row's versions, and the latter switches them. A re-run's
+            // pair is a FRESH choice: a quality says nothing about how the page looks (spec §7).
+            if case .compressed = outcome.compress { surfaceConsent(for: plan.id) }
         } catch is CancellationError {
             // Cancelled. On the throwing path the engine's atomic-write contract left no output;
             // on the post-checkpoint path its result exists at plan.temp (and, when the engine
@@ -2903,7 +3194,7 @@ final class QueueViewModel: ObservableObject {
             let why = Self.words(for: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
                 let title = shipped.preset.title
-                if isInUseThere(plan.id) {
+                if isFinishedFileThere(plan.id) {
                     noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
                         ?? "Recompress failed — kept your \(title) version")
                 } else {
@@ -3108,7 +3399,7 @@ final class QueueViewModel: ObservableObject {
             guard let self else { return }
             var latest = CompressEstimator.Analysis()
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
-                                                         keepsRebuilt: self.rebuildWithoutAsking,
+                                                         keeps: self.scanPreference.variant,
                                                          first: self.effectivePreset(for: job.id),
                                                          onlyFirst: alone) {
                 // What was on its way at the cancel describes a file or settings the row has left.
@@ -3139,8 +3430,11 @@ final class QueueViewModel: ObservableObject {
         for job in queue.jobs where analyses[job.id]?.contentType == .scanColour
             || analyses[job.id]?.isFinal != true {
             if case .failed = job.state { continue }
-            // As for a row's rebuild setting: a finished row's old figures must not stay.
-            if case .done = job.state, !isRunning { analyses[job.id] = nil }
+            if isDone(job) {
+                // Its old figures must not stay, and new ones are for when they are asked for.
+                analyses[job.id] = CompressEstimator.Analysis(contentType: analyses[job.id]?.contentType)
+                guard estimationTasks[job.id] != nil else { continue }
+            }
             scheduleEstimate(for: job)
         }
         publishJobs()
@@ -3167,13 +3461,38 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
+    /// A finished file has its size: figures for making it again wait until they are asked for.
     private func owesEstimate(_ job: ToolJob) -> Bool {
-        if case .failed = job.state { return false }
+        guard isStillQueued(job) else { return false }
         guard let analysis = analyses[job.id], analysis.isFinal else { return true }
-        // A finished file can be redone at any quality, so it needs a figure for each.
-        return chosenAlone.contains(job.id)
-            && (!isStillQueued(job) || analysis.estimates[effectivePreset(for: job.id)] == nil)
+        return chosenAlone.contains(job.id) && analysis.estimates[effectivePreset(for: job.id)] == nil
     }
+
+    /// Prices the finished files at every quality, where that is not done yet: for a view that
+    /// shows what another quality would make of them.
+    func priceFinishedRows() {
+        guard !isRunning else { return }
+        for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
+            && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
+            // Given up on now, it would not be asked for again once the file is back.
+            && !isOriginalMissing(for: job) {
+            scheduleEstimate(for: job, inFull: true)
+        }
+        publishJobs()
+    }
+
+    /// That view has gone. The figures it got are kept, and the rest are owed again.
+    func stopPricingFinished() {
+        for job in queue.jobs where isDone(job) {
+            guard let task = estimationTasks.removeValue(forKey: job.id) else { continue }
+            task.cancel()
+            analysingIDs.remove(job.id)
+            analyses[job.id]?.isFinal = false
+        }
+        publishJobs()
+    }
+
+    func isPricing(_ id: ToolJob.ID) -> Bool { estimationTasks[id] != nil }
 
     /// Prices in full the rows that have no figure for the quality now chosen for them.
     private func priceTheChosenQuality(of jobs: [ToolJob]) {
@@ -3197,8 +3516,13 @@ final class QueueViewModel: ObservableObject {
     /// A preset change is a republish for a row that has a figure for every quality: analysing
     /// again would blank the whole list into its "analysing" state on every preset click.
     private func reestimatePendingJobs() {
-        priceTheChosenQuality(of: queue.jobs)
+        priceTheChosenQuality(of: queue.jobs.filter { !isDone($0) })
         publishJobs()
+    }
+
+    private func isDone(_ job: ToolJob) -> Bool {
+        if case .done = job.state { return true }
+        return false
     }
 
     private func isStillQueued(_ job: ToolJob) -> Bool {
@@ -3221,9 +3545,10 @@ final class QueueViewModel: ObservableObject {
         // neither of which fires when a row is simply removed.
         pendingPresets = pendingPresets.filter { liveIDs.contains($0.key) }
         pendingSearchable = pendingSearchable.filter { liveIDs.contains($0.key) }
-        // The consent sheet renders the HEAD of this list, so an id nothing backs any more would
+        // The banner counts this list, so an id nothing backs any more would
         // ask about a file that is gone — and `⊗ Clear` reaches rows that are still queued for one.
         pendingConsents = pendingConsents.filter { liveIDs.contains($0) }
+        postponedScans = postponedScans.filter { liveIDs.contains($0) }
         // The reservation ledger is queue-lifetime, so this sweep IS its release path (spec §6.5):
         // a row cleared or removed gives its names straight back, and re-adding a same-named file
         // is not pushed onto `-compressed-1.pdf` by an entry nothing owns any more.
@@ -3239,7 +3564,11 @@ final class QueueViewModel: ObservableObject {
         counted = counted.filter { liveEntries.contains($0.value.entry) }
         cutShortEntries.formIntersection(liveEntries)
         totalHolds = totalHolds.filter { liveIDs.contains($0.key) }
-        armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
+        restingRows = restingRows.filter { liveIDs.contains($0) }
+        failedChanges = failedChanges.filter { liveIDs.contains($0.key) }
+        if let run = qualityRun, !liveIDs.isSuperset(of: run.before.keys) {
+            qualityRun = run.keeping { liveIDs.contains($0) }
+        }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
@@ -3325,41 +3654,47 @@ final class QueueViewModel: ObservableObject {
         // Nothing arms mid-run: the selector is disabled for the duration (R9), and an armed row
         // whose file is being rewritten underneath it would be describing a moving target.
         guard !isRunning else { return .none }
-        // Unchecked in "Choose which files…" — the user has scoped the re-run past this row.
-        guard !armedExclusions.contains(job.id) else { return .none }
-        guard case .done(let outcome) = job.state else { return .none }
-        switch outcome.compress {
-        // A `.failed` row never arms (its recourse is re-adding the file), and neither does a row
-        // whose compress leg never ran or was skipped — there is nothing to recompress from.
-        case nil, .skipped: return .none
-        case .compressed, .noGain: break
-        }
-        // A row whose delivered file could not be backed any more has nothing to recompress from.
-        guard let row = versions(for: job) else { return .none }
+        // Nor while kept versions are put back: nothing can start, and the list is drawn after each
+        // one, when looking for every row's files would hold the change up.
+        guard !isPuttingKeptVersionsBack else { return .none }
+        // Another batch quality would arm these again.
+        guard !restingRows.contains(job.id) || (batch ?? preset) != preset else { return .none }
+        guard hasQualityToChange(job), let row = versions(for: job) else { return .none }
         // The ROW's preset, not the batch's (spec §6.1): an overridden row is armed against what
         // it would actually run at, and equals the batch preset whenever it overrides nothing.
         let target = effectivePreset(for: job.id, batch: batch)
         // Ahead of the row-preset check on purpose: a row that came back no-gain at its own preset
         // must show the futile caption rather than read as a plain, unremarkable finished row.
         if futileAttempts.contains(futileKey(job.id, at: target)) { return .futile(target) }
+        // Asked for on purpose and not made yet, which its own quality or a kept version would hide.
+        if stoppedRedos[job.id] == target,
+           row.shipped?.variant == .original || !isFinishedFileThere(job.id) { return .armed(target) }
         if row.rowPreset == target { return .none }
         // The parked FILE, never the record alone. A slot is routinely recorded with nothing behind
         // it, as the cache can be emptied from outside, so offering `.instantSwitch` off the record advertises a
-        // switch the row cannot honour. The Change quality sheet then presses it for every in-scope
-        // row (`ChangeQualitySheet.confirm`), turning that advertisement into a failure note on a
-        // row the user never selected. Falling through to `.armed` is the honest answer: the
+        // switch the row cannot honour, and pressing it would put a failure note on a row the user
+        // never selected. Falling through to `.armed` is the honest answer: the
         // version can only come back by being made again. Checked on every read rather than cached,
         // exactly as `isOriginalMissing` is and for the same reason — there is no file watcher, so
         // a stored answer would go stale silently — and reached only by a row whose parked preset
-        // already matches the target. Nor is the version of another document this one at that
-        // quality.
-        // A copy of the original carries the row's quality but was never compressed at it.
-        if let previous = row.previous, previous.preset == target, previous.variant != .original,
-           FileManager.default.fileExists(atPath: previous.url.path),
-           !Self.isFromAnotherOriginal(previous, now: FileStamp(job.url)) {
+        // already matches the target.
+        // One that a stopped change did not get to is Start's to put back, so it reads as armed.
+        if row.previous?.preset == target, stoppedRedos[job.id] != target,
+           keptVersion(of: row, original: job.url) != nil {
             return .instantSwitch(target)
         }
         return .armed(target)
+    }
+
+    /// Whether the row is a finished file that can be compressed again. A failed one never is (its
+    /// recourse is adding the file again), nor one whose compress leg never ran or was skipped, nor
+    /// one whose delivered file could not be backed any more.
+    func hasQualityToChange(_ job: ToolJob) -> Bool {
+        guard case .done(let outcome) = job.state else { return false }
+        switch outcome.compress {
+        case nil, .skipped: return false
+        case .compressed, .noGain: return versions(for: job) != nil
+        }
     }
 
     /// The rows one press would recompress (R5's M).
@@ -3409,6 +3744,11 @@ final class QueueViewModel: ObservableObject {
         // Ahead of everything: a confident number for a row that cannot run is the one thing R10
         // names explicitly ("and before arming shows a confident estimate").
         guard !isOriginalMissing(for: job) else { return nil }
+        return prediction(for: job, at: target)
+    }
+
+    /// The same figure without looking for the original on disk.
+    func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
               let row = versions(for: job) else { return nil }
@@ -3426,6 +3766,9 @@ final class QueueViewModel: ObservableObject {
            let classification = analysis.contentType ?? (shipped.variant == .mrc ? .scanColour : nil) {
             let targetWantsMRC = (overrides[job.id]?.rebuildScan ?? true)
                 && classification == .scanColour && target != .maximumQuality
+                && inspections[job.id]?.canRebuild(.scanColour) != false
+                // Rebuilt all the same, but the other version is the one delivered and priced.
+                && scanPreference != .realPaper
             let shippedWasMRC = shipped.variant == .mrc
             if targetWantsMRC == shippedWasMRC {
                 // Qualities are measured one at a time: the shipped one's figure may still be coming.
@@ -3503,7 +3846,7 @@ final class QueueViewModel: ObservableObject {
         return (row.originalBytes, shipped.bytes)
     }
 
-    /// The versions popover's radio list (design screen 07), one entry point for all four display
+    /// Puts one of a file's offered versions in use, one entry point for all four display
     /// keys. The partition is total, and each arm owns its own guarding:
     ///
     /// - `.shipped` is already in use — no guard, no insert, no state change;
@@ -3521,6 +3864,15 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    /// `useCard` for a view that offers to look again: false, with nothing done or recorded against
+    /// the row, when the finished file is not where it was saved.
+    @discardableResult
+    func useCardIfStillSaved(_ key: VersionCardKey, for job: ToolJob) async -> Bool {
+        guard isFinishedFileThere(job.id) else { return false }
+        await useCard(key, for: job)
+        return true
+    }
+
     /// Switch the row back to its untouched input (design screen 07 makes the Original row a radio
     /// target). The original is COPIED — never moved, never appended to, never parked: it stays
     /// exactly where the user keeps it (spec §6.4).
@@ -3528,9 +3880,10 @@ final class QueueViewModel: ObservableObject {
     /// With no room to keep the version it takes away, the switch is refused and nothing changes.
     private func useOriginalReference(for job: ToolJob) async {
         guard !isRunning, !isUpdating() else { return }
-        // Checked and set in this synchronous prefix, before the first await — a second tap must
-        // observe the guard already taken.
-        guard !switchesInFlight.contains(job.id) else { return }
+        // Checked and set in this synchronous prefix, before anything is waited for — a second tap
+        // must observe the guard already taken.
+        guard await beginSwitchByHand(job.id) else { return }
+        defer { endSwitch(job.id) }
         guard let row = versions(for: job),
               let shipped = row.shipped,
               let originalURL = row.originalURL,
@@ -3539,9 +3892,6 @@ final class QueueViewModel: ObservableObject {
               // changed is not the original.
               shipped.variant != .original
                 || Self.isFromAnotherOriginal(shipped, now: FileStamp(originalURL)) else { return }
-
-        switchesInFlight.insert(job.id)
-        defer { endSwitch(job.id) }
 
         let fm = FileManager.default
         guard fm.fileExists(atPath: shipped.url.path) else {
@@ -3651,13 +4001,13 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
-    /// The popover's switch, and its "Use this" per card. Instant when the parked file still
+    /// The switch to a parked version. Instant when the parked file still
     /// exists; if the RUNNER-UP has vanished, honestly re-runs the job and applies the requested
     /// switch on completion (R10).
     ///
     /// Returns whether the switch LANDED synchronously — the only truthful seam for a caller
-    /// (`ChangeQualitySheet.confirm`) that needs to know without inferring it from a side-effect
-    /// dictionary some failure arms never touch (review finding, R12). A hand-off to
+    /// that needs to know without inferring it from a side-effect dictionary some failure arms
+    /// never touch. A hand-off to
     /// `rerunForSwitch` has not landed by the time this returns — the re-run's own tail decides
     /// that later — so it reports `false` here too, same as every other non-landed arm.
     @discardableResult
@@ -3666,17 +4016,38 @@ final class QueueViewModel: ObservableObject {
         // starting and phase 2 reaching it, so without this guard a switch here could start a
         // second engine run for the same file phase 2's commit is about to replace.
         guard !isRunning, !isUpdating() else { return false }
-        // Re-entrancy guard: a second tap (either slot, or the popover's "Use this") before the
+        // Re-entrancy guard: a second tap (either slot) before the
         // first switch lands would otherwise interleave two swaps on the same paths off-main-actor.
         // `switchesInFlight` is `@Published`, so inserting/removing it already republishes the
         // view on its own — no `publishJobs()` call is needed purely to reflect membership.
-        // Must be checked and set in this synchronous prefix, before the first `await`.
-        guard !switchesInFlight.contains(job.id) else { return false }
+        // Must be checked and set in this synchronous prefix, before anything is waited for.
+        func version(in slot: VersionSlot) -> FileVersion? {
+            slot == .runnerUp ? versions(for: job)?.runnerUp : versions(for: job)?.previous
+        }
+        let wanted = version(in: slot)
+        guard await beginSwitchByHand(job.id) else { return false }
+        // A preference that was switching the row may have moved the version to another place.
+        func isWanted(_ version: FileVersion?) -> Bool {
+            guard let version, let wanted else { return false }
+            return version.variant == wanted.variant && version.preset == wanted.preset
+                && version.bytes == wanted.bytes && version.source == wanted.source
+        }
+        let places: [VersionSlot] = [slot, .runnerUp, .previous]
+        guard let place = places.first(where: { isWanted(version(in: $0)) }) else {
+            endSwitch(job.id)
+            return isWanted(versions(for: job)?.shipped)
+        }
+        return await putInUse(place, for: job)
+    }
+
+    /// The switch itself. The caller holds the row's guard, which this releases.
+    private func putInUse(_ slot: VersionSlot, for job: ToolJob) async -> Bool {
         guard let row = versions(for: job),
               let shipped = row.shipped,
-              let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return false }
-
-        switchesInFlight.insert(job.id)
+              let parked = slot == .runnerUp ? row.runnerUp : row.previous else {
+            endSwitch(job.id)
+            return false
+        }
         // What an earlier press said is not about this one.
         clearKeptNote(job.id)
         // Cleared before every return except the hand-off to `rerunForSwitch`, which owns clearing
@@ -3738,10 +4109,11 @@ final class QueueViewModel: ObservableObject {
             // seeding in `compress()` states that a parked file may be permanently absent while its
             // row still OWNS that path, and that an allocation must be kept off it by the record
             // rather than by the file happening to exist. Dropping the slot frees a name the row
-            // still owns; the card the popover keeps listing simply re-reports this same message.
+            // still owns; the version still listed simply re-reports this same message.
             // Offered only where it can be done: not at the quality in use, which has nothing to redo,
             // and not for a copy of the original, which no quality makes.
             let canRemake = parked.preset != row.rowPreset && parked.variant != .original
+                && !isRebuildRuledOut(for: parked, of: job.id)
                 && !isFutileAttempt(job.id, at: parked.preset)
                 && FileStamp(job.url) != nil && !Self.isFromAnotherOriginal(parked, now: FileStamp(job.url))
             noteKept(job.id, "That version is no longer available"
@@ -3875,8 +4247,12 @@ final class QueueViewModel: ObservableObject {
     /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
     /// leave the previous attempt's failure note.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
+        // A version the person has put in use answers the row's question, which no preference may
+        // then answer otherwise.
+        pendingConsents.removeAll { $0 == id }
         forgetRefusedRead(id)
         clearKeptNote(id)
+        failedChanges[id] = nil
     }
 
     /// Drops what was said about a version that was kept, and leaves where a new file went.
@@ -3900,20 +4276,20 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
-    /// The version in use as the versions menu names it, with its size where another shares the name.
+    /// The version in use by name, with its size where another shares the name.
     private func keptName(_ id: ToolJob.ID) -> String {
         guard let row = versionStore.versions(for: id), let shipped = row.shipped else { return "current" }
-        let isShared = [row.runnerUp, row.previous].contains { $0?.variant == shipped.variant }
-        return isShared ? VersionsPopoverContent.cardTitle(bytes: shipped.bytes, variant: shipped.variant)
-            : VersionsPopoverContent.name(of: shipped.variant)
+        let name = row.name(of: shipped)
+        guard [row.runnerUp, row.previous].contains(where: { $0.map(row.name(of:)) == name }) else { return name }
+        return "\(name) · \(ByteCountFormatter.string(fromByteCount: Int64(shipped.bytes), countStyle: .file))"
     }
 
     private func stillInUse(_ id: ToolJob.ID) -> String {
         "\u{201C}\(keptName(id))\u{201D} is still the version in use."
     }
 
-    /// Whether the file in use is where it was delivered: only then does a note say it is kept.
-    private func isInUseThere(_ id: ToolJob.ID) -> Bool {
+    /// Whether the file in use is still where it was saved. It looks at the disk and records nothing.
+    func isFinishedFileThere(_ id: ToolJob.ID) -> Bool {
         guard let url = versionStore.versions(for: id)?.shipped?.url else { return false }
         return FileManager.default.fileExists(atPath: url.path)
     }
@@ -3921,7 +4297,7 @@ final class QueueViewModel: ObservableObject {
     /// The one message for a switch attempt that failed with the shipped file left exactly as it was.
     private func reportKeptVersion(_ id: ToolJob.ID, _ error: Error) {
         let why = Self.words(for: error)
-        if isInUseThere(id) {
+        if isFinishedFileThere(id) {
             noteKept(id, why.map { "\($0) \(stillInUse(id))" }
                 ?? "Switch failed. \(stillInUse(id)) Try again.")
         } else {
@@ -3970,7 +4346,7 @@ final class QueueViewModel: ObservableObject {
         // fails silently. Asked when it is noted: what is in use by then.
         func unavailable() -> String {
             "That version is no longer available."
-                + (isInUseThere(id) ? " \(stillInUse(id))" : "")
+                + (isFinishedFileThere(id) ? " \(stillInUse(id))" : "")
         }
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in
@@ -4096,7 +4472,7 @@ final class QueueViewModel: ObservableObject {
                                              lacksFormFields: lost.shipped),
                              for: id)
         versionStore.setSearchable(searchable, card: .runnerUp, for: id)
-        // No consent sheet is queued here, deliberately: the user has just named the variant they
+        // No question is queued here, deliberately: the user has just named the variant they
         // want, so there is no choice left to put to them.
         do {
             try await makeShipped(.runnerUp, for: job)

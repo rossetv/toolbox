@@ -1073,7 +1073,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.pendingConsents, [first, second],
                        "FIFO across files — the sheet surfaces the head")
 
-        await model.resolveConsent(first, keepRebuilt: true)
+        await model.resolveConsent(first, keeping: .mrc)
 
         XCTAssertEqual(model.pendingConsents, [second],
                        "the answered row leaves; the rest keep their order")
@@ -1146,13 +1146,13 @@ final class QueuePassTests: XCTestCase {
     /// with — here it has to be switched in, because the gs output won the provisional gate. The
     /// undo leg is the point of the second half: the demoted variant stays parked, so the versions
     /// capsule can still put it back.
-    func testRebuildWithoutAskingSkipsConsentAndKeepsRebuilt() async throws {
+    func testAnOlderRebuildWithoutAskingSettingStillKeepsSharpText() async throws {
         let suite = "toolbox.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "rebuildScansWithoutAsking")
         let env = try HeavyEnv(defaults: defaults)
         let model = env.model
-        model.rebuildWithoutAsking = true
         env.stub.script = { _, _ in Self.gsWonPair() }
         let id = try await env.addRow()
 
@@ -1165,8 +1165,6 @@ final class QueuePassTests: XCTestCase {
         }
 
         XCTAssertTrue(model.pendingConsents.isEmpty, "the preference answers the question")
-        XCTAssertTrue(defaults.bool(forKey: "rebuildScansWithoutAsking"),
-                      "the promise outlives the session that made it — renaming the key orphans it")
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
         XCTAssertEqual(row.shipped?.bytes, HeavyEnv.heavyBytes)
         XCTAssertEqual(TestSupport.fileSize(try XCTUnwrap(row.shipped?.url)), HeavyEnv.heavyBytes,
@@ -1183,7 +1181,7 @@ final class QueuePassTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         let env = try HeavyEnv(ocrEngine: ocr, defaults: defaults)
-        env.model.rebuildWithoutAsking = true
+        await env.model.setScanPreference(.sharpText)
         env.model.ocrOn = ocr != nil
         env.stub.script = { _, _ in Self.gsWonPair() }
         let id = try await env.addRow()
@@ -1305,7 +1303,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(before.searchableByCard[.shipped], true)
         XCTAssertEqual(before.searchableByCard[.runnerUp], false)
 
-        await model.resolveConsent(id, keepRebuilt: false)
+        await model.resolveConsent(id, keeping: .plain)
 
         XCTAssertTrue(model.pendingConsents.isEmpty)
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
@@ -1420,8 +1418,8 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: runnerUpURL),
                        Data(repeating: 0x48, count: HeavyEnv.normalBytes))
         XCTAssertNil(model.recompressErrors[id], "the switch landed — there is nothing to report")
-        XCTAssertEqual(model.pendingConsents, [id],
-                       "a switch re-run asks nothing new: the user has just named the variant")
+        XCTAssertTrue(model.pendingConsents.isEmpty,
+                      "a switch re-run asks nothing: the user has just named the variant")
     }
 
     /// The demoted file's claim travels with it into the `.previous` slot — never recomputed —
@@ -1486,7 +1484,7 @@ final class QueuePassTests: XCTestCase {
                        .failed("Toolbox couldn't add the text to this PDF."))
         // Changing the quality again drops the notes, not the reason.
         model.preset = .balanced
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(outcome(model, id)?.ocr,
                        .failed("Toolbox couldn't add the text to this PDF."))
         XCTAssertEqual(model.standing(of: try job(model, id)), .note)
@@ -1574,7 +1572,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.pendingConsents, [id])
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertTrue(model.pendingConsents.isEmpty)
 
         model.preset = .smallestSize
@@ -1730,7 +1728,7 @@ final class QueuePassTests: XCTestCase {
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
         XCTAssertTrue(exists(row.shipped?.url))
         XCTAssertTrue(exists(row.runnerUp?.url), "the other version is still there to choose")
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(model.versions(for: try job(model, id))?.shipped?.variant, .mrc)
     }
 
@@ -1857,7 +1855,8 @@ final class QueuePassTests: XCTestCase {
 
     func testACancelledResumeRecordsOnlyTheFilesItCompressed() async throws {
         let ocr = ResumedReads(base: StubOCREngine(document: added))
-        let env = try HeavyEnv(ocrEngine: ocr)
+        // One lane for the reads still owed, one for the new file.
+        let env = try HeavyEnv(ocrEngine: ocr, lanes: 2)
         let model = env.model
         model.ocrOn = true
         model.add(try copies(of: env.input, count: 5))
@@ -1870,14 +1869,17 @@ final class QueuePassTests: XCTestCase {
         model.add([new])
         try await waitUntil(timeout: 10) { model.jobs.count == 6 }
         model.compress()
-        try await waitUntil(timeout: 20) { ocr.heldCount == 2 }
+        // The new file is finished first: a stop before that would be a stopped batch.
+        try await waitUntil(timeout: 20) {
+            ocr.heldCount == 1 && model.jobs.last.flatMap { self.outcome(model, $0.id) } != nil
+        }
         model.cancel()
         await ocr.gate.open()
         try await waitUntil(timeout: 20) { !model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
         XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
-        XCTAssertEqual(recorded.failureNote, "cancelled")
+        XCTAssertNil(recorded.failureNote)
     }
 
     /// A file delivered but not read, its read cancelled.
@@ -2210,7 +2212,7 @@ final class QueuePassTests: XCTestCase {
         updating = true
         let switched = await model.useVersion(.runnerUp, for: try job(model, id))
         await model.useCard(.originalReference, for: try job(model, id))
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
 
         XCTAssertFalse(switched)
         XCTAssertEqual(model.versions(for: try job(model, id))?.shipped, shipped)
@@ -2342,7 +2344,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 15) { ocr.recogniseCallCount == 1 }
 
-        let answer = Task { await model.resolveConsent(id, keepRebuilt: true) }
+        let answer = Task { await model.resolveConsent(id, keeping: .mrc) }
         try await waitUntil(timeout: 5) { model.pendingConsents.isEmpty }
         await reading.open()
         await answer.value
@@ -2374,7 +2376,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
 
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         await gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
 

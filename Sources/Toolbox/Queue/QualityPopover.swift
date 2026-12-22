@@ -18,6 +18,9 @@ struct QualityPopover: View {
 
     var body: some View {
         Self.presetList(rows: Self.rows(for: model), selected: model.preset) { model.preset = $0 }
+            // A finished file is priced only while something shows the figures.
+            .onAppear { model.priceFinishedRows() }
+            .onDisappear { model.stopPricingFinished() }
     }
 
     /// Takes the rows ready-made, so each file's size is read once per redraw, not once per preset.
@@ -32,7 +35,6 @@ struct QualityPopover: View {
                         isSelected: selected == preset,
                         trailingValue: totalText(rows: rows, candidate: preset),
                         badge: preset == .balanced ? "RECOMMENDED" : nil,
-                        showsUnselectedIndicator: false,
                         action: { select(preset) }
                     )
                 }

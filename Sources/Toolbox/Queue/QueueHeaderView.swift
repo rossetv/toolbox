@@ -9,8 +9,9 @@ import AppKit
 import SwiftUI
 
 /// The window's top strip: the file count, verb chips and save destination while files are ready,
-/// the progress bar while a run is on, and otherwise the result and its detail line. Owns the `⋯` button and its three-item menu (Recent batches…,
-/// Where files are saved…, About Toolbox) in every state that shows it.
+/// the progress bar while a run is on, and otherwise the result and its detail line. Owns the `⋯`
+/// button and its menu (Recent batches…, Where files are saved…, what a colour scan keeps, About
+/// Toolbox) in every state that shows it.
 struct QueueHeaderView: View {
     @ObservedObject var model: QueueViewModel
     let state: QueueScreenState
@@ -290,9 +291,11 @@ struct QueueHeaderView: View {
         }
     }
 
-    /// The files in this run, not every row in the list.
+    /// The files in this run, not every row in the list. A change of quality counts every file it
+    /// set out to change, those already put back from a kept version too.
     static func workingTitle(model: QueueViewModel) -> String {
-        "Working on \(QueueByteFormat.count(model.runTotalCount, "file"))"
+        let changing = model.isChangingQuality ? model.qualityRun?.before.count : nil
+        return "Working on \(QueueByteFormat.count(changing ?? model.runTotalCount, "file"))"
     }
 
     /// Never 100%: a row's own fraction can round to it before the row has landed.
@@ -306,6 +309,16 @@ struct QueueHeaderView: View {
         Menu {
             Button("Recent batches…", action: onRecentBatches)
             Button("Where files are saved…", action: onChooseFolder)
+            Divider()
+            Picker("Colour scans that come out two ways", selection: Binding(
+                get: { model.scanPreference },
+                set: { preference in Task { await model.setScanPreference(preference) } })) {
+                Text("Ask me each time").tag(ScanPreference.ask)
+                Text("Always keep sharp text").tag(ScanPreference.sharpText)
+                Text("Always keep real paper").tag(ScanPreference.realPaper)
+            }
+            .pickerStyle(.inline)
+            Divider()
             Button("About Toolbox", action: onAbout)
         } label: {
             Image(systemName: "ellipsis")

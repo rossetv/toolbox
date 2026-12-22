@@ -13,10 +13,11 @@ enum VersionPreview {
 
     /// Opens all of `versions` or, when a copy cannot be made, none, and returns false.
     @MainActor
-    static func open(_ versions: [(key: VersionCardKey, version: FileVersion)], of original: URL) async -> Bool {
+    static func open(_ versions: [(key: VersionCardKey, version: FileVersion, name: String)],
+                     of original: URL) async -> Bool {
         var urls: [URL] = []
-        for (key, version) in versions {
-            guard let url = try? await url(for: key, version: version, of: original) else { return false }
+        for (key, version, name) in versions {
+            guard let url = try? await url(for: key, version: version, named: name, of: original) else { return false }
             urls.append(url)
         }
         urls.forEach { NSWorkspace.shared.open($0) }
@@ -24,7 +25,8 @@ enum VersionPreview {
     }
 
     /// Not on the main actor: copying a large file must not stall the window.
-    static func url(for key: VersionCardKey, version: FileVersion, of original: URL) async throws -> URL {
+    static func url(for key: VersionCardKey, version: FileVersion, named name: String,
+                    of original: URL) async throws -> URL {
         guard key == .runnerUp || key == .previous else { return version.url }
         let fm = FileManager.default
         // The folder shape the launch sweep removes.
@@ -35,18 +37,10 @@ enum VersionPreview {
         var stem = original.deletingPathExtension().lastPathComponent
         // A file name holds 255 bytes, and the label and extension need their share.
         while stem.utf8.count > 200 { stem.removeLast() }
-        let copy = folder.appendingPathComponent("\(stem) (\(label(version.variant))).pdf")
+        let copy = folder.appendingPathComponent("\(stem) (\(name)).pdf")
         try fm.copyItem(at: version.url, to: copy)
         fm.unlockCopy(at: copy)
         try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: copy.path)
         return copy
-    }
-
-    private static func label(_ variant: EngineVariant) -> String {
-        switch variant {
-        case .mrc: return "Rebuilt"
-        case .plain: return "Photographs"
-        case .original: return "Original"
-        }
     }
 }
