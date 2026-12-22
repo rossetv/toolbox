@@ -273,6 +273,26 @@ final class PopoverLogicTests: XCTestCase {
             cards: [(.shipped, shipped)], highlighted: nil))
     }
 
+    func testAVersionMadeFromAnOlderOriginalSaysSoWhateverItIs() throws {
+        let original = try Fixtures.uniqueURL("lease.pdf")
+        try Data("first".utf8).write(to: original)
+        let source = FileStamp(original)
+        var row = RowVersions(originalBytes: 5, lastAttemptPreset: .balanced)
+        row.originalURL = original
+        let versions = [EngineVariant.mrc, .plain, .original].map {
+            FileVersion(url: original, bytes: 1, preset: .balanced, variant: $0, source: source)
+        }
+        XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, versions[2], of: row),
+                       "Never modified, still in its folder.")
+
+        try Data("edited since".utf8).write(to: original)
+
+        for version in versions {
+            XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, version, of: row),
+                           "Made from the original before it changed.", "\(version.variant)")
+        }
+    }
+
     // MARK: VersionPreview
 
     func testAParkedVersionOpensAsAReadOnlyCopy() async throws {

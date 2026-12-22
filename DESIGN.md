@@ -535,7 +535,9 @@ the capsule. Header: thumbnail + filename + "Switch any time before you quit" + 
 `RadioRow`s (`showsUnselectedIndicator: true` — the one place a hollow ring shows on
 unselected rows): **Rebuilt · {size}** (selected, accent subtitle "In use. Text sharp,
 paper texture smoothed."), **Photographs · {size}** ("Pages untouched, only lighter."),
-**Original · {size}** ("Never modified, still in its folder."). Selecting swaps the file
+**Original · {size}** ("Never modified, still in its folder."). A version or a copy of the
+original made before the original changed says only "Made from the original before it
+changed.", whichever of the three it is. Selecting swaps the file
 on disk instantly. A version made from an original that has since changed is saved beside the
 file in use, never over it, and the Original row then offers the file as it is now. Footer: full-width `SecondaryButton` "Compare versions…" (opens both in
 Preview). Searchability suffixes on each subtitle are a recorded divergence — see §11.
@@ -668,6 +670,7 @@ stands for.
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |
 | Versions popover — original subtitle | "Never modified, still in its folder." |
+| Versions popover — made from an earlier original | "Made from the original before it changed." |
 | Finished — some pages in letters the text cannot hold | "Some pages aren't searchable. Toolbox can't add this alphabet yet." |
 | Versions popover — compare | "Compare versions…" |
 | Change quality — title | "Different quality for these {n} files" |

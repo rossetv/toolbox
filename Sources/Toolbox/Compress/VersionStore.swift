@@ -19,6 +19,13 @@ struct FileVersion: Equatable {
     var source: FileStamp?
     /// The original had form fields to fill in, and this file has none.
     var lacksFormFields = false
+
+    /// Whether the original has been replaced or edited since this version was made from it. False
+    /// when either is unknown.
+    func isFromAnotherOriginal(than now: FileStamp?) -> Bool {
+        guard let source, let now else { return false }
+        return now != source
+    }
 }
 
 /// The two parked slots a row can hold. The shipped version has no slot — it is the user's
@@ -84,9 +91,7 @@ struct RowVersions: Equatable {
         if let previous { out.append((.previous, previous)) }
         let isListed = { (url: URL) in
             [shipped, runnerUp, previous].compactMap { $0 }.contains { version in
-                guard version.variant == .original else { return false }
-                guard let source = version.source, let now = FileStamp(url) else { return true }
-                return source == now
+                version.variant == .original && !version.isFromAnotherOriginal(than: FileStamp(url))
             }
         }
         if let originalURL, !isListed(originalURL) {

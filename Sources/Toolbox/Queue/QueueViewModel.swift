@@ -1519,8 +1519,7 @@ final class QueueViewModel: ObservableObject {
     /// Whether the original has been replaced or edited since `version` was made from it. False when
     /// either is unknown.
     private static func isFromAnotherOriginal(_ version: FileVersion?, now: FileStamp?) -> Bool {
-        guard let source = version?.source, let now else { return false }
-        return now != source
+        version?.isFromAnotherOriginal(than: now) == true
     }
 
     /// A row joining the run in flight needs everything `compress()` seeds for the rows that
