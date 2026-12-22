@@ -450,24 +450,28 @@ struct CompressEngine {
 
     /// Whether nothing about the document as a whole rules out rebuilding it as a black-and-white
     /// scan. A page can still decline once it is rendered.
-    static func canRebuildBilevel(_ document: PDFDocument) -> Bool {
+    static func canRebuildBilevel(_ document: PDFDocument) throws -> Bool {
         // The rebuild is a fresh document of bitmaps: bookmarks, annotations and form fields
         // cannot be carried over.
         guard (1...maxBilevelPages).contains(document.pageCount), document.outlineRoot == nil else {
             return false
         }
-        return (0..<document.pageCount).allSatisfy { document.page(at: $0)?.annotations.isEmpty == true }
+        return try (0..<document.pageCount).allSatisfy {
+            try Task.checkCancellation()
+            return document.page(at: $0)?.annotations.isEmpty == true
+        }
     }
 
     /// The same question for the MRC hybrid rebuild of a colour scan.
-    static func canRebuildMRC(_ document: PDFDocument) -> Bool {
+    static func canRebuildMRC(_ document: PDFDocument) throws -> Bool {
         // A fresh document again, so bookmarks would be lost.
         guard (1...maxMRCPages).contains(document.pageCount), document.outlineRoot == nil else {
             return false
         }
         // One complex page rules out the whole document before any rasterising, because the
         // fallback path rasterises and rasterising text is destruction.
-        return (0..<document.pageCount).allSatisfy {
+        return try (0..<document.pageCount).allSatisfy {
+            try Task.checkCancellation()
             guard let page = document.page(at: $0) else { return false }
             return MRCClassifier.structure(of: page) == .simpleSingleImage
         }
@@ -494,7 +498,7 @@ struct CompressEngine {
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument(url: input), Self.canRebuildBilevel(document) else { return nil }
+        guard let document = PDFDocument(url: input), try Self.canRebuildBilevel(document) else { return nil }
 
         // A searchable OCR text layer is carried over — extracted per page and re-embedded on the
         // rebuilt page (below) — because the common way a scan reaches Rung 2 with text is this
@@ -615,7 +619,7 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument(url: input), Self.canRebuildMRC(document) else { return nil }
+        guard let document = PDFDocument(url: input), try Self.canRebuildMRC(document) else { return nil }
 
         var pages: [MRCComposer.Page] = []
         var verdicts: [MRCPageVerdict] = []

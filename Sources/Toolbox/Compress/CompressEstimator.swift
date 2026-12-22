@@ -220,8 +220,8 @@ struct CompressEstimator {
     /// Whether the engine could rebuild the whole document, which a sample of it cannot tell.
     private static func mayRebuild(_ document: PDFDocument, type: PDFContentType, mrcEligible: Bool) -> Bool {
         switch type {
-        case .scanColour: return mrcEligible && CompressEngine.canRebuildMRC(document)
-        case .scanBilevel: return CompressEngine.canRebuildBilevel(document)
+        case .scanColour: return mrcEligible && (try? CompressEngine.canRebuildMRC(document)) == true
+        case .scanBilevel: return (try? CompressEngine.canRebuildBilevel(document)) == true
         case .bornDigital, .mixedColour: return false
         }
     }
