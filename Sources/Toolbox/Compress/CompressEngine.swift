@@ -35,6 +35,12 @@ struct AttachedFilesError: LocalizedError {
     var errorDescription: String? { "Has files attached that compressing would lose. Left unchanged." }
 }
 
+/// PDFKit does not count every page the file holds, so a result missing some would pass as whole.
+/// Shown to the user the way `AttachedFilesError` is.
+struct DamagedPagesError: LocalizedError {
+    var errorDescription: String? { "Damaged: some of its pages would be lost. Left unchanged." }
+}
+
 /// A page attempt that cannot even fall back — the full-page render itself failed, so there is
 /// no JPEG to ship. Thrown by `mrcPage` and caught in `mrcCompress`, where it becomes a
 /// whole-document decline (D10): a hybrid missing one page is never composed.
@@ -150,8 +156,12 @@ struct CompressEngine {
         case .corrupt: throw CompressError.corrupt
         }
         // Ghostscript turns a portfolio into one of its attached files, without the cover.
-        if let document = PDFDocument(url: input), document.isPortfolio, document.attachedFileCount > 0 {
+        let source = PDFDocument(url: input)
+        if let source, source.isPortfolio, source.attachedFileCount > 0 {
             throw AttachedFilesError()
+        }
+        if source?.holdsUncountedPages == true {
+            throw DamagedPagesError()
         }
 
         let inputSize = Self.fileSize(input)

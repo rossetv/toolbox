@@ -313,6 +313,22 @@ enum Fixtures {
         return url.canonical
     }
 
+    /// Six pages in two groups, where the first says two and holds three, so the total says five.
+    static func miscountedGroupPDF(padding: Int = 0) throws -> URL {
+        let page = "/MediaBox [ 0 0 612 792 ] /Resources << >> >>"
+        func group(_ first: Int, count: Int) -> String {
+            "<< /Type /Pages /Parent 2 0 R /Kids [ \(first) 0 R \(first + 1) 0 R \(first + 2) 0 R ] /Count \(count) >>"
+        }
+        return try rawPDF([
+            rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            rawObject(2, "<< /Type /Pages /Kids [ 3 0 R 4 0 R ] /Count 5 >>"),
+            rawObject(3, group(5, count: 2)),
+            rawObject(4, group(8, count: 3)),
+            rawStream(11, body: Data(repeating: 0x20, count: padding)),
+        ] + (5...10).map { rawObject($0, "<< /Type /Page /Parent \($0 < 8 ? 3 : 4) 0 R \(page)") },
+                          root: 1, name: "miscounted.pdf")
+    }
+
     /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
     /// each of `names`, as a portfolio when `portfolio`.
     static func attaching(_ contents: String, to source: URL, names: [String] = ["note.txt"],

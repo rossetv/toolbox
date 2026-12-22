@@ -179,7 +179,7 @@ struct CompressEstimator {
         if size < smallFileBytes, !isRebuilt { return input }
 
         let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
-        guard pages.count == document.pageCount else { return nil }
+        guard pages.count == document.pageCount, !document.holdsUncountedPages else { return nil }
         // Attached files belong to no page, so a sample's ratio says nothing about them.
         if hasAttachments(document, pages: pages) { return size < smallFileBytes ? input : nil }
 

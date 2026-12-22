@@ -50,7 +50,7 @@ extension PDFDocument {
     /// False when the tree cannot be read, or disagrees with PDFKit on the number of pages: there
     /// is then nothing sound to compare with.
     func hasMisplacedPages(sample: Int? = nil, page only: Int? = nil) -> Bool {
-        guard let expected = pageTreeLeaves() else { return false }
+        guard let expected = pageTreeLeaves(), expected.count == pageCount else { return false }
         let indices = only.map { [$0] }
             ?? PDFService.sampleIndices(count: pageCount, sample: sample ?? pageCount)
         return indices.filter(expected.indices.contains).contains { index in
@@ -60,7 +60,10 @@ extension PDFDocument {
 
     /// Whether the page tree can be read and holds as many pages as PDFKit counts. When it does
     /// not, there may be pages that PDFKit never returns.
-    var hasSoundPageTree: Bool { pageTreeLeaves() != nil }
+    var hasSoundPageTree: Bool { pageTreeLeaves()?.count == pageCount }
+
+    /// Whether the page tree holds pages beyond those PDFKit counts, and so never returns.
+    var holdsUncountedPages: Bool { (pageTreeLeaves()?.count ?? 0) > pageCount }
 
     /// Whether the catalog makes the document a portfolio: a cover around its attached files.
     var isPortfolio: Bool {
@@ -102,8 +105,9 @@ extension PDFDocument {
         return count
     }
 
-    /// The page dictionaries in page-tree order, or nil when the tree is damaged. The same node may
-    /// legally appear twice, so cycles are stopped by the limits, not by remembering nodes.
+    /// The page dictionaries in page-tree order, or nil when the tree cannot be read. It stops at the
+    /// first page beyond `pageCount`, so a longer result means the tree holds more. The same node
+    /// may legally appear twice, so cycles are stopped by the limits, not by remembering nodes.
     private func pageTreeLeaves() -> [CGPDFDictionaryRef]? {
         let count = pageCount
         var root: CGPDFDictionaryRef?
@@ -129,7 +133,7 @@ extension PDFDocument {
             }
             return true
         }
-        guard collect(root, depth: 0), leaves.count == count else { return nil }
+        guard collect(root, depth: 0) || leaves.count > count else { return nil }
         return leaves
     }
 }

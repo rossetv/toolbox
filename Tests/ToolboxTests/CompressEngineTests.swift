@@ -719,15 +719,27 @@ extension CompressEngineTests {
         }
     }
 
+    /// PDFKit counts five of the six pages, so a result of five would be delivered as whole.
+    func testAFileWithAMiscountedPageGroupIsLeftAloneWithAReason() async throws {
+        let input = try Fixtures.miscountedGroupPDF()
+        XCTAssertEqual(PDFDocument(url: input)?.pageCount, 5, "precondition")
+        try await assertLeftAlone(input, engine: makeEngine(), saying: "pages would be lost")
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
+        try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)
+    }
+
+    private func assertLeftAlone(_ input: URL, engine: CompressEngine, saying reason: String,
+                                 line: UInt = #line) async throws {
         let original = try Data(contentsOf: input)
         let output = input.deletingLastPathComponent().appendingPathComponent("left-out.pdf")
         do {
             let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
             XCTFail("expected a refusal, got \(outcome)", line: line)
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("files attached"),
+            XCTAssertTrue(error.localizedDescription.contains(reason),
                           error.localizedDescription, line: line)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), line: line)
@@ -751,7 +763,7 @@ extension CompressEngineTests {
             do {
                 let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
                 XCTFail("expected a failure for \(scan.type), got \(outcome)")
-            } catch is CompressError {}
+            } catch is DamagedPagesError {}
             XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), "\(scan.type)")
         }
     }

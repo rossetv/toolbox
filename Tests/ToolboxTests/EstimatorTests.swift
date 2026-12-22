@@ -439,6 +439,19 @@ final class EstimatorTests: XCTestCase {
         }
     }
 
+    /// The engine refuses the whole file, which a sample of its pages would not show.
+    func testALargeFileWithUncountedPagesIsNotEstimated() async throws {
+        // Over the size under which the whole file is run.
+        let input = try Fixtures.miscountedGroupPDF(padding: 600_000)
+        XCTAssertEqual(PDFDocument(url: input)?.pageCount, 5, "precondition")
+        let estimator = CompressEstimator(analyser: FixedAnalyser(pages: 5), engine: RatioEngine(),
+                                          timer: ManualTimer().timer)
+
+        let analysis = await estimator.lastAnalysis(input)
+
+        XCTAssertEqual(analysis.estimates.count, 0)
+    }
+
     // MARK: in the queue
 
     @MainActor
