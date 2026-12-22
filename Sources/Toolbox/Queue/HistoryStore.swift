@@ -140,15 +140,28 @@ final class HistoryStore: ObservableObject {
     @Published private(set) var lifetimeSavedBytes: Int = 0
 
     private let fileURL: URL
+    /// The file on disk holds more than was loaded from it, so it is copied aside before the first
+    /// write replaces it.
+    private var mustKeepCopy = false
 
-    /// The on-disk envelope (spec §6.9): `{"version":1,…}`. A foreign or absent/corrupt version
-    /// starts empty in memory and is NEVER written back until the next `record()` — so a file from
-    /// a future version of the app is left untouched on disk rather than being clobbered by an
-    /// empty one the moment this launch happens to read it.
-    private struct Envelope: Codable {
+    /// The on-disk envelope (spec §6.9): `{"version":1,…}`.
+    private struct Envelope<Batch: Codable>: Codable {
         let version: Int
-        let batches: [HistoryBatch]
+        let batches: [Batch]
         let lifetimeSavedBytes: Int
+    }
+
+    /// An entry that will not decode is nil rather than failing the whole file.
+    private struct Loaded: Codable {
+        let batch: HistoryBatch?
+
+        init(from decoder: Decoder) throws {
+            batch = try? HistoryBatch(from: decoder)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try batch?.encode(to: encoder)
+        }
     }
 
     /// The production directory (Application Support/Toolbox), shared by the instance's default
@@ -167,13 +180,17 @@ final class HistoryStore: ObservableObject {
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         fileURL = root.appendingPathComponent("history.json")
         guard let data = try? Data(contentsOf: fileURL),
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              let envelope = try? JSONDecoder().decode(Envelope<Loaded>.self, from: data),
               envelope.version == Self.currentVersion else {
-            return   // absent, corrupt or foreign — start empty, leave the file on disk untouched
+            // Absent, unreadable or from another version: start empty.
+            mustKeepCopy = FileManager.default.fileExists(atPath: fileURL.path)
+            return
         }
+        let loaded = envelope.batches.compactMap(\.batch)
+        mustKeepCopy = loaded.count < envelope.batches.count
         // The retention cap is otherwise enforced only on write (`record(_:)`); a decoded envelope
         // is a trust boundary too (hand-edited or corrupted on disk), so it gets the same bound.
-        batches = Array(envelope.batches.prefix(Self.retentionLimit))
+        batches = Array(loaded.prefix(Self.retentionLimit))
         lifetimeSavedBytes = envelope.lifetimeSavedBytes
     }
 
@@ -215,6 +232,25 @@ final class HistoryStore: ObservableObject {
         let envelope = Envelope(version: Self.currentVersion, batches: batches,
                                 lifetimeSavedBytes: lifetimeSavedBytes)
         guard let data = try? JSONEncoder().encode(envelope) else { return }
+        if mustKeepCopy {
+            // No copy, no write: losing this batch beats losing what is already there.
+            guard keepCopy() else { return }
+            mustKeepCopy = false
+        }
         try? data.write(to: fileURL, options: .atomic)
+    }
+
+    /// Copies the file beside itself under the first free name, never over an earlier copy.
+    private func keepCopy() -> Bool {
+        let files = FileManager.default
+        guard files.fileExists(atPath: fileURL.path) else { return true }
+        let folder = fileURL.deletingLastPathComponent()
+        var number = 1
+        var copy: URL
+        repeat {
+            copy = folder.appendingPathComponent("history-backup-\(number).json")
+            number += 1
+        } while files.fileExists(atPath: copy.path)
+        return (try? files.copyItem(at: fileURL, to: copy)) != nil
     }
 }

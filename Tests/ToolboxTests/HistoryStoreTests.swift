@@ -177,7 +177,7 @@ final class HistoryStoreTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: envelope).write(to: fileURL)
 
         let store = HistoryStore(directory: root)
-        XCTAssertTrue(store.batches.isEmpty, "a non-file folderURL must fail the whole envelope, not be adopted")
+        XCTAssertTrue(store.batches.isEmpty, "a non-file folderURL must be dropped, not adopted")
     }
 
     // MARK: day grouping
@@ -240,6 +240,48 @@ final class HistoryStoreTests: XCTestCase {
                           "a record after the foreign read now owns the file")
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: afterRecord) as? [String: Any])
         XCTAssertEqual(object["version"] as? Int, 1)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("history-backup-1.json")),
+                       originalBytes, "the foreign file is kept beside the new one")
+    }
+
+    // MARK: damaged files
+
+    func testOneBadEntryIsDroppedAndTheRestAndTheLifetimeTotalSurvive() throws {
+        let root = try tempRoot()
+        let fileURL = root.appendingPathComponent("history.json")
+        let store = HistoryStore(directory: root)
+        let good = batch(savedBytes: 100)
+        store.record(good)
+        store.record(batch(savedBytes: 200))
+        var envelope = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        var batches = try XCTUnwrap(envelope["batches"] as? [[String: Any]])
+        batches[0]["fileCount"] = "three"
+        envelope["batches"] = batches
+        try JSONSerialization.data(withJSONObject: envelope).write(to: fileURL)
+        let damaged = try Data(contentsOf: fileURL)
+
+        let reloaded = HistoryStore(directory: root)
+        XCTAssertEqual(reloaded.batches, [good])
+        XCTAssertEqual(reloaded.lifetimeSavedBytes, 300)
+
+        reloaded.clearList()
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("history-backup-1.json")),
+                       damaged)
+    }
+
+    func testEveryUnreadableFileIsKeptUnderItsOwnName() throws {
+        let root = try tempRoot()
+        for text in ["first damage", "second damage"] {
+            try Data(text.utf8).write(to: root.appendingPathComponent("history.json"))
+            HistoryStore(directory: root).record(batch())
+        }
+
+        for (name, text) in [("history-backup-1.json", "first damage"),
+                             ("history-backup-2.json", "second damage")] {
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8),
+                           text)
+        }
     }
 
     func testMissingFileStartsEmpty() throws {
