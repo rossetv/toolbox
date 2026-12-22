@@ -118,10 +118,13 @@ struct CompressEstimator {
             var estimates: [CompressPreset: SizeEstimate] = [:]
             for preset in CompressPreset.allCases {
                 try Task.checkCancellation()
-                let outcome = try await engine.compress(
-                    sample, preset: preset, to: work.appendingPathComponent("\(preset.rawValue).pdf"),
-                    alternateOutput: nil, rebuildScan: mrcEligible ? nil : false,
-                    mrcReport: nil) { _ in }
+                // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
+                let outcome = try await EngineWork.$qos.withValue(.utility) {
+                    try await engine.compress(
+                        sample, preset: preset, to: work.appendingPathComponent("\(preset.rawValue).pdf"),
+                        alternateOutput: nil, rebuildScan: mrcEligible ? nil : false,
+                        mrcReport: nil) { _ in }
+                }
                 let ratio = Double(outcome.finalBytes) / Double(outcome.originalBytes)
                 let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
                 estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)

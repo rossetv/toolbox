@@ -93,6 +93,9 @@ struct GhostscriptRunner {
     /// Wall-clock cap per invocation; a runaway/hung gs is terminated.
     private(set) var wallClockTimeout: TimeInterval
 
+    /// Lets a test look at the child once it has launched.
+    var onLaunch: ((Process) -> Void)?
+
     /// Production: locate gs inside the app bundle (`Contents/Resources/ghostscript/bin/gs`).
     init(wallClockTimeout: TimeInterval = 300) throws {
         guard let url = Bundle.main.url(forResource: "gs", withExtension: nil, subdirectory: "ghostscript/bin") else {
@@ -144,14 +147,15 @@ struct GhostscriptRunner {
              writePaths: [URL],
              onProgress: ((Int) -> Void)? = nil) async throws -> ProcessResult {
         let control = RunControl()
+        let qos = EngineWork.qos
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: qos).async {
                     do {
                         let result = try self.runBlocking(arguments: arguments, readPaths: readPaths,
                                                           writePaths: writePaths, onProgress: onProgress,
-                                                          control: control)
+                                                          qos: qos, control: control)
                         continuation.resume(returning: result)
                     } catch {
                         continuation.resume(throwing: error)
@@ -254,6 +258,7 @@ struct GhostscriptRunner {
                              readPaths: [URL],
                              writePaths: [URL],
                              onProgress: ((Int) -> Void)?,
+                             qos: DispatchQoS.QoSClass,
                              control: RunControl) throws -> ProcessResult {
         let fm = FileManager.default
 
@@ -276,6 +281,7 @@ struct GhostscriptRunner {
         // Minimal environment: gs needs nothing but a writable TMPDIR (spike-verified). Not
         // inheriting the parent environment keeps the sandboxed child clean.
         process.environment = ["TMPDIR": scratchDir.path]
+        process.qualityOfService = qos == .utility ? .utility : .userInitiated
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -290,6 +296,7 @@ struct GhostscriptRunner {
         // Hand the child to the cancellation handler only now: `terminate()` raises on a process
         // that was never launched, and a cancel that arrived during launch is honoured here.
         control.adopt(process)
+        onLaunch?(process)
 
         // Wall-clock cap without a busy-wait: a watchdog terminates a runaway/hung gs; otherwise
         // this (global-queue) thread blocks until gs exits. When the watchdog fires it records the
