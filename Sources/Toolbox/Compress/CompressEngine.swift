@@ -422,8 +422,9 @@ struct CompressEngine {
     /// returns it once the lock and the page count are proven. Its size and its content are not
     /// compared with the source's. When this throws, it leaves no file.
     ///
-    /// One Ghostscript pass opens, compresses and locks, so no unlocked copy is made here. The
-    /// rebuilds of scans, which write plain files, are not tried.
+    /// One Ghostscript pass opens, compresses and locks. While it runs, Ghostscript keeps unlocked page
+    /// data in its own private scratch folder, which goes when it ends. The rebuilds of scans, which
+    /// write plain files, are not tried.
     ///
     /// - Parameters:
     ///   - source: opened from a private copy, as gs cannot be given a path in the user's folders. The
