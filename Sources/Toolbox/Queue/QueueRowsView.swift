@@ -1045,7 +1045,10 @@ struct QueueRowsView: View {
         let isWithoutText = searchable == false
             && outcome.ocr == .failed(QueueViewModel.somePagesUnwritable)
         if outcome.isDegraded, searchable != true, !isWithoutText {
-            let start = if case .start(let title) = model.settled.nextStep { title } else { "Start" }
+            // While Toolbox updates, the footer's button names no run to press.
+            var start: String? = "Start"
+            if model.isUpdatingNow { start = nil }
+            else if case .start(let title) = model.settled.nextStep { start = title }
             return (degradedWords(outcome, hasNewFile: hasNewFile,
                                   canStillBeRead: model.standing(of: job) == .notRead,
                                   readQueued: model.queuedReads.contains(job.id), start: start), true)
@@ -1088,7 +1091,7 @@ struct QueueRowsView: View {
 
     /// Finished rows where one of the two legs did not do its part (spec §6.5/§7).
     private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool,
-                                      readQueued: Bool, start: String) -> String {
+                                      readQueued: Bool, start: String?) -> String {
         if case .skipped = outcome.compress {
             switch outcome.ocr {
             case .added: return "Now searchable, but couldn't be made smaller"
@@ -1102,7 +1105,8 @@ struct QueueRowsView: View {
         switch outcome.ocr {
         case .cancelled where readQueued:
             // Asked for, so nothing stopped it, even when it can no longer be read.
-            return canStillBeRead ? "Will be read when you press \(start)" : "Not searchable"
+            guard canStillBeRead else { return "Not searchable" }
+            return start.map { "Will be read when you press \($0)" } ?? "Will be read once Toolbox has updated"
         case .cancelled:
             return "Not searchable\(canStillBeRead ? " yet" : ""): stopped before reading"
         case .tooFaint where hasNewFile:

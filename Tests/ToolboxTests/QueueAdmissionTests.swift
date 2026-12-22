@@ -411,14 +411,15 @@ final class QueueAdmissionTests: XCTestCase {
 
     // MARK: a read cancelled and resumed
 
-    private func readingEnv() throws -> (env: HeavyEnv, ocr: StubOCREngine) {
+    private func readingEnv(isUpdating: @escaping () -> Bool = { false }) throws
+        -> (env: HeavyEnv, ocr: StubOCREngine) {
         let ocr = StubOCREngine(document: RecognisedDocument(
             pageText: [0: [PositionedText(text: "HELLO",
                                           boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
             geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
             pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
         ocr.growthBytes = 10
-        let env = try HeavyEnv(ocrEngine: ocr)
+        let env = try HeavyEnv(ocrEngine: ocr, isUpdating: isUpdating)
         env.model.ocrOn = true
         return (env, ocr)
     }
@@ -708,6 +709,21 @@ final class QueueAdmissionTests: XCTestCase {
 
         env.model.ocrOn = false
         XCTAssertEqual(meta(), "Not searchable", "nothing stopped it")
+    }
+
+    func testAReadLeftForStartNamesNoButtonWhileToolboxUpdates() async throws {
+        var updating = false
+        let (env, ocr) = try readingEnv(isUpdating: { updating })
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        _ = try await addOne(env, try Fixtures.imagePDF())
+        env.model.retryRead(job.id)
+
+        updating = true
+
+        XCTAssertEqual(QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .ready).meta,
+                       "Will be read once Toolbox has updated")
     }
 
     func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
