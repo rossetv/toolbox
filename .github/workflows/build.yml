@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The app icon is an Icon Composer .icon document (Resources/AppIcon.icon), which only
       # Xcode 26's actool can compile — older toolchains build an icon-less bundle without
@@ -54,7 +54,7 @@ jobs:
       # It is expensive (~5-10 min) and changes only when the build script does, so cache it.
       - name: Cache bundled Ghostscript
         id: gs-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: Resources/ghostscript
           key: ghostscript-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-ghostscript.sh') }}
@@ -126,7 +126,7 @@ jobs:
           TOOLBOX_SMOKE=compress "$D/Toolbox.app/Contents/MacOS/Toolbox" | grep -q "SMOKE PASS"
 
       - name: Upload DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Toolbox-dmg
           path: dist/Toolbox.dmg
@@ -149,7 +149,7 @@ jobs:
       APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: Toolbox-dmg
 
