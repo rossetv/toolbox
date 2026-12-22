@@ -83,13 +83,14 @@ struct VerbChip: View {
             (isOn ? Color.white.opacity(isHoveringToggle ? 0.12 : 0) : Theme.Colors.fill.opacity(isHoveringToggle ? 1 : 0)),
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
+        // The suffix is laid out at full size at once; this reveals it as the pill widens.
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .continuousHover($isHoveringToggle)
         .pointingHandCursor()
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringToggle)
-        // Turning a verb on/off swaps the pill between accent-filled and outlined, and adds or
-        // removes the suffix — a layout change, so it settles on the standard spring rather than
-        // snapping.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isOn)
+        // Only turning on animates. The neighbouring chip moves to its new place at once, so a
+        // pill still shrinking would sit on top of it.
+        .animation(isOn ? Theme.Motion.standardCurve(reduceMotion: reduceMotion) : nil, value: isOn)
     }
 }
 
