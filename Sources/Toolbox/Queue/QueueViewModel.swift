@@ -109,10 +109,13 @@ final class QueueViewModel: ObservableObject {
         didSet { updateActivity() }
     }
     @Published private(set) var loadError: String?
-    /// Rows with a switch in flight: the R10 re-run AND every plain instant swap. Membership is
+    /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run
+    /// and every plain instant swap), a read added later, a re-run's commit. Membership is
     /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearFinished`); only
     /// `rerunProgress` drives the busy overlay.
     @Published private(set) var switchesInFlight: Set<ToolJob.ID> = []
+    /// Work waiting its turn at a row's files, oldest first.
+    private var switchWaiters: [ToolJob.ID: [CheckedContinuation<Void, Never>]] = [:]
 
     let queue = ToolQueue()
     var isKeepingAwake: Bool { activity != nil }
@@ -617,11 +620,34 @@ final class QueueViewModel: ObservableObject {
     /// Take the row's switch guard, or refuse because something else already holds it. Every
     /// caller that hands the actual switch to a task must take it in its own synchronous prefix —
     /// a flag set after the first suspension is not a guard (`useVersion`'s note).
-    /// `keepVariant`'s `defer` is the one release.
+    /// `endSwitch` is the one release.
     private func beginSwitch(_ id: ToolJob.ID) -> Bool {
         guard !switchesInFlight.contains(id) else { return false }
         switchesInFlight.insert(id)
         return true
+    }
+
+    /// Take the row's switch guard, waiting for whatever holds it: for work that must happen
+    /// rather than be refused. Read the row's versions only after this returns.
+    private func waitToSwitch(_ id: ToolJob.ID) async {
+        if beginSwitch(id) { return }
+        await withCheckedContinuation { switchWaiters[id, default: []].append($0) }
+    }
+
+    /// Release the guard, straight to the next waiter where there is one, so that nothing else can
+    /// get in between.
+    private func endSwitch(_ id: ToolJob.ID) {
+        // A name taken beside a file the user changed is only the row's if a version landed there.
+        if let shipped = versionStore.versions(for: id)?.shipped {
+            reservations[id]?.delivered = shipped.url
+        }
+        guard let next = switchWaiters[id]?.first else {
+            switchesInFlight.remove(id)
+            return
+        }
+        switchWaiters[id]?.removeFirst()
+        if switchWaiters[id]?.isEmpty == true { switchWaiters[id] = nil }
+        next.resume()
     }
 
     /// The sheet's two buttons: Keep rebuilt / Keep photographs (spec §7). Both files are already
@@ -633,12 +659,12 @@ final class QueueViewModel: ObservableObject {
     /// must not re-surface as a sheet if the swap fails. A failure is reported beside the row
     /// instead, and the versions capsule still offers the same switch.
     func resolveConsent(_ id: ToolJob.ID, keepRebuilt: Bool) async {
-        // Ahead of the removal: a choice refused here is still the user's to make.
-        guard !isUpdating() else { return }
+        // Ahead of the removal: a choice refused here is still the user's to make. A question
+        // already answered is not: two taps on the sheet's buttons must land one switch.
+        guard !isUpdating(), pendingConsents.contains(id) else { return }
         pendingConsents.removeAll { $0 == id }
-        // Taken before the first suspension, exactly as `useVersion` takes it: two taps on the
-        // sheet's buttons must land one switch.
-        guard beginSwitch(id) else { return }
+        // The row may be being read or re-run: the answer waits for that and then takes effect.
+        await waitToSwitch(id)
         await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
     }
 
@@ -650,7 +676,7 @@ final class QueueViewModel: ObservableObject {
     /// away from a recompress commit for the same row, and this row's work is over. Membership is
     /// also what keeps a later popover switch, and `⊗ Clear`, from interleaving with this one.
     private func keepVariant(_ kind: EngineVariant, for id: ToolJob.ID) async {
-        defer { switchesInFlight.remove(id) }
+        defer { endSwitch(id) }
         guard let job = jobs.first(where: { $0.id == id }),
               let row = versions(for: job),
               let shipped = row.shipped, shipped.variant != kind,
@@ -1991,9 +2017,11 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func readText(_ id: ToolJob.ID) async {
+        await waitToSwitch(id)
         defer {
             recompressProgress[id] = nil
             runCompleted.insert(id)
+            endSwitch(id)
             publishJobs()
         }
         guard !Task.isCancelled,
@@ -2154,7 +2182,21 @@ final class QueueViewModel: ObservableObject {
                 // inside the read must not reach the commit.
                 try Task.checkCancellation()
             }
-            try await commit(outcome, plan: plan, report: capturedReport, searchable: searchable)
+            await waitToSwitch(plan.id)
+            do {
+                defer { endSwitch(plan.id) }
+                try Task.checkCancellation()
+                try await commit(outcome, plan: plan, report: capturedReport, searchable: searchable)
+            }
+            // R13: a result larger than the version they had still ships — they chose the quality —
+            // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything
+            // else came back `.noGain`.
+            //
+            // Last, once both descriptions are recorded and the row is released: the sheet and the
+            // preference's silent keep-rebuilt read the row's versions, and the latter switches
+            // them. A re-run's pair is a FRESH choice: the preset selector chooses quality, this
+            // sheet chooses how the page looks, and neither answers the other (spec §7).
+            if case .compressed = outcome.compress { surfaceConsent(for: plan.id, outcome: outcome) }
         } catch is CancellationError {
             // Cancelled. On the throwing path the engine's atomic-write contract left no output;
             // on the post-checkpoint path its result exists at plan.temp (and, when the engine
@@ -2257,10 +2299,12 @@ final class QueueViewModel: ObservableObject {
             discardArtefacts(of: plan)
             return
         }
-        var destination = plan.output
+        // The row's file now: a version chosen since the plan was made can have moved it.
+        let current = row.shipped?.url ?? plan.output
+        var destination = current
         if holdsUsersWork(destination),
            let job = queue.jobs.first(where: { $0.id == plan.id }) {
-            destination = nameBeside(plan.output, for: job)
+            destination = nameBeside(current, for: job)
         }
         if let previouslyShipped = row.shipped, previouslyShipped.url == destination,
            fm.fileExists(atPath: destination.path) {
@@ -2343,18 +2387,9 @@ final class QueueViewModel: ObservableObject {
             first.ocr = outcome.ocr
             readOutcomes[plan.id] = first
         }
-        if destination != plan.output {
-            recompressErrors[plan.id] = Self.keptNote(plan.output, destination)
+        if destination != current {
+            recompressErrors[plan.id] = Self.keptNote(current, destination)
         }
-        // R13: a result larger than the version they had still ships — they chose the quality —
-        // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything else
-        // came back `.noGain` above.
-        //
-        // Last, and only once both descriptions are recorded: the sheet — and the preference's
-        // silent keep-rebuilt — read the row's versions, so an earlier call would find half a pair.
-        // A re-run's pair is a FRESH choice: the preset selector chooses quality, this sheet
-        // chooses how the page looks, and neither answers the other (spec §7).
-        surfaceConsent(for: plan.id, outcome: outcome)
     }
 
     // MARK: per-file estimate
@@ -2715,7 +2750,7 @@ final class QueueViewModel: ObservableObject {
               shipped.variant != .original else { return }
 
         switchesInFlight.insert(job.id)
-        defer { switchesInFlight.remove(job.id) }
+        defer { endSwitch(job.id) }
 
         let temp = shipped.url.deletingLastPathComponent()
             .appendingPathComponent(".toolbox-original-\(UUID().uuidString).pdf")
@@ -2843,7 +2878,7 @@ final class QueueViewModel: ObservableObject {
         var handedOffToRerun = false
         defer {
             if !handedOffToRerun {
-                switchesInFlight.remove(job.id)
+                endSwitch(job.id)
             }
         }
 
@@ -3004,8 +3039,8 @@ final class QueueViewModel: ObservableObject {
         Task {
             await regenerateForSwitch(job, engine: engine, shipped: shipped,
                                       runnerUp: runnerUp, preset: chosen, wanting: kind)
-            switchesInFlight.remove(job.id)
             rerunProgress[job.id] = nil
+            endSwitch(job.id)
             publishJobs()
         }
         return true
@@ -3028,7 +3063,7 @@ final class QueueViewModel: ObservableObject {
                         + "\(preset.title) version."
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in
-                guard let self, self.switchesInFlight.contains(id) else { return }
+                guard let self, self.rerunProgress[id] != nil else { return }
                 self.rerunProgress[id] = fraction
                 self.publishJobs()
             }

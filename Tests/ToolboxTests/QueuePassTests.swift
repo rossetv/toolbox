@@ -1810,6 +1810,69 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(model.pendingConsents.isEmpty)
     }
 
+    // MARK: an answer given while the row is worked on
+
+    func testAnAnswerGivenWhileTheRowIsReadTakesEffectAndMatchesTheFiles() async throws {
+        let (env, ocr) = try env(added)
+        env.stub.script = { _, _ in Self.gsWonPair() }
+        let compressing = Gate()
+        env.stub.gate = compressing
+        let model = env.model
+        let id = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 1 }
+        model.cancel()
+        await compressing.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        let reading = Gate()
+        ocr.gate = reading
+        model.compress()
+        try await waitUntil(timeout: 15) { ocr.recogniseCallCount == 1 }
+
+        let answer = Task { await model.resolveConsent(id, keepRebuilt: true) }
+        try await waitUntil(timeout: 5) { model.pendingConsents.isEmpty }
+        await reading.open()
+        await answer.value
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let row = try XCTUnwrap(model.versions(for: try job(model, id)))
+        let shipped = try XCTUnwrap(row.shipped), parked = try XCTUnwrap(row.runnerUp)
+        XCTAssertEqual(shipped.variant, .mrc)
+        XCTAssertEqual(try Data(contentsOf: shipped.url),
+                       Data(repeating: 0x4E, count: HeavyEnv.heavyBytes))
+        XCTAssertEqual(parked.variant, .plain)
+        XCTAssertEqual(try Data(contentsOf: parked.url),
+                       Data(repeating: 0x48, count: HeavyEnv.normalBytes))
+    }
+
+    /// The user's own edit moves the answer's file to a new name, which the re-run must then follow.
+    func testAnAnswerGivenDuringAQualityChangeLeavesNoStrayFile() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in Self.gsWonPair() }
+        let model = env.model
+        let id = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        let first = try XCTUnwrap(model.versions(for: try job(model, id))?.shipped?.url)
+        try Data("edited by hand".utf8).write(to: first)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+
+        await model.resolveConsent(id, keepRebuilt: true)
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let row = try XCTUnwrap(model.versions(for: try job(model, id)))
+        let shipped = try XCTUnwrap(row.shipped)
+        XCTAssertEqual(row.previous?.variant, .mrc, "the version they chose is still offered")
+        let files = try FileManager.default.contentsOfDirectory(
+            atPath: first.deletingLastPathComponent().path)
+        XCTAssertEqual(Set(files), [first.lastPathComponent, shipped.url.lastPathComponent])
+    }
+
     // MARK: recent-batches history (spec §6.9, F6)
 
     /// A plain single-row batch records one history entry with the batch's own facts.
