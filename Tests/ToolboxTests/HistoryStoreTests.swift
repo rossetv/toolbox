@@ -374,6 +374,36 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
     }
 
+    func testAnAnswerGivenDuringARedoStillCorrectsTheSaving() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in
+            .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 3_000,
+                                      compress: .compressed(before: 9_000, after: 3_000),
+                                      shippedVariant: .plain,
+                                      runnerUp: RetainedVariant(kind: .mrc, bytes: 4_000,
+                                                                searchable: false)),
+                  shippedBytes: 3_000, runnerUpBytes: 4_000)
+        }
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        let id = env.model.jobs[0].id
+        let gate = Gate()
+        env.stub.gate = gate
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 10) { env.stub.callCount == 2 }
+
+        let answer = Task { await env.model.resolveConsent(id, keepRebuilt: true) }
+        try await waitUntil(timeout: 10) { env.model.pendingConsents.isEmpty }
+        await gate.open()
+        await answer.value
+        try await waitUntil(timeout: 10) { !env.model.isRunning }
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
+    }
+
     func testFinishingAStoppedReadCorrectsTheEntry() async throws {
         let ocr = StubOCREngine(document: RecognisedDocument(
             pageText: [0: [PositionedText(text: "HELLO",

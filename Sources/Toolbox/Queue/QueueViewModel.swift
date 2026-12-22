@@ -300,6 +300,8 @@ final class QueueViewModel: ObservableObject {
     private var runRedoFailed: Set<ToolJob.ID> = []
     /// Redone and resumed rows that fell short: the queue's outcome is the first pass's.
     private var runRedoDegraded: Set<ToolJob.ID> = []
+    /// Scan questions answered during the run, which the run may or may not record.
+    private var runAnswered: Set<ToolJob.ID> = []
     /// The waiting rows this run leaves out, until one is dropped again.
     private var runSkipped: Set<ToolJob.ID> = []
     /// Rows holding a reading slot, rows whose read is over, and what the finished reads took.
@@ -705,8 +707,8 @@ final class QueueViewModel: ObservableObject {
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
         await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
-        // A run still on will record what was chosen itself.
-        if !runIDs.contains(id) { correctHistory(for: id) }
+        // A run still on records what was chosen, or corrects the earlier entry when it ends.
+        if runIDs.contains(id) { runAnswered.insert(id) } else { correctHistory(for: id) }
     }
 
     /// Make `kind` the delivered file, when the row is not already shipping it. The caller holds
@@ -839,8 +841,9 @@ final class QueueViewModel: ObservableObject {
     /// The files and the saving are those of every row the run took on, redone and resumed ones
     /// included. The lifetime total gains only what an earlier entry had not counted. A pass with
     /// no freshly queued rows is not a new batch and records nothing.
-    private func recordBatchHistory(skipped: Int) {
-        guard let settings = lockedRun, let batchStart = batchStartTime else { return }
+    /// Returns the rows the new entry counts: none when it records nothing.
+    private func recordBatchHistory(skipped: Int) -> Set<ToolJob.ID> {
+        guard let settings = lockedRun, let batchStart = batchStartTime else { return [] }
         let jobsByID = Dictionary(uniqueKeysWithValues: queue.jobs.map { ($0.id, $0) })
         // Counted in the total, and named in the note.
         let neverStarted = Set(runIDs.filter { id in
@@ -848,7 +851,7 @@ final class QueueViewModel: ObservableObject {
             guard let job = jobsByID[id], isStillQueued(job) else { return false }
             return (rowStartTimes[id] ?? .distantPast) < batchStart
         })
-        guard !runQueuedIDs.isSubset(of: neverStarted) else { return }
+        guard !runQueuedIDs.isSubset(of: neverStarted) else { return [] }
         let entry = UUID()
         var rows: [ToolJob.ID: Counted] = [:]
         var gain = 0
@@ -881,11 +884,11 @@ final class QueueViewModel: ObservableObject {
             if row.partial { partial = true }
         }
         // A cancelled run with nothing done leaves no trace (spec §6.9).
-        guard !runCancelled || successCount > 0 else { return }
+        guard !runCancelled || successCount > 0 else { return [] }
         // `runIDs` lists this run's queued rows before its armed ones, and `runQueuedIDs` is
         // non-empty (guarded above), so its first member here is always a genuinely queued row.
         guard let firstID = runIDs.first(where: { runQueuedIDs.contains($0) }),
-              let representative = jobsByID[firstID] else { return }
+              let representative = jobsByID[firstID] else { return [] }
         // `settings.folder` is the locked save destination; nil resolves the same way
         // `FileNaming.output` resolves a nil folder — beside the first file's own input.
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
@@ -903,6 +906,7 @@ final class QueueViewModel: ObservableObject {
                                    notStarted: neverStarted.count),
             partial: partial, problem: !failures.isEmpty, cancelled: runCancelled),
                        lifetimeGain: gain)
+        return Set(rows.keys)
     }
 
     private enum FailureCause: CaseIterable {
@@ -1756,6 +1760,7 @@ final class QueueViewModel: ObservableObject {
         runRedoStarted = []
         runRedoFailed = []
         runRedoDegraded = []
+        runAnswered = []
         readingRows = []
         readRows = []
         readSeconds = 0
@@ -1825,7 +1830,8 @@ final class QueueViewModel: ObservableObject {
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
-            recordBatchHistory(skipped: runSkipped.count)
+            let recorded = recordBatchHistory(skipped: runSkipped.count)
+            for id in runAnswered.subtracting(recorded) { correctHistory(for: id) }
             // A cancel before the read phase leaves its rows still waiting.
             if runCancelled {
                 for id in unread { recompressProgress[id] = nil }
