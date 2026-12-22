@@ -91,6 +91,7 @@ extension QueueViewModel {
     private func settledFile(_ job: ToolJob) -> SettledList.File {
         var file = SettledList.File(id: job.id, standing: recordedStanding(of: job), source: job.url)
         file.hasNote = noteIsFailure(job.id)
+        file.readQueued = queuedReads.contains(job.id)
         switch job.state {
         case .queued, .analysing:
             file.problem = inspections[job.id]?.problem

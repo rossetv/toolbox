@@ -363,6 +363,14 @@ final class SettledListTests: XCTestCase {
                        "no button that would do nothing")
     }
 
+    func testAReadLeftForStartIsNotCountedAsStopped() {
+        var files = five()
+        files[0].standing = .notRead
+        files[0].readQueued = true
+
+        XCTAssertFalse(texts(SettledList(files: files)).contains { $0.contains("not searchable") })
+    }
+
     func testAWaitingScanQuestionIsAskedFirst() {
         var files = five()
         files[4].standing = .question

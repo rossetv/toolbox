@@ -34,6 +34,8 @@ struct SettledList: Equatable {
         var hasNote = false
         /// A failed switch left the row with no new file it can point at.
         var lost = false
+        /// Not read yet because Start has not been pressed since it was asked for again.
+        var readQueued = false
     }
 
     enum Kind: Equatable { case needsLook, ready, finished, notStarted, skipped }
@@ -281,8 +283,9 @@ struct SettledList: Equatable {
 
     private static func unfinished(_ rows: Rows) -> [Detail] {
         let notes = rows.notes.count
+        let stopped = rows.notRead.filter { !$0.readQueued }.count
         return lines(notes == 0 ? nil : notes == 1 ? "1 has a note" : "\(notes) have a note",
-                       rows.notRead.isEmpty ? nil : "\(rows.notRead.count) not searchable yet")
+                       stopped == 0 ? nil : "\(stopped) not searchable yet")
     }
 
     private static func took(_ seconds: Double?) -> Detail? {

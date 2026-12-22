@@ -987,7 +987,8 @@ struct QueueRowsView: View {
         let searchable = row?.searchableByCard[.shipped]
         if outcome.isDegraded, searchable != true {
             return (degradedWords(outcome, hasNewFile: hasNewFile,
-                                  canStillBeRead: model.standing(of: job) == .notRead), true)
+                                  canStillBeRead: model.standing(of: job) == .notRead,
+                                  readQueued: model.queuedReads.contains(job.id)), true)
         }
         guard hasNewFile else {
             let isReadable = outcome.compress == nil && outcome.ocr == .alreadySearchable
@@ -1026,7 +1027,8 @@ struct QueueRowsView: View {
     }
 
     /// Finished rows where one of the two legs did not do its part (spec §6.5/§7).
-    private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool) -> String {
+    private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool,
+                                      readQueued: Bool) -> String {
         if case .skipped = outcome.compress {
             switch outcome.ocr {
             case .added: return "Now searchable, but couldn't be made smaller"
@@ -1036,6 +1038,8 @@ struct QueueRowsView: View {
             }
         }
         switch outcome.ocr {
+        case .cancelled where canStillBeRead && readQueued:
+            return "Will be read when you press Start"
         case .cancelled:
             return "Not searchable\(canStillBeRead ? " yet" : ""): stopped before reading"
         case .tooFaint where hasNewFile:

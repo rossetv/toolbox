@@ -287,6 +287,8 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var isStopping = false
     /// Waiting rows a stopped run left behind.
     @Published private(set) var stoppedRows: Set<ToolJob.ID> = []
+    /// Rows asked to be read again, waiting for Start: nothing stopped them.
+    @Published private(set) var queuedReads: Set<ToolJob.ID> = []
     /// How long the last run took; nil when it was stopped.
     private(set) var lastRunSeconds: Double?
     /// Rows of the current run that have reached a terminal point. A recompress row is `.done`
@@ -1587,6 +1589,7 @@ final class QueueViewModel: ObservableObject {
         readOutcomes[id] = outcome
         versionStore.setSearchable(nil, card: .shipped, for: id)
         refusedReads.remove(id)
+        queuedReads.insert(id)
         publishJobs()
         // Start runs everything that waits, so it is pressed here only when this is all there is.
         if healthyQueuedCount == 0, armedCount == 0, unreadJobs.count == 1 { compress() }
@@ -1741,6 +1744,7 @@ final class QueueViewModel: ObservableObject {
         heldNames = reserved.subtracting(owned)
         let queuedIDs = runnableIDs
         let unread = unreadJobs.map(\.id)
+        queuedReads.subtract(unread)
         // The batch's runner-up names, snapshotted from the ledger for a cancel's discard sweep.
         let alternates = Dictionary(uniqueKeysWithValues: queuedIDs.compactMap { id in
             reservations[id]?.alternate.map { (id, $0) }
@@ -2880,6 +2884,7 @@ final class QueueViewModel: ObservableObject {
         inspections = inspections.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
+        queuedReads = queuedReads.filter { liveIDs.contains($0) }
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }

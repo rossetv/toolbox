@@ -694,6 +694,8 @@ final class QueueAdmissionTests: XCTestCase {
 
         XCTAssertFalse(env.model.isRunning, "the added file has not been started")
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .notRead)
+        XCTAssertEqual(QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .ready).meta,
+                       "Will be read when you press Start")
     }
 
     func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
