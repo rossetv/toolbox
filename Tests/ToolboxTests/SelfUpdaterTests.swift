@@ -154,7 +154,8 @@ final class SelfUpdaterTests: XCTestCase {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             fixtureRoot = root
             goodDMG = try makeDMG(named: "good", in: root) { payload in
-                try writeApp(at: payload.appendingPathComponent("Toolbox.app"), version: newVersion)
+                try writeApp(at: payload.appendingPathComponent("Toolbox.app"), version: newVersion,
+                             minimumSystem: "14.0")
             }
             wrongVersionDMG = try makeDMG(named: "wrong-version", in: root) { payload in
                 try writeApp(at: payload.appendingPathComponent("Toolbox.app"), version: "1.2.3")
@@ -177,16 +178,42 @@ final class SelfUpdaterTests: XCTestCase {
         super.tearDown()
     }
 
-    private static func writeApp(at bundle: URL, version: String) throws {
+    private static func writeApp(at bundle: URL, version: String, minimumSystem: String? = nil) throws {
         let contents = bundle.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: contents.appendingPathComponent("MacOS"),
                                                 withIntermediateDirectories: true)
-        let info: [String: Any] = ["CFBundleShortVersionString": version,
+        var info: [String: Any] = ["CFBundleShortVersionString": version,
                                    "CFBundleIdentifier": "com.toolbox.app.fixture",
                                    "CFBundleExecutable": "Toolbox"]
+        info["LSMinimumSystemVersion"] = minimumSystem
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
-        try Data("fixture".utf8).write(to: contents.appendingPathComponent("MacOS/Toolbox"))
+        // A real executable, so the ad-hoc signature is embedded in it as the app's own is.
+        try Data(contentsOf: URL(fileURLWithPath: "/usr/bin/true"))
+            .write(to: contents.appendingPathComponent("MacOS/Toolbox"))
+        try sign(bundle)
+    }
+
+    private static func sign(_ bundle: URL) throws {
+        struct CodesignFailed: Error {}
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["--force", "--sign", "-", bundle.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CodesignFailed() }
+    }
+
+    /// Every file in the bundle, by relative path.
+    private func files(in bundle: URL) throws -> [String: Data] {
+        var found: [String: Data] = [:]
+        for path in try FileManager.default.subpathsOfDirectory(atPath: bundle.path) {
+            let file = bundle.appendingPathComponent(path)
+            var isDirectory: ObjCBool = false
+            FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory)
+            if !isDirectory.boolValue { found[path] = try Data(contentsOf: file) }
+        }
+        return found
     }
 
     private static func makeDMG(named name: String, in root: URL,
@@ -280,17 +307,27 @@ final class SelfUpdaterTests: XCTestCase {
     @MainActor
     private func makeUpdater(bundle: URL, isBusy: @escaping () -> Bool = { false },
                              allowedApplicationsRoots: [URL]? = nil,
-                             relaunches: RelaunchLog) -> SelfUpdater {
+                             relaunches: RelaunchLog,
+                             rename: @escaping @Sendable (URL, URL) throws -> Void = {
+                                 try SelfUpdater.moveItem($0, $1)
+                             },
+                             systemVersion: String = "15.0.0") throws -> SelfUpdater {
         // The fixtures install into a scratch temp dir, never the real /Applications or
         // ~/Applications — so tests exercising the accepted-destination path must declare the
         // bundle's own parent as an allowed root explicitly, exactly as production would for a
         // real Applications install. Tests exercising the rejected path (e.g. Downloads) pass
         // their own (empty) override so the fixture parent is never accidentally allow-listed.
-        SelfUpdater(isBusy: isBusy,
+        let updater = SelfUpdater(isBusy: isBusy,
                     sessionConfiguration: fixtureSessionConfiguration(),
                     bundleURL: bundle,
                     allowedApplicationsRoots: allowedApplicationsRoots ?? [bundle.deletingLastPathComponent()],
-                    relaunch: { relaunches.record($0) })
+                    relaunch: { url, _ in relaunches.record(url) },
+                    rename: rename,
+                    systemVersion: systemVersion,
+                    defaults: try makeStore())
+        // Throws away a download left waiting for a restart.
+        addTeardownBlock { @MainActor in updater.cancel() }
+        return updater
     }
 
     // MARK: - The flow, end to end against local fixtures
@@ -300,9 +337,17 @@ final class SelfUpdaterTests: XCTestCase {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         let relaunches = RelaunchLog()
-        let updater = makeUpdater(bundle: bundle, relaunches: relaunches)
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        XCTAssertEqual(updater.phase, .readyToRestart)
+        XCTAssertEqual(updater.version, Self.newVersion)
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion,
+                       "nothing is swapped until the second, explicit action")
+        XCTAssertTrue(relaunches.recorded.isEmpty)
+
+        await updater.restartToUpdate()
 
         XCTAssertEqual(updater.phase, .relaunching)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
@@ -320,12 +365,13 @@ final class SelfUpdaterTests: XCTestCase {
         // ends at 1) and the tail's order are invariant.
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
         var seen: [SelfUpdater.Phase] = []
         let observation = updater.$phase.sink { seen.append($0) }
         defer { observation.cancel() }
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        await updater.restartToUpdate()
 
         XCTAssertEqual(seen.first, .idle)
         let fractions: [Double] = seen.dropFirst().compactMap {
@@ -337,7 +383,7 @@ final class SelfUpdaterTests: XCTestCase {
         XCTAssertEqual(fractions.first, 0)
         XCTAssertEqual(fractions.last, 1, "the bar must land on 100% before verification")
         XCTAssertEqual(fractions, fractions.sorted(), "progress never goes backwards")
-        XCTAssertEqual(seen.dropFirst(1 + fractions.count), [.verifying, .installing, .relaunching])
+        XCTAssertEqual(seen.dropFirst(1 + fractions.count), [.verifying, .readyToRestart, .installing, .relaunching])
     }
 
     /// The regression the stuck-looking banner shipped with: the download loop consumed the
@@ -356,7 +402,7 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startServer()
         server.route("/Toolbox.dmg", .init(status: 200, body: body))
         server.route("/Toolbox.dmg.sha256", .init(status: 200, body: Data(digest.utf8)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
         var seen: [SelfUpdater.Phase] = []
         let observation = updater.$phase.sink { seen.append($0) }
         defer { observation.cancel() }
@@ -383,7 +429,7 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startServer()
         server.route("/Toolbox.dmg", .init(status: 200, body: Self.goodDMGBytes, omitsContentLength: true))
         server.route("/Toolbox.dmg.sha256", .init(status: 200, body: Self.goodDMGChecksumFile))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
         var seen: [SelfUpdater.Phase] = []
         let observation = updater.$phase.sink { seen.append($0) }
         defer { observation.cancel() }
@@ -417,7 +463,7 @@ final class SelfUpdaterTests: XCTestCase {
         let fresh = try makeWorkDirectory(named: "Toolbox-update-FRESH-\(UUID().uuidString)")
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
@@ -432,12 +478,15 @@ final class SelfUpdaterTests: XCTestCase {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         let relaunches = RelaunchLog()
-        let updater = makeUpdater(bundle: bundle, relaunches: relaunches)
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
         let available = release(dmgURL: server.url("/Toolbox.dmg"))
 
         async let first: Void = updater.update(release: available)
         async let second: Void = updater.update(release: available)
         _ = await (first, second)
+        async let third: Void = updater.restartToUpdate()
+        async let fourth: Void = updater.restartToUpdate()
+        _ = await (third, fourth)
 
         XCTAssertEqual(server.servedPaths.filter { $0 == "/Toolbox.dmg" }.count, 1,
                        "one download, not two — a double press must not race the swap")
@@ -451,11 +500,13 @@ final class SelfUpdaterTests: XCTestCase {
     /// batch from starting — the resting phases (including `.blockedByRun`, which means no swap
     /// began at all) leave Start alone.
     func testIsActiveUpdateMatchesOnlyPhasesWithASwapInFlight() {
+        let saved = URL(fileURLWithPath: "/Applications/x.app")
         let active: [SelfUpdater.Phase] = [.downloading(0), .verifying, .installing, .relaunching]
         let resting: [SelfUpdater.Phase] = [
-            .idle, .blockedByRun,
+            .idle, .blockedByRun, .readyToRestart,
             .degradedToReleasePage(reason: "x"),
-            .failed(message: "x", asidePath: nil),
+            .failed(message: "x", canRetry: true),
+            .restoreFailed(message: "x", savedCopy: saved),
         ]
         for phase in active {
             XCTAssertTrue(phase.isActiveUpdate, "\(phase) must block a new batch from starting")
@@ -470,7 +521,7 @@ final class SelfUpdaterTests: XCTestCase {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         let relaunches = RelaunchLog()
-        let updater = makeUpdater(bundle: bundle, isBusy: { true }, relaunches: relaunches)
+        let updater = try makeUpdater(bundle: bundle, isBusy: { true }, relaunches: relaunches)
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
@@ -483,19 +534,46 @@ final class SelfUpdaterTests: XCTestCase {
     }
 
     @MainActor
+    func testTheRefusalLiftsWhenTheWorkEnds() async throws {
+        let bundle = try makeInstalledApp()
+        var busy = true
+        let updater = try makeUpdater(bundle: bundle, isBusy: { busy }, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: URL(string: "https://github.com/x.dmg")))
+        XCTAssertEqual(updater.phase, .blockedByRun)
+
+        busy = false
+        updater.workFinished()
+
+        XCTAssertEqual(updater.phase, .idle)
+    }
+
+    @MainActor
+    func testANewerReleaseThrowsAwayTheDownloadWaitingToBeInstalled() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let download = try XCTUnwrap(updater.preparedDownload)
+
+        updater.releaseChanged()
+
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+    }
+
+    @MainActor
     func testChecksumMismatchFailsWithoutSwapping() async throws {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         server.route("/Toolbox.dmg.sha256",
                      .init(status: 200, body: Data((String(repeating: "a", count: 64) + "  Toolbox.dmg\n").utf8)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(_, let asidePath) = updater.phase else {
+        guard case .failed = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertNil(asidePath)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
     }
@@ -508,14 +586,13 @@ final class SelfUpdaterTests: XCTestCase {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         server.route("/Toolbox.dmg.sha256", .init(status: 200, body: Data(repeating: 0x61, count: 10 * 1024 * 1024)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(_, let asidePath) = updater.phase else {
+        guard case .failed = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertNil(asidePath)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
     }
@@ -530,14 +607,13 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startDMGServer()
         server.route("/Toolbox.dmg", .init(status: 200, body: Data(repeating: 0x61, count: 1024),
                                             declaredContentLength: 200_000_001))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(_, let asidePath) = updater.phase else {
+        guard case .failed = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertNil(asidePath)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
     }
@@ -547,7 +623,7 @@ final class SelfUpdaterTests: XCTestCase {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
         server.route("/Toolbox.dmg.sha256", .init(status: 404))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
@@ -565,15 +641,14 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startDMGServer()
         server.route("/Toolbox.dmg", .init(
             status: 302, headers: ["Location": insecure.url("/Toolbox.dmg").absoluteString]))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, let asidePath) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertNil(asidePath)
-        XCTAssertTrue(message.contains("insecure"), "the message names the reason: \(message)")
+        XCTAssertTrue(message.contains("isn't secure"), "the message names the reason: \(message)")
         XCTAssertTrue(insecure.servedPaths.isEmpty, "the insecure hop must never be fetched")
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
@@ -590,9 +665,10 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startDMGServer()
         server.route("/Toolbox.dmg", .init(status: 302, headers: ["Location": asset.absoluteString]))
         let relaunches = RelaunchLog()
-        let updater = makeUpdater(bundle: bundle, relaunches: relaunches)
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        await updater.restartToUpdate()
 
         XCTAssertEqual(FixtureHTTPSProtocol.servedPaths, ["/assets/Toolbox.dmg"],
                        "the https hop was followed")
@@ -607,14 +683,13 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startServer()
         server.route("/Toolbox.dmg", .init(status: 200, body: try Data(contentsOf: Self.corruptDMG)))
         server.route("/Toolbox.dmg.sha256", .init(status: 200, body: try Self.shasumOutput(for: Self.corruptDMG)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(_, let asidePath) = updater.phase else {
+        guard case .failed = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertNil(asidePath)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
 
@@ -624,14 +699,14 @@ final class SelfUpdaterTests: XCTestCase {
         let server = try startServer()
         server.route("/Toolbox.dmg", .init(status: 200, body: try Data(contentsOf: Self.noAppDMG)))
         server.route("/Toolbox.dmg.sha256", .init(status: 200, body: try Self.shasumOutput(for: Self.noAppDMG)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, _) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertTrue(message.contains("didn't contain"), message)
+        XCTAssertTrue(message.contains("wasn't built properly"), message)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
     }
@@ -643,15 +718,15 @@ final class SelfUpdaterTests: XCTestCase {
         server.route("/Toolbox.dmg", .init(status: 200, body: try Data(contentsOf: Self.wrongVersionDMG)))
         server.route("/Toolbox.dmg.sha256",
                      .init(status: 200, body: try Self.shasumOutput(for: Self.wrongVersionDMG)))
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         // The release says 9.9.9; the DMG carries 1.2.3.
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, _) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertTrue(message.contains("version"), message)
+        XCTAssertTrue(message.contains("wasn't built properly"), message)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
 
@@ -659,14 +734,15 @@ final class SelfUpdaterTests: XCTestCase {
     func testInstallOutsideApplicationsDegradesToTheReleasePage() async throws {
         let bundle = try makeInstalledApp(in: "Downloads")
         let server = try startDMGServer()
-        let updater = makeUpdater(bundle: bundle, allowedApplicationsRoots: [], relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, allowedApplicationsRoots: [], relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
         guard case .degradedToReleasePage(let reason) = updater.phase else {
             return XCTFail("expected a degrade, got \(updater.phase)")
         }
-        XCTAssertTrue(reason.contains("Applications"), reason)
+        XCTAssertTrue(reason.contains("move it to your Applications folder"), reason)
+        XCTAssertTrue(server.servedPaths.isEmpty, "nothing is downloaded that could not be installed")
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
 
@@ -674,14 +750,58 @@ final class SelfUpdaterTests: XCTestCase {
     func testReleaseWithoutADmgDegradesWithoutTouchingTheNetwork() async throws {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
-        let updater = makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
 
         await updater.update(release: release(dmgURL: nil))
 
-        guard case .degradedToReleasePage = updater.phase else {
-            return XCTFail("expected a degrade, got \(updater.phase)")
+        guard case .failed(_, _, let offersDownload) = updater.phase else {
+            return XCTFail("expected a failure, got \(updater.phase)")
         }
+        XCTAssertFalse(offersDownload, "the release page has nothing to download either")
         XCTAssertTrue(server.servedPaths.isEmpty)
+    }
+
+    @MainActor
+    func testAnAppThisAccountCannotReplaceIsRefusedBeforeDownloading() async throws {
+        // The Applications folder itself, then a folder inside the app, as a `sudo` install leaves it.
+        for locked in ["..", "Contents/MacOS"] {
+            let bundle = try makeInstalledApp()
+            let folder = bundle.appendingPathComponent(locked).standardizedFileURL
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            addTeardownBlock {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            }
+            let server = try startDMGServer()
+            let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+
+            await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+            guard case .degradedToReleasePage(let reason) = updater.phase else {
+                return XCTFail("\(locked): expected a degrade, got \(updater.phase)")
+            }
+            XCTAssertTrue(reason.contains("account can't replace"), reason)
+            XCTAssertTrue(server.servedPaths.isEmpty, locked)
+        }
+    }
+
+    @MainActor
+    func testAReleaseWithABrokenSignatureNeverReachesReady() async throws {
+        let bundle = try makeInstalledApp()
+        let tampered = try Self.makeDMG(named: "tampered-\(UUID().uuidString)", in: Self.fixtureRoot) { payload in
+            let app = payload.appendingPathComponent("Toolbox.app")
+            try Self.writeApp(at: app, version: Self.newVersion)
+            try Data("changed".utf8).write(to: app.appendingPathComponent("Contents/added-after-signing"))
+        }
+        let server = try startServer()
+        server.route("/Toolbox.dmg", .init(status: 200, body: try Data(contentsOf: tampered)))
+        server.route("/Toolbox.dmg.sha256", .init(status: 200, body: try Self.shasumOutput(for: tampered)))
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        guard case .failed(_, _, let offersDownload) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        XCTAssertFalse(offersDownload)
+        XCTAssertNil(updater.preparedDownload)
     }
 
     // MARK: - Relaunch helper
@@ -790,15 +910,63 @@ final class SelfUpdaterTests: XCTestCase {
             dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
             allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
             clearQuarantine: { _ in throw StripFailed() })) { error in
-            guard case SelfUpdater.InstallFailure.failed(let message, let asidePath) = error else {
+            guard case SelfUpdater.InstallFailure.failed(let message, _, _) = error else {
                 return XCTFail("expected an install failure, got \(error)")
             }
-            XCTAssertNil(asidePath)
-            XCTAssertTrue(message.contains("quarantine"), message)
+            XCTAssertTrue(message.contains("prepare"), message)
         }
 
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion,
                        "the current install is untouched — the abort happens before any swap")
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"],
+                       "the staged copy is cleaned up")
+    }
+
+    // MARK: - Tool time limit
+
+    func testAToolPastItsTimeLimitIsEnded() {
+        let started = Date()
+        XCTAssertThrowsError(try SystemTool.run("/bin/sleep", ["30"], timeLimit: 0.2)) { error in
+            XCTAssertTrue(error is SystemTool.TimedOut, "\(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testAToolThatTakesTooLongFailsTheUpdateAndLeavesTheOldApp() throws {
+        let bundle = try makeInstalledApp()
+
+        XCTAssertThrowsError(try SelfUpdater.install(
+            dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
+            allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+            clearQuarantine: { _ in throw SystemTool.TimedOut() })) { error in
+            guard case SelfUpdater.InstallFailure.failed(let message, _, _) = error else {
+                return XCTFail("expected an install failure, got \(error)")
+            }
+            XCTAssertTrue(message.contains("too long"), message)
+        }
+
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
+    }
+
+    // MARK: - Signature check
+
+    func testAStagedCopyChangedAfterSigningIsNotInstalled() throws {
+        let bundle = try makeInstalledApp()
+        let before = try files(in: bundle)
+
+        XCTAssertThrowsError(try SelfUpdater.install(
+            dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
+            allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+            clearQuarantine: { staged in
+                try Data("changed".utf8).write(to: staged.appendingPathComponent("Contents/Info.plist"))
+            })) { error in
+            guard case SelfUpdater.InstallFailure.failed = error else {
+                return XCTFail("expected an install failure, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(try files(in: bundle), before, "the installed app is byte for byte the same")
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"],
                        "the staged copy is cleaned up")
     }
@@ -829,10 +997,9 @@ final class SelfUpdaterTests: XCTestCase {
 
         XCTAssertThrowsError(try SelfUpdater.asideSwap(
             installed: installed, staged: staged, rename: rename.rename)) { error in
-            guard case SelfUpdater.InstallFailure.failed(_, let asidePath) = error else {
+            guard case SelfUpdater.InstallFailure.failed = error else {
                 return XCTFail("expected an install failure, got \(error)")
             }
-            XCTAssertNil(asidePath, "nothing was moved aside, so there is no aside to name")
         }
 
         XCTAssertEqual(SelfUpdater.bundleVersion(of: installed), Self.installedVersion)
@@ -845,10 +1012,9 @@ final class SelfUpdaterTests: XCTestCase {
 
         XCTAssertThrowsError(try SelfUpdater.asideSwap(
             installed: installed, staged: staged, rename: rename.rename)) { error in
-            guard case SelfUpdater.InstallFailure.failed(_, let asidePath) = error else {
+            guard case SelfUpdater.InstallFailure.failed = error else {
                 return XCTFail("expected an install failure, got \(error)")
             }
-            XCTAssertNil(asidePath, "the restore worked, so no aside is left to name")
         }
 
         XCTAssertEqual(SelfUpdater.bundleVersion(of: installed), Self.installedVersion,
@@ -856,30 +1022,375 @@ final class SelfUpdaterTests: XCTestCase {
         XCTAssertEqual(try contents(of: installed.deletingLastPathComponent()), ["Toolbox.app"])
     }
 
-    func testAsideSwapPreservesAndNamesTheAsideWhenTheRestoreFails() throws {
-        let (installed, staged) = try makeSwapScene()
-        let rename = RenameStub(failingCalls: [2, 3])
-        var namedAside: String?
+    func testAsideSwapPreservesAndNamesTheOldVersionWhenTheRestoreFails() throws {
+        // Out of the hidden name when it will move; still safe and named when it will not.
+        for (failing, hidden): (Set<Int>, Bool) in [([2, 3], false), ([2, 3, 4], true)] {
+            let (installed, staged) = try makeSwapScene()
+            var named: URL?
 
-        XCTAssertThrowsError(try SelfUpdater.asideSwap(
-            installed: installed, staged: staged, rename: rename.rename)) { error in
-            guard case SelfUpdater.InstallFailure.failed(let message, let asidePath) = error else {
-                return XCTFail("expected an install failure, got \(error)")
+            XCTAssertThrowsError(try SelfUpdater.asideSwap(
+                installed: installed, staged: staged, rename: RenameStub(failingCalls: failing).rename)) { error in
+                guard case SelfUpdater.InstallFailure.restoreFailed(let message, let savedCopy) = error else {
+                    return XCTFail("expected a failed restore, got \(error)")
+                }
+                named = savedCopy
+                XCTAssertTrue(message.contains(savedCopy.path), "the message names the copy: \(message)")
+                XCTAssertTrue(message.contains("Quit Toolbox first"), message)
             }
-            namedAside = asidePath
-            XCTAssertNotNil(asidePath, "the last-resort leg must name where the old version is")
-            XCTAssertTrue(message.contains(asidePath ?? "—"), "the message names the aside: \(message)")
-        }
 
-        let aside = try XCTUnwrap(namedAside)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: aside), "the aside is never deleted")
-        XCTAssertEqual(SelfUpdater.bundleVersion(of: URL(fileURLWithPath: aside)), Self.installedVersion,
-                       "a working install survives, at the named path")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path),
-                       "the staged copy is swept on this leg too — only the aside is protected")
+            let saved = try XCTUnwrap(named)
+            XCTAssertEqual(saved.lastPathComponent.hasPrefix("."), hidden, saved.path)
+            XCTAssertEqual(SelfUpdater.bundleVersion(of: saved), Self.installedVersion,
+                           "a working install survives, at the named path")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path),
+                           "the staged copy is swept on this leg too")
+        }
     }
 
-    // MARK: - Banner dismissal (per version)
+    @MainActor
+    func testAFailedRestoreOffersNoSecondTry() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog(),
+                                      rename: RenameStub(failingCalls: [2, 3]).rename)
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+        await updater.update(release: available)
+        await updater.restartToUpdate()
+        let stranded = updater.phase
+        guard case .restoreFailed = stranded else { return XCTFail("got \(stranded)") }
+
+        await updater.update(release: available)
+        updater.cancel()
+
+        XCTAssertEqual(updater.phase, stranded, "the only mention of the saved copy stays")
+        XCTAssertEqual(server.servedPaths.filter { $0 == "/Toolbox.dmg" }.count, 1)
+    }
+
+    // MARK: - Restart, cancel, macOS version
+
+    @MainActor
+    func testRestartWaitsForTheBatchToEnd() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        var busy = false
+        let updater = try makeUpdater(bundle: bundle, isBusy: { busy }, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        busy = true
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(updater.phase, .readyToRestart)
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+    }
+
+    @MainActor
+    func testADownloadChangedWhileWaitingIsNotInstalled() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        try Data(contentsOf: Self.wrongVersionDMG).write(to: XCTUnwrap(updater.preparedDownload))
+        await updater.restartToUpdate()
+
+        guard case .failed(let message, let canRetry, _) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        XCTAssertTrue(message.contains("damaged or changed"), message)
+        XCTAssertFalse(canRetry, "the same release must not be offered again")
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+    }
+
+    @MainActor
+    func testCancelStopsAStalledDownload() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        server.route("/Toolbox.dmg", .init(status: 200, body: Data(repeating: 0x41, count: 1024),
+                                           declaredContentLength: 1_000_000, stalls: true))
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+        let update = Task { await updater.update(release: available) }
+        while server.servedPaths.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+
+        updater.cancel()
+        await update.value
+
+        XCTAssertEqual(updater.phase, .idle, "cancelled is not failed")
+        XCTAssertEqual(server.servedPaths, ["/Toolbox.dmg"])
+    }
+
+    @MainActor
+    func testCancelWhileCheckingLeavesNothingWaiting() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        let observation = updater.$phase.sink { if $0 == .verifying { MainActor.assumeIsolated { updater.cancel() } } }
+        defer { observation.cancel() }
+
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertNil(updater.preparedDownload)
+    }
+
+    @MainActor
+    func testCancelWhenReadyDeletesTheDownload() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let download = try XCTUnwrap(updater.preparedDownload)
+
+        updater.cancel()
+
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+    }
+
+    @MainActor
+    func testCancelDuringTheSwapChangesNothing() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let box = UpdaterBox()
+        let relaunches = RelaunchLog()
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    box.updater?.cancel()
+                    if let phase = box.updater?.phase { box.phasesAfterCancel.append(phase) }
+                }
+            }
+            try SelfUpdater.moveItem(from, to)
+        })
+        box.updater = updater
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(box.phasesAfterCancel, [.installing, .installing], "cancel is ignored mid-swap")
+        XCTAssertEqual(updater.phase, .relaunching)
+        XCTAssertEqual(relaunches.recorded, [bundle])
+    }
+
+    @MainActor
+    func testAQuitDuringTheSwapInstallsAndStaysQuit() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let guardian = QuitGuard()
+        var reply: Bool?
+        guardian.finishQuit = { reply = $0 }
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
+            DispatchQueue.main.sync { MainActor.assumeIsolated { _ = guardian.shouldTerminate() } }
+            try SelfUpdater.moveItem(from, to)
+        })
+        guardian.watch(updater)
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        await updater.restartToUpdate()
+        try await waitUntil(timeout: 2) { reply != nil }
+
+        XCTAssertEqual(reply, true)
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
+        XCTAssertEqual(relaunches.recorded, [], "the person asked to quit, so nothing opens the app again")
+        XCTAssertTrue(updater.quitIsWaiting(), "an install still returning must not relaunch after the reply")
+    }
+
+    /// Not `async`: the question has to be able to run the main loop while it waits for an
+    /// answer, as the real alert does.
+    @MainActor
+    func testKeepWorkingAfterTheInstallEndedBehindTheQuestionOffersRestart() throws {
+        let scene = try quitDuringInstall { updater in
+            self.spinMainLoop { updater.phase != .installing }
+        }
+
+        XCTAssertEqual(scene.updater.phase, .installed, "a finished install must not stay at Restarting")
+        XCTAssertEqual(scene.relaunches.recorded, [])
+    }
+
+    @MainActor
+    func testKeepWorkingDuringTheInstallLetsItFinishAndRestart() throws {
+        let scene = try quitDuringInstall { _ in }
+
+        XCTAssertEqual(scene.updater.phase, .installing)
+        spinMainLoop { scene.updater.phase != .installing }
+        XCTAssertEqual(scene.updater.phase, .relaunching)
+        XCTAssertEqual(scene.relaunches.recorded, [scene.bundle])
+    }
+
+    /// Restart to update, then a quit while it installs, answered Keep Working after
+    /// `whileAsking`.
+    @MainActor
+    private func quitDuringInstall(whileAsking: @escaping @MainActor (SelfUpdater) -> Void) throws
+        -> (updater: SelfUpdater, relaunches: RelaunchLog, bundle: URL) {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
+        let guardian = QuitGuard()
+        guardian.filesInProgress = { 1 }
+        guardian.comeForward = {}
+        guardian.confirmStop = { _ in
+            MainActor.assumeIsolated { whileAsking(updater) }
+            return false
+        }
+        guardian.watch(updater)
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+        Task { await updater.update(release: available) }
+        spinMainLoop { updater.phase == .readyToRestart }
+        Task { await updater.restartToUpdate() }
+        spinMainLoop { updater.phase == .installing }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateCancel)
+        return (updater, relaunches, bundle)
+    }
+
+    @MainActor
+    private func spinMainLoop(until isDone: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !isDone(), Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(isDone(), "timed out")
+    }
+
+    @MainActor
+    func testSwappingIsReportedForExactlyTheRenames() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let box = UpdaterBox()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog(), rename: { from, to in
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated { box.swapping.append(box.updater?.isSwapping ?? false) }
+            }
+            try SelfUpdater.moveItem(from, to)
+        })
+        box.updater = updater
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let observation = updater.$phase.sink { phase in
+            if phase == .installing { MainActor.assumeIsolated { box.swapping.append(updater.isSwapping) } }
+        }
+        defer { observation.cancel() }
+
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(box.swapping, [false, true, true])
+        XCTAssertFalse(updater.isSwapping)
+    }
+
+    @MainActor
+    func testAQuitBeforeTheFirstRenameAbandonsTheInstallAndCleansUp() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let download = try XCTUnwrap(updater.preparedDownload)
+        let restart = Task { await updater.restartToUpdate() }
+        while updater.phase != .installing { await Task.yield() }
+
+        updater.abandonInstall()
+
+        // Read before the restart finishes: a quit ends the process right here.
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+        await restart.value
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertTrue(relaunches.recorded.isEmpty)
+    }
+
+    @MainActor
+    func testARefusedRelaunchOffersRestartAgainWithoutInstallingTwice() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = SelfUpdater(isBusy: { false }, sessionConfiguration: fixtureSessionConfiguration(),
+                                  bundleURL: bundle,
+                                  allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+                                  relaunch: { url, refused in
+                                      relaunches.record(url)
+                                      MainActor.assumeIsolated { refused() }
+                                  },
+                                  systemVersion: "15.0.0", defaults: try makeStore())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        await updater.restartToUpdate()
+        XCTAssertEqual(updater.phase, .installed)
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(relaunches.recorded, [bundle, bundle])
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
+    }
+
+    @MainActor
+    func testARefusedQuitEndsTheWaitingHelper() async throws {
+        let refused = expectation(description: "the refusal is reported")
+        let helper = SelfUpdater.relaunchAndTerminate(
+            URL(fileURLWithPath: "/nonexistent/Toolbox.app"), quit: {}, refused: { refused.fulfill() })
+        let process = try XCTUnwrap(helper)
+        addTeardownBlock { if process.isRunning { process.terminate() } }
+        await fulfillment(of: [refused], timeout: 5)
+
+        // Bounded: a helper left alive waits for this process, which would wait for it.
+        try await waitUntil(timeout: 5) { !process.isRunning }
+        XCTAssertEqual(process.terminationReason, .uncaughtSignal)
+    }
+
+    @MainActor
+    func testAnUpdateNeedingANewerMacOSIsRefusedBeforeAnyRestart() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog(), systemVersion: "13.6.0")
+
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        guard case .failed(let message, _, let offersDownload) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        XCTAssertTrue(message.contains("macOS 14.0"), message)
+        XCTAssertFalse(offersDownload, "the download would not run here either")
+        XCTAssertNil(updater.preparedDownload)
+    }
+
+    // MARK: - Leftover app copies
+
+    func testSweepRemovesOnlyOurOldHiddenCopiesAndNeverTheSavedOne() throws {
+        let bundle = try makeInstalledApp()
+        let folder = bundle.deletingLastPathComponent()
+        let staged = ".Toolbox-\(UUID().uuidString).staged.app"
+        let aside = ".Toolbox-\(UUID().uuidString).aside.app"
+        let saved = ".Toolbox-\(UUID().uuidString).aside.app"
+        let others = [".Toolbox-notes.aside.app", "Toolbox (previous version).app"]
+        for name in [staged, aside, saved] + others {
+            try Self.writeApp(at: folder.appendingPathComponent(name), version: "0.0.1")
+        }
+        func sweep(app: URL, later: TimeInterval) {
+            SelfUpdater.sweepLeftoverCopies(
+                bundleURL: app, allowedRoots: [folder], savedCopy: folder.appendingPathComponent(saved).path,
+                now: Date(timeIntervalSinceNow: later))
+        }
+        let all = try contents(of: folder)
+
+        sweep(app: bundle, later: 0)
+        XCTAssertEqual(try contents(of: folder), all, "a fresh copy could be an install in flight")
+        sweep(app: folder.appendingPathComponent(aside), later: 7200)
+        XCTAssertEqual(try contents(of: folder), all, "running from a copy: the app isn't in place")
+
+        sweep(app: bundle, later: 7200)
+        XCTAssertEqual(try contents(of: folder), (others + [saved, "Toolbox.app"]).sorted())
+    }
+
+    func testSweepLeavesCopiesBesideABrokenApp() throws {
+        let bundle = try makeInstalledApp()
+        let folder = bundle.deletingLastPathComponent()
+        let aside = folder.appendingPathComponent(".Toolbox-\(UUID().uuidString).aside.app")
+        try Self.writeApp(at: aside, version: "0.0.1")
+        try FileManager.default.removeItem(at: bundle.appendingPathComponent("Contents/MacOS/Toolbox"))
+
+        SelfUpdater.sweepLeftoverCopies(bundleURL: bundle, allowedRoots: [folder], savedCopy: nil,
+                                        now: Date(timeIntervalSinceNow: 7200))
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: aside.path))
+    }
+
+    // MARK: - Isolated defaults
 
     /// A UserDefaults suite of this test's own — the app's real domain must never carry test
     /// state, and each run starts clean.
@@ -888,124 +1399,6 @@ final class SelfUpdaterTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         return store
-    }
-
-    @MainActor
-    func testBannerDismissalPersistsPerVersion() throws {
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { false })
-        let banner = UpdateBannerView(release: release(dmgURL: nil, version: "9.9.9"),
-                                      updater: updater, isRunning: false, store: store)
-
-        XCTAssertFalse(banner.isDismissed)
-
-        banner.dismiss()
-
-        XCTAssertTrue(banner.isDismissed,
-                      "the × writes through the same @AppStorage key body itself reads")
-    }
-
-    @MainActor
-    func testNewerVersionReShowsBanner() throws {
-        // Each check below constructs its OWN banner instance right before reading `isDismissed`:
-        // `@AppStorage`'s live-refresh is driven by SwiftUI's render cycle, which a manually
-        // constructed, never-rendered struct never gets — a stale instance would read its
-        // own init-time snapshot rather than the store's current value. A fresh instance's
-        // `@AppStorage(wrappedValue:)` only supplies its default when the key is absent, so it
-        // always reflects whatever is in `store` at construction time — exactly what `body`
-        // sees on the next real render.
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { false })
-        func banner(version: String) -> UpdateBannerView {
-            UpdateBannerView(release: release(dmgURL: nil, version: version),
-                             updater: updater, isRunning: false, store: store)
-        }
-
-        banner(version: "9.9.9").dismiss()
-
-        XCTAssertFalse(banner(version: "9.9.10").isDismissed,
-                       "dismissal is per version — a newer release raises the banner again")
-
-        banner(version: "9.9.10").dismiss()
-
-        XCTAssertTrue(banner(version: "9.9.10").isDismissed)
-        XCTAssertFalse(banner(version: "9.9.9").isDismissed, "one key, newest dismissal wins")
-    }
-
-    // MARK: - Banner button state
-
-    /// Spec §6.10: the button is disabled for the WHOLE run, not merely refused on the click —
-    /// `testUpdateRefusedWhileBusy` above covers the click, this covers what the user sees
-    /// before pressing anything. The phase stays `.idle` throughout: the gate under test is the
-    /// queue's published `isRunning`, nothing the updater itself has done.
-    @MainActor
-    func testUpdateButtonDisabledWhileRunning() throws {
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { true })
-        let banner = { (isRunning: Bool) in
-            UpdateBannerView(release: self.release(dmgURL: nil, version: "9.9.9"),
-                             updater: updater, isRunning: isRunning, store: store)
-        }
-
-        XCTAssertFalse(banner(true).isButtonEnabled, "a swap mid-batch would pull gs out from under it")
-        XCTAssertEqual(banner(true).status?.text,
-                       "Toolbox will update after the current batch finishes.",
-                       "the disabled button says why it is disabled")
-        XCTAssertTrue(banner(false).isButtonEnabled, "an idle queue leaves the button live")
-        XCTAssertNil(banner(false).status, "and says nothing about batches")
-    }
-
-    // MARK: - Banner phase → chrome mappings (spec §11)
-
-    func testActiveProgressMapsEveryPhaseTheBannerRenders() throws {
-        // Resting phases render the button, never the stage group.
-        for phase: SelfUpdater.Phase in [.idle, .blockedByRun,
-                                         .degradedToReleasePage(reason: "x"),
-                                         .failed(message: "x", asidePath: nil)] {
-            XCTAssertNil(UpdateBannerView.activeProgress(for: phase), "\(phase)")
-        }
-
-        // Before the first percent there is no honest fraction, so no bar and no percent —
-        // an empty static track beside "Downloading…" is exactly the hung look this replaces.
-        let starting = try XCTUnwrap(UpdateBannerView.activeProgress(for: .downloading(0)))
-        XCTAssertEqual(starting.label, "Downloading…")
-        XCTAssertNil(starting.fraction)
-        XCTAssertNil(starting.percent)
-
-        let midway = try XCTUnwrap(UpdateBannerView.activeProgress(for: .downloading(0.45)))
-        XCTAssertEqual(midway.label, "Downloading…")
-        XCTAssertEqual(midway.fraction, 0.45)
-        XCTAssertEqual(midway.percent, 45)
-
-        // The tail stages hold the bar full, with no percent readout — a fraction exists to
-        // draw, but announcing "100 percent" for an unmeasurable stage would be a lie.
-        for (phase, label): (SelfUpdater.Phase, String) in
-            [(.verifying, "Verifying…"), (.installing, "Installing…"), (.relaunching, "Restarting…")] {
-            let stage = try XCTUnwrap(UpdateBannerView.activeProgress(for: phase), "\(phase)")
-            XCTAssertEqual(stage.label, label)
-            XCTAssertEqual(stage.fraction, 1)
-            XCTAssertNil(stage.percent)
-        }
-    }
-
-    func testHeadlineSwitchesFromAvailabilityToIntentWhileUpdating() {
-        XCTAssertEqual(UpdateBannerView.headline(for: .idle, version: "9.9.9"),
-                       "A newer version v9.9.9 is available")
-        XCTAssertEqual(UpdateBannerView.headline(for: .blockedByRun, version: "9.9.9"),
-                       "A newer version v9.9.9 is available")
-        for phase: SelfUpdater.Phase in [.downloading(0), .downloading(0.5), .verifying,
-                                         .installing, .relaunching] {
-            XCTAssertEqual(UpdateBannerView.headline(for: phase, version: "9.9.9"),
-                           "Updating to v9.9.9…", "\(phase)")
-        }
-    }
-
-    func testButtonTitleOffersDownloadWhenTheInstallCannotSelfReplace() {
-        XCTAssertEqual(UpdateBannerView.buttonTitle(for: .degradedToReleasePage(reason: "x")),
-                       "Download…")
-        for phase: SelfUpdater.Phase in [.idle, .blockedByRun, .failed(message: "x", asidePath: nil)] {
-            XCTAssertEqual(UpdateBannerView.buttonTitle(for: phase), "Update", "\(phase)")
-        }
     }
 }
 
@@ -1026,6 +1419,8 @@ final class FixtureHTTPServer {
         /// Sends no `Content-Length` header at all (the body's end is the connection close) —
         /// the downloader's no-honest-fraction branch is unreachable without this.
         var omitsContentLength = false
+        /// Sends the head and body, then holds the connection open for the rest that never comes.
+        var stalls = false
     }
 
     private let listener: NWListener
@@ -1108,7 +1503,9 @@ final class FixtureHTTPServer {
         header += "\r\n"
         var data = Data(header.utf8)
         data.append(response.body)
-        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
+        connection.send(content: data, completion: .contentProcessed { _ in
+            if !response.stalls { connection.cancel() }
+        })
     }
 }
 
@@ -1169,6 +1566,13 @@ final class FixtureHTTPSProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+/// Lets a rename stub reach the updater that is calling it.
+final class UpdaterBox: @unchecked Sendable {
+    weak var updater: SelfUpdater?
+    var phasesAfterCancel: [SelfUpdater.Phase] = []
+    var swapping: [Bool] = []
 }
 
 /// Records the relaunch the real updater would perform (which terminates the process).

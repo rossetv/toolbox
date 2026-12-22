@@ -18,11 +18,11 @@ import AppKit
 /// today even though `RootView` is now a plain `VStack` with no sidebar to collapse.
 ///
 /// Deliberately a plain function rather than an `NSViewRepresentable` placed in `.background`:
-/// a representable participates in SwiftUI's layout and displaced the sidebar list upwards by a
-/// titlebar's height. Reaching for the window directly has no layout effect at all.
+/// a representable participates in SwiftUI's layout and displaced the old sidebar's list upwards
+/// by a titlebar's height. Reaching for the window directly has no layout effect at all.
 enum WindowSetup {
 
-    /// Size the window opens at when the user has never resized it.
+    /// Content size the window opens at when the user has never resized it.
     ///
     /// `.defaultSize` on the `WindowGroup` is only a hint and loses to the content: the detail pane
     /// takes `maxHeight: .infinity`, so SwiftUI is happy to open a window most of the display tall.
@@ -36,7 +36,7 @@ enum WindowSetup {
     /// AppKit hands first responder to the first focusable control on every path that is not a
     /// key press — the window becoming key again, a sheet closing, a POPOVER closing (which
     /// never takes key status itself, so a key-transition observer misses that path entirely;
-    /// it was exactly how the ring around the sidebar header resurrected), app reactivation.
+    /// it was exactly how the ring around the old sidebar's header resurrected), app reactivation.
     /// Watching the responder itself catches every such path at the source: an assignment whose
     /// current event is not a key press is cleared a turn later. Tab/arrow navigation arrives
     /// as `.keyDown` and survives, rings and all, per DESIGN.md §6.
@@ -87,59 +87,73 @@ enum WindowSetup {
         }
     }
 
+    /// Shows a hidden or minimised window again. Leaves alone which app is in front.
+    static func bringBack() {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        for window in NSApp.windows where window.isMiniaturized { window.deminiaturize(nil) }
+    }
+
     static func applyMinimumSize(_ minSize: NSSize) {
         installArmingObserver()
         DispatchQueue.main.async {
             for window in NSApp.windows where window.contentView != nil && window.canBecomeMain {
-                window.minSize = minSize
-
-                // Adopt the user's remembered size if there is one, and otherwise open at
-                // `preferredSize` — once. Checking for the saved frame BEFORE naming the window is
-                // what keeps this from overriding a size the user chose themselves.
-                if window.frameAutosaveName != autosaveName {
-                    let key = "NSWindow Frame \(autosaveName)"
-                    let hasSavedFrame = UserDefaults.standard.string(forKey: key) != nil
-                    // The result (false when another window already owns the name) is ignored:
-                    // the app declares a single `Window` scene, so there is never a second one
-                    // to lose the race.
-                    window.setFrameAutosaveName(autosaveName)
-                    if !hasSavedFrame {
-                        var initial = window.frame
-                        initial.origin.y += initial.height - preferredSize.height
-                        initial.size = preferredSize
-                        window.setFrame(initial, display: true, animate: false)
-                        window.center()
-                    }
-                }
-                // Outside the naming branch: the net keys on window identity, so every pass
-                // re-arms it for whatever window currently exists (Dock reopen creates a new one).
-                installStrayFocusClear(on: window)
-                // Name the window for the app, not the selected tool: the detail views used to
-                // set it and it read "Compress"/"OCR", which says nothing about what is running.
-                window.title = "Toolbox"
-                // The unified queue's header (`QueueHeaderView`) does not inset itself for the
-                // titlebar, so with a full-size content view it draws a titlebar's height too
-                // high — over the traffic lights, with its top row obscured.
-                window.styleMask.remove(.fullSizeContentView)
-                window.titlebarAppearsTransparent = false
-
-                // Start with nothing focused. On a cold launch the window opens on the empty
-                // state, whose only control is the "Choose Files…" button — auto-focusing it
-                // would draw an unrequested keyboard focus ring the instant the window appears.
-                // Keyboard users are unaffected: Tab still moves focus and every control still
-                // shows its ring, per DESIGN.md.
-                window.makeFirstResponder(nil)
-
-                var frame = window.frame
-                guard frame.width < minSize.width || frame.height < minSize.height else { continue }
-                let grown = NSSize(width: max(frame.width, minSize.width),
-                                   height: max(frame.height, minSize.height))
-                // AppKit origins are bottom-left: drop the origin by the height gained so the
-                // window grows downwards and its titlebar stays put.
-                frame.origin.y -= grown.height - frame.height
-                frame.size = grown
-                window.setFrame(frame, display: true, animate: false)
+                configure(window, minSize: minSize)
             }
         }
+    }
+
+    static func configure(_ window: NSWindow, minSize: NSSize) {
+        window.minSize = minSize
+
+        // The unified queue's header (`QueueHeaderView`) does not inset itself for the
+        // titlebar, so with a full-size content view it draws a titlebar's height too
+        // high — over the traffic lights, with its top row obscured.
+        // Before the saved frame is restored: removing the mask afterwards keeps the content
+        // size, so the window would grow by a titlebar's height on every launch.
+        window.styleMask.remove(.fullSizeContentView)
+        window.titlebarAppearsTransparent = false
+
+        // Adopt the user's remembered size if there is one, and otherwise open at
+        // `preferredSize` — once. Checking for the saved frame BEFORE naming the window is
+        // what keeps this from overriding a size the user chose themselves.
+        if window.frameAutosaveName != autosaveName {
+            let key = "NSWindow Frame \(autosaveName)"
+            let hasSavedFrame = UserDefaults.standard.string(forKey: key) != nil
+            // The result (false when another window already owns the name) is ignored:
+            // the app declares a single `Window` scene, so there is never a second one
+            // to lose the race.
+            window.setFrameAutosaveName(autosaveName)
+            if !hasSavedFrame {
+                var initial = window.frame
+                let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: preferredSize)).size
+                initial.origin.y += initial.height - size.height
+                initial.size = size
+                window.setFrame(initial, display: true, animate: false)
+                window.center()
+            }
+        }
+        // Outside the naming branch: the net keys on window identity, so every pass
+        // re-arms it for whatever window currently exists (Dock reopen creates a new one).
+        installStrayFocusClear(on: window)
+        // Name the window for the app, not the selected tool: the detail views used to
+        // set it and it read "Compress"/"OCR", which says nothing about what is running.
+        window.title = "Toolbox"
+
+        // Start with nothing focused. On a cold launch the window opens on the empty
+        // state, whose only control is the "Choose Files…" button — auto-focusing it
+        // would draw an unrequested keyboard focus ring the instant the window appears.
+        // Keyboard users are unaffected: Tab still moves focus and every control still
+        // shows its ring, per DESIGN.md.
+        window.makeFirstResponder(nil)
+
+        var frame = window.frame
+        guard frame.width < minSize.width || frame.height < minSize.height else { return }
+        let grown = NSSize(width: max(frame.width, minSize.width),
+                           height: max(frame.height, minSize.height))
+        // AppKit origins are bottom-left: drop the origin by the height gained so the
+        // window grows downwards and its titlebar stays put.
+        frame.origin.y -= grown.height - frame.height
+        frame.size = grown
+        window.setFrame(frame, display: true, animate: false)
     }
 }

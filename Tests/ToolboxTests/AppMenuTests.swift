@@ -1,0 +1,132 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import XCTest
+@testable import Toolbox
+
+@MainActor
+final class AppMenuTests: XCTestCase {
+
+    private func makeModel(gate: Gate? = nil) -> (QueueViewModel, StubCompressEngine) {
+        let engine = StubCompressEngine(outcome: .compressedHeavy(before: 9000, after: 100, runnerUpBytes: 0),
+                                        shippedBytes: 100, runnerUpBytes: 0)
+        engine.gate = gate
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("menu-\(UUID())")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let suite = "menu-\(UUID())"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let model = QueueViewModel(engine: engine, store: RunnerUpStore(rootOverride: folder),
+                                   history: HistoryStore(directory: folder),
+                                   defaults: UserDefaults(suiteName: suite)!)
+        model.outputFolder = folder
+        return (model, engine)
+    }
+
+    private func menu(_ model: QueueViewModel, sheetOpen: Bool = false) -> FileMenu {
+        FileMenu(model: model, sheetOpen: sheetOpen)
+    }
+
+    private func addFile(to model: QueueViewModel) throws {
+        let url = try Fixtures.bornDigitalPDF(pages: 1)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        model.add([url])
+    }
+
+    func testAnEmptyListCanOnlyBeAddedTo() {
+        let (model, _) = makeModel()
+
+        let file = menu(model)
+
+        XCTAssertTrue(file.canAdd)
+        XCTAssertTrue(file.canShowRecentBatches)
+        XCTAssertFalse(file.canStart)
+        XCTAssertFalse(file.canCancel)
+        XCTAssertFalse(file.canClear)
+    }
+
+    func testASheetBlocksEverythingThatWouldChangeTheQueueUnderIt() throws {
+        let (model, _) = makeModel()
+        try addFile(to: model)
+        XCTAssertTrue(menu(model).canStart)
+
+        let file = menu(model, sheetOpen: true)
+
+        XCTAssertFalse(file.canAdd)
+        XCTAssertFalse(file.canStart)
+        XCTAssertFalse(file.canClear)
+        XCTAssertFalse(file.canShowRecentBatches)
+    }
+
+    func testASheetKeepsCancelFromStoppingTheRunBehindIt() async throws {
+        let gate = Gate()
+        let (model, _) = makeModel(gate: gate)
+        try addFile(to: model)
+        model.compress()
+        XCTAssertTrue(menu(model).canCancel)
+
+        XCTAssertFalse(menu(model, sheetOpen: true).canCancel)
+
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+    }
+
+    private final class ClosableWindow: NSWindow {
+        var closes = 0
+        override func performClose(_ sender: Any?) { closes += 1 }
+    }
+
+    func testCloseTakesTheSheetFirstAndTheWindowNext() {
+        let menu = AppMenu(openedFiles: OpenedFiles())
+        let window = ClosableWindow()
+        var sheetCloses = 0
+        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+
+        menu.close(window: window)
+        XCTAssertEqual(sheetCloses, 1)
+        XCTAssertEqual(window.closes, 0, "closing the window quits the app and loses the list")
+
+        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.close(window: window)
+        XCTAssertEqual(sheetCloses, 1)
+        XCTAssertEqual(window.closes, 1)
+    }
+
+    /// The quit question against a real run: it counts the files, and the quit waits for the run
+    /// to be over.
+    func testStopAndQuitQuitsOnlyOnceTheRunIsOver() async throws {
+        let gate = Gate()
+        let (model, _) = makeModel(gate: gate)
+        try addFile(to: model)
+        model.compress()
+        XCTAssertTrue(menu(model).canCancel)
+
+        let guardian = QuitGuard()
+        guardian.watch(model)
+        var asked = ""
+        var runningAtQuit: Bool?
+        guardian.comeForward = {}
+        guardian.confirmStop = { asked = $0; return true }
+        guardian.finishQuit = { _ in runningAtQuit = model.isRunning }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+        XCTAssertEqual(asked, "Stop working on 1 file?")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(runningAtQuit, "the run is still held, so the quit must not have happened")
+        await gate.open()
+        try await waitUntil(timeout: 5) { runningAtQuit != nil }
+        XCTAssertEqual(runningAtQuit, false)
+    }
+
+    func testASecondCopyOfAnotherVersionNamesTheRunningOne() {
+        let notice = ToolboxApp.alreadyRunningNotice(running: "1.0", opening: "1.1")
+
+        XCTAssertEqual(notice?.title, "Toolbox 1.0 is already running")
+        XCTAssertNil(ToolboxApp.alreadyRunningNotice(running: "1.0", opening: "1.0"))
+        XCTAssertNil(ToolboxApp.alreadyRunningNotice(running: nil, opening: "1.1"))
+    }
+}

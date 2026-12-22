@@ -23,10 +23,10 @@ enum OCRError: Error, LocalizedError {
         case .encrypted: return RowProblem.lockedMessage
         case .corrupt: return RowProblem.unreadableMessage
         case .sameInputOutput: return "The output path must differ from the input."
-        case .validationFailed: return "The OCR'd PDF failed validation."
+        case .validationFailed: return "The searchable copy didn't check out, so it wasn't saved."
         case .unrenderablePage(let index):
-            return "Page \(index + 1) could not be rendered for recognition."
-        case .recognisedTextTooLarge: return "This PDF holds more text than OCR can process."
+            return "Page \(index + 1) couldn't be read. No searchable copy was made."
+        case .recognisedTextTooLarge: return "Too large to make searchable. Split it and try again."
         }
     }
 }
@@ -198,7 +198,11 @@ struct OCREngine {
         // without this the user cancels and the output is delivered anyway. `renamed` stays false
         // on the throw, so the `defer` removes the temp and nothing is left behind.
         try Task.checkCancellation()
-        try FileManager.default.moveItem(at: tempURL, to: output)
+        do {
+            try FileManager.default.moveItemExclusively(at: tempURL, to: output)
+        } catch {
+            throw SaveFailure(error, saving: output)
+        }
         renamed = true
         progress(1.0)
         return RowOutcome(originalBytes: inputSize, finalBytes: inputSize, ocr: outcome)

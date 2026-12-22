@@ -97,7 +97,10 @@ enum UpdateSmoke {
         }
         print("UPDATE-SMOKE: release \(release.version) found, dmgURL=\(release.dmgURL?.absoluteString ?? "nil")")
 
-        let updater = SelfUpdater(isBusy: { false }, relaunch: { url in
+        final class Relaunched: @unchecked Sendable { var done = false }
+        let relaunched = Relaunched()
+        let updater = SelfUpdater(isBusy: { false }, relaunch: { url, _ in
+            relaunched.done = true
             // Written ONLY here — the exact instant a real relaunch is about to fire — so a
             // failure earlier in the flow (download, checksum, install) never leaves a
             // marker behind for some later, unrelated launch to misread.
@@ -118,8 +121,9 @@ enum UpdateSmoke {
                 pid: ProcessInfo.processInfo.processIdentifier, bundle: url))
         })
         await updater.update(release: release)
+        await updater.restartToUpdate()
 
-        guard case .relaunching = updater.phase else {
+        guard relaunched.done else {
             FileHandle.standardError.write(Data("UPDATE-SMOKE FAIL: phase \(updater.phase)\n".utf8))
             return 1
         }

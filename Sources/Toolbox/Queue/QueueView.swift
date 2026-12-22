@@ -181,6 +181,10 @@ struct QueueView: View {
                 showAbout.wrappedValue = false
             }
         }
+        .onChange(of: activeSheet, initial: true) { _, sheet in
+            AppMenu.shared.follow(sheetOpen: sheet != nil, closeSheet: { activeSheet = nil },
+                                  showRecentBatches: { activeSheet = .recentBatches })
+        }
     }
 
     /// One presented sheet, plus the Escape path a system sheet used to give for free — including
