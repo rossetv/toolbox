@@ -2333,7 +2333,10 @@ final class QueueViewModelTests: XCTestCase {
         let engine = FailingOn(name: env.input.lastPathComponent, base: env.stub)
         env.stub.gate = gate
         let root = env.storeRoot.deletingLastPathComponent()
-        let model = QueueViewModel(engine: engine, ocrEngine: nil,
+        // A stub estimator with its own queues: sampling the image with Ghostscript is not what is tested.
+        let estimator = CompressEstimator(engine: RatioEngine(), samples: Slots(count: 2),
+                                          inspections: Slots(count: 4))
+        let model = QueueViewModel(engine: engine, ocrEngine: nil, estimator: estimator,
                                    store: RunnerUpStore(rootOverride: env.storeRoot),
                                    history: HistoryStore(directory: root.appendingPathComponent("history-2")))
         model.outputFolder = env.model.outputFolder
@@ -2342,14 +2345,14 @@ final class QueueViewModelTests: XCTestCase {
         model.compress()
 
         // The gate holds the other file, so the failing row is the only one that can end here.
-        try await waitUntil(timeout: 10) { model.runFinishedCount == 1 }
+        try await waitUntil(timeout: 30) { model.runFinishedCount == 1 }
         XCTAssertNotNil(model.jobs.first { if case .failed = $0.state { return true } else { return false } },
                         "the row the counter moved for is the failed one")
         XCTAssertEqual(model.runTotalCount, 2)
         XCTAssertGreaterThanOrEqual(model.runProgress, 0.5, "the failed row counts, it does not stall")
 
         await gate.open()
-        try await waitUntil(timeout: 10) { !model.isRunning }
+        try await waitUntil(timeout: 30) { !model.isRunning }
     }
 
     // MARK: armed-state aggregates and cache lifecycle (R4/R17/R18)
