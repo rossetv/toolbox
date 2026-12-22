@@ -385,6 +385,7 @@ struct HeavyEnv {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-track-b-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(tmp)
         storeRoot = tmp.appendingPathComponent("cache", isDirectory: true)
         let outputFolder = tmp.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: outputFolder,
