@@ -442,6 +442,31 @@ struct CompressEngine {
         return combined.count > 300 ? String(combined.prefix(300)) + "…" : combined
     }
 
+    /// Whether nothing about the document as a whole rules out rebuilding it as a black-and-white
+    /// scan. A page can still decline once it is rendered.
+    static func canRebuildBilevel(_ document: PDFDocument) -> Bool {
+        // The rebuild is a fresh document of bitmaps: bookmarks, annotations and form fields
+        // cannot be carried over.
+        guard (1...maxBilevelPages).contains(document.pageCount), document.outlineRoot == nil else {
+            return false
+        }
+        return (0..<document.pageCount).allSatisfy { document.page(at: $0)?.annotations.isEmpty == true }
+    }
+
+    /// The same question for the MRC hybrid rebuild of a colour scan.
+    static func canRebuildMRC(_ document: PDFDocument) -> Bool {
+        // A fresh document again, so bookmarks would be lost.
+        guard (1...maxMRCPages).contains(document.pageCount), document.outlineRoot == nil else {
+            return false
+        }
+        // One complex page rules out the whole document before any rasterising, because the
+        // fallback path rasterises and rasterising text is destruction.
+        return (0..<document.pageCount).allSatisfy {
+            guard let page = document.page(at: $0) else { return false }
+            return MRCClassifier.structure(of: page) == .simpleSingleImage
+        }
+    }
+
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil
     /// when the document is not a good fit — in which case the caller falls back to Rung 1.
     ///
@@ -463,18 +488,11 @@ struct CompressEngine {
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
-              document.pageCount <= Self.maxBilevelPages else { return nil }
+        guard let document = PDFDocument(url: input), Self.canRebuildBilevel(document) else { return nil }
 
-        // Rung 2 repaints each page as a bitmap, so everything that is not painted pixels is gone
-        // unless deliberately carried over: annotations, form fields and bookmarks cannot be, so a
-        // document holding any of them declines to gs. A searchable OCR text layer, by contrast, IS
-        // carried — extracted per page and re-embedded on the rebuilt page (below) — because the
-        // common way a scan reaches Rung 2 with text is this app's own OCR having added it, and
-        // silently stripping that would be a regression. Bookmarks: a fresh document cannot hold an
-        // outline, so a bookmarked scan takes gs.
-        guard document.outlineRoot == nil else { return nil }
-
+        // A searchable OCR text layer is carried over — extracted per page and re-embedded on the
+        // rebuilt page (below) — because the common way a scan reaches Rung 2 with text is this
+        // app's own OCR having added it, and silently stripping that would be a regression.
         var pages: [BilevelPDFComposer.Page] = []
         pages.reserveCapacity(document.pageCount)
         var textPageIndices: [Int] = []
@@ -482,7 +500,6 @@ struct CompressEngine {
         for index in 0..<document.pageCount {
             try Task.checkCancellation()
             guard let page = document.page(at: index) else { return nil }
-            guard page.annotations.isEmpty else { return nil }
             let box = page.bounds(for: .mediaBox)
             guard box.width > 0, box.height > 0 else { return nil }
 
@@ -592,20 +609,7 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
-              document.pageCount <= Self.maxMRCPages,
-              // The composed output is a fresh document: bookmarks cannot be carried, so a
-              // bookmarked scan must take the gs path or it silently loses its outline — the same
-              // guard, for the same reason, as `bilevelCompress`.
-              document.outlineRoot == nil else { return nil }
-
-        // R2 structural sweep first — cheap, and one complex page kills the whole attempt before
-        // any rasterising, because the fallback path rasterises and rasterising text is destruction.
-        for index in 0..<document.pageCount {
-            try Task.checkCancellation()
-            guard let page = document.page(at: index),
-                  MRCClassifier.structure(of: page) == .simpleSingleImage else { return nil }
-        }
+        guard let document = PDFDocument(url: input), Self.canRebuildMRC(document) else { return nil }
 
         var pages: [MRCComposer.Page] = []
         var verdicts: [MRCPageVerdict] = []
