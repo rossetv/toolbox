@@ -50,16 +50,18 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .maximumQuality), 400)
     }
 
-    /// A row whose analysis has not landed yet (still time-boxed) contributes nothing — it must
-    /// never block the rest of the batch's total from rendering.
-    func testQualityPopoverBatchTotalSkipsMissingAnalysis() {
-        let rows = [
-            QualityPopover.RowInput(overridePreset: nil, estimates: nil),
-            QualityPopover.RowInput(overridePreset: nil, estimates: [
-                .balanced: SizeEstimate(predictedBytes: 200, isFallback: false),
-            ]),
-        ]
-        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 200)
+    /// A sum that left out a file with no estimate would be too low for the batch.
+    func testQualityPopoverShowsTheInputSizeWhenAnyEstimateIsUnknown() {
+        let known = QualityPopover.RowInput(overridePreset: nil, estimates: [
+            .balanced: SizeEstimate(predictedBytes: 200, isFallback: false),
+        ], inputBytes: 1_000_000)
+        for estimates in [nil, [:]] as [[CompressPreset: SizeEstimate]?] {
+            let rows = [known, QualityPopover.RowInput(overridePreset: nil, estimates: estimates,
+                                                       inputBytes: 2_000_000)]
+            XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
+            XCTAssertEqual(QualityPopover.totalText(rows: rows, candidate: .balanced),
+                           "\(QueueByteFormat.string(3_000_000)) total")
+        }
     }
 
     // MARK: OCRPopover
