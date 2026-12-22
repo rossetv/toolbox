@@ -43,7 +43,6 @@ struct VerbChip: View {
             .buttonStyle(MotionButtonStyle())
             .clearsClickFocus()
             .accessibilityLabel("\(title), \(isOn ? "on" : "off")")
-            .accessibilityHint(isOn ? "Double-tap to turn off" : "Double-tap to turn on")
             .accessibilityAddTraits(isOn ? [.isSelected] : [])
 
             if isOn, let openOptions {
@@ -150,7 +149,9 @@ struct StatusIndicator: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private var accessibilityLabel: String {
+    private var accessibilityLabel: String { Self.spokenStatus(kind) }
+
+    static func spokenStatus(_ kind: Kind) -> String {
         switch kind {
         case .finished: return "Finished"
         case .active(let fraction): return "Working, \(Int((fraction * 100).rounded())) percent"
@@ -526,6 +527,19 @@ private struct OptionalPopover: ViewModifier {
     }
 }
 
+/// What VoiceOver says and can do on a row, beyond its name and description.
+struct RowSpeech {
+    struct Action {
+        let title: String
+        let run: () -> Void
+    }
+
+    var value = ""
+    /// What pressing the row does; nil when pressing does nothing.
+    var open: (() -> Void)?
+    var actions: [Action] = []
+}
+
 struct QueueRow<Trailing: View>: View {
     enum Emphasis {
         case none
@@ -551,6 +565,7 @@ struct QueueRow<Trailing: View>: View {
     var emphasis: Emphasis = .none
     /// Lines the meta may take before it is cut; a file name gets one, cut in the middle.
     var metaLineLimit = 2
+    var speech = RowSpeech()
 
     var onOpen: (() -> Void)? = nil
     var onGear: (() -> Void)? = nil
@@ -664,8 +679,26 @@ struct QueueRow<Trailing: View>: View {
                 Button("Remove", role: .destructive, action: onRemove)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel)
+        // Stands in for the whole row. Combining the children instead made the first button
+        // among them the row's press, which could remove or skip the file.
+        .accessibilityRepresentation { spokenRow }
+    }
+
+    @ViewBuilder
+    private var spokenRow: some View {
+        Group {
+            if let open = speech.open {
+                Button(accessibilityLabel, action: open)
+            } else {
+                Color.clear.accessibilityElement().accessibilityLabel(accessibilityLabel)
+            }
+        }
+        .accessibilityValue(speech.value)
+        .accessibilityActions {
+            ForEach(speech.actions, id: \.title) { action in
+                Button(action.title, action: action.run)
+            }
+        }
     }
 
     /// The thumbnail + name + meta stack — and, when the row is openable, the ONLY part of the row
@@ -776,11 +809,6 @@ struct QueueRow<Trailing: View>: View {
     private var accessibilityLabel: String {
         var label = "\(name), \(meta)"
         if let metaAccent { label += ", \(metaAccent.text)" }
-        switch emphasis {
-        case .problemDanger, .problemWarn: label += ", needs attention"
-        case .degraded: label += ", needs attention"
-        case .none, .active: break
-        }
         return label
     }
 }

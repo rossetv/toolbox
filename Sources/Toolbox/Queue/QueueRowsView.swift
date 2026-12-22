@@ -130,6 +130,12 @@ struct QueueRowsView: View {
     private func row(for job: ToolJob) -> some View {
         let base = Self.describe(job: job, model: model, state: state)
         let descriptor = Self.overlaidForVersionChoice(base, isChoosing: versionsJobID == job.id)
+        let open: (() -> Void)? = descriptor.canOpen
+            ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil
+        let settings: (() -> Void)? = descriptor.canConfigure ? { perFileJobID = job.id } : nil
+        let versions: (() -> Void)? = descriptor.capsuleTitle != nil ? { versionsJobID = job.id } : nil
+        let remove: (() -> Void)? = descriptor.canRemove ? { model.remove(job) } : nil
+        let hasResult = if case .done = job.state { true } else { false }
         QueueRow(
             name: job.url.lastPathComponent,
             meta: descriptor.meta,
@@ -137,8 +143,10 @@ struct QueueRowsView: View {
             fileURL: job.url,
             emphasis: descriptor.emphasis,
             metaLineLimit: descriptor.metaLineLimit,
-            onOpen: descriptor.canOpen ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil,
-            onGear: descriptor.canConfigure ? { perFileJobID = job.id } : nil,
+            speech: Self.speech(for: descriptor, hasResult: hasResult, open: open,
+                                settings: settings, versions: versions, remove: remove),
+            onOpen: open,
+            onGear: settings,
             gearIsMarked: descriptor.isOverridden,
             // Anchored to the gear button itself (see `QueueRow`'s doc comment on this param) —
             // attaching this externally to the whole row, as before, opened it centred in the
@@ -147,10 +155,10 @@ struct QueueRowsView: View {
                 ? Binding(get: { perFileJobID == job.id }, set: { if !$0 { perFileJobID = nil } }) : nil,
             gearPopoverContent: descriptor.canConfigure
                 ? { AnyView(PerFileSettingsPopover(model: model, jobID: job.id)) } : nil,
-            onRemove: descriptor.canRemove ? { model.remove(job) } : nil,
+            onRemove: remove,
             versionsCapsuleTitle: descriptor.capsuleTitle,
             isVersionsCapsuleOpen: versionsJobID == job.id,
-            onVersionsCapsule: descriptor.capsuleTitle != nil ? { versionsJobID = job.id } : nil,
+            onVersionsCapsule: versions,
             // Anchored to the capsule button itself (see `QueueRow`'s doc comment on this param) —
             // attaching this externally to the whole row, as before, opened it centred in the
             // window instead of tailed on the capsule.
@@ -350,6 +358,73 @@ struct QueueRowsView: View {
         case .failed(let message):
             return describeFailed(job: job, model: model, message: message)
         }
+    }
+
+    /// Pressing a row only ever opens a result. Everything that changes the queue is a named
+    /// action, offered when its control applies.
+    static func speech(for descriptor: RowDescriptor, hasResult: Bool,
+                       open: (() -> Void)? = nil, settings: (() -> Void)? = nil,
+                       versions: (() -> Void)? = nil, remove: (() -> Void)? = nil) -> RowSpeech {
+        var speech = RowSpeech(value: spokenValue(descriptor.trailing))
+        func offer(_ title: String, _ run: (() -> Void)?) {
+            if let run { speech.actions.append(RowSpeech.Action(title: title, run: run)) }
+        }
+        func offer(_ action: RowDescriptor.RowAction?) {
+            if let action { offer(action.title, action.action) }
+        }
+        if hasResult { speech.open = open } else { offer("Open", open) }
+        offer("Settings", settings)
+        offer("Versions", versions)
+        switch descriptor.trailing {
+        case .problem(let first, let second), .problemPair(let first, let second):
+            offer(first)
+            offer(second)
+        case .skipped(let undo):
+            offer(undo)
+        case .sizeColumn, .status:
+            break
+        }
+        offer("Remove", remove)
+        return speech
+    }
+
+    private static func spokenValue(_ trailing: RowDescriptor.Trailing) -> String {
+        var parts: [String] = []
+        switch trailing {
+        case .sizeColumn(let current, let target, let kind, let sameSize):
+            if current != "—" { parts.append(spokenSize(current)) }
+            if !sameSize, target != "—" { parts.append("\(spokenSize(target)) after") }
+            parts.append(StatusIndicator.spokenStatus(kind ?? .queued))
+        case .status(let text, let kind):
+            if case .active = kind {
+                parts.append(StatusIndicator.spokenStatus(kind))
+                if let text { parts.append(text.replacingOccurrences(of: "s left", with: " seconds left")) }
+            } else {
+                if let text, !text.isEmpty { parts.append(spokenSize(text)) }
+                parts.append(StatusIndicator.spokenStatus(kind))
+            }
+        case .problem, .problemPair:
+            parts.append(StatusIndicator.spokenStatus(.warn))
+        case .skipped:
+            parts.append("Skipped")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes".
+    static func spokenSize(_ text: String) -> String {
+        var spoken = text
+        var prefix = ""
+        if let first = spoken.first, first == "\u{2248}" || first == "~" {
+            spoken.removeFirst()
+            prefix = "about "
+        }
+        for (short, word) in [(" KB", "kilobyte"), (" MB", "megabyte"), (" GB", "gigabyte")]
+        where spoken.hasSuffix(short) {
+            let number = String(spoken.dropLast(short.count))
+            spoken = "\(number) \(word)\(number == "1" ? "" : "s")"
+        }
+        return prefix + spoken
     }
 
     /// The overlay a row wears while its OWN versions popover is open (DESIGN.md §9 07): the meta
