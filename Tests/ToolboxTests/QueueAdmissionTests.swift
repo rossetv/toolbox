@@ -294,6 +294,36 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), notes)
     }
 
+    /// Someone saves over the target while its text is being added.
+    private struct EditedDuringAppend: OCRing {
+        let base: StubOCREngine
+        let edit: Data
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            try await base.recognise(input, options: options, progress: progress)
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try base.append(recognised, to: target, output: output)
+            try edit.write(to: target, options: .atomic)
+        }
+    }
+
+    func testAFileEditedWhileItsTextIsBeingAddedKeepsTheEdit() async throws {
+        let (_, ocr) = try readingEnv()
+        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
+        env.model.ocrOn = true
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
     func testAReplacedOriginalIsMeasuredAtItsPresentSize() async throws {
         let env = try HeavyEnv()
         let job = try await env.runToDone()
