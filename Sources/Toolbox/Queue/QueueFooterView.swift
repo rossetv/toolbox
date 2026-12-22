@@ -191,10 +191,13 @@ struct QueueFooterView: View {
         Set(model.settled.groups.filter { $0.kind == .ready || $0.kind == .notStarted }.flatMap(\.ids))
     }
 
-    private var isMeasuring: Bool {
-        let ids = readyIDs
-        return model.jobs.contains {
+    private var isMeasuring: Bool { Self.isMeasuring(readyIDs, model: model) }
+
+    /// Whether an estimate is still being worked out: a finished analysis may have none to give.
+    static func isMeasuring(_ ids: Set<ToolJob.ID>, model: QueueViewModel) -> Bool {
+        model.jobs.contains {
             ids.contains($0.id) && $0.estimate == nil && model.effectiveVerbs(for: $0.id).compress
+                && model.analysis(for: $0)?.isFinal != true
         }
     }
 

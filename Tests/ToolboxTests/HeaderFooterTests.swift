@@ -30,6 +30,18 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertTrue(title.hasPrefix("\(QueueByteFormat.string(kept)) \u{2192} about"), title)
     }
 
+    func testAnEstimateThatNeverArrivesIsNotWaitedFor() async throws {
+        // No time at all to measure in, so the analysis ends with nothing.
+        let env = try HeavyEnv(timeBudget: 0)
+        let id = try await env.addRow()
+        try await waitUntil(timeout: 15) {
+            env.model.jobs.first.flatMap { env.model.analysis(for: $0) }?.isFinal == true
+        }
+        XCTAssertNil(env.model.jobs[0].estimate)
+
+        XCTAssertFalse(QueueFooterView.isMeasuring([id], model: env.model))
+    }
+
     func testAMissingPartOfTheAppIsSaidInsteadOfAnEstimate() {
         let words = QueueFooterView.words(readyList(), loadError: "Ghostscript is missing", verbsOn: true)
 
