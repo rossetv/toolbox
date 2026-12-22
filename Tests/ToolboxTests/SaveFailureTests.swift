@@ -107,4 +107,17 @@ final class SaveFailureTests: XCTestCase {
         XCTAssertEqual(message,
                        "The folder “Invoices” no longer exists. Choose another, then add the file again.")
     }
+
+    func testSummaryIsFreeOfTheTemporaryFileAndTheAdviceToAddAgain() throws {
+        let destination = try Fixtures.uniqueURL(".toolbox-1234.pdf")
+
+        for code in [EEXIST, ENOSPC, EACCES] {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                                userInfo: [NSFilePathErrorKey: destination.path])
+            let summary = SaveFailure(error, saving: destination).summary
+
+            XCTAssertFalse(summary.contains(".toolbox-1234"), summary)
+            XCTAssertFalse(summary.contains("add the file"), summary)
+        }
+    }
 }

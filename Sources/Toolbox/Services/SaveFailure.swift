@@ -75,21 +75,29 @@ struct SaveFailure: LocalizedError, Equatable {
         return .other
     }
 
-    var errorDescription: String? {
+    /// What went wrong, alone, for a row that has its own next step to offer.
+    var summary: String {
         switch reason {
-        case .noPermission:
-            return "Can’t save to “\(folder)”: no permission. Choose another folder, then add the file again."
-        case .folderGone:
-            return "The folder “\(folder)” no longer exists. Choose another, then add the file again."
-        case .diskFull:
-            return "Not enough space on “\(folder)”. Free some space, then add the file again."
-        case .startupDiskFull:
-            return "Your Mac’s startup disk is full. Free up some space, then add the file again."
-        case .nameTaken:
-            return "A file with this name is now in “\(folder)”. Add the file again to save under a new name."
-        case .other:
-            return "Couldn’t save to “\(folder)”. Check the folder, then add the file again."
+        case .noPermission: return "Can’t save to “\(folder)”: no permission."
+        case .folderGone: return "The folder “\(folder)” no longer exists."
+        case .diskFull: return "Not enough space on “\(folder)”."
+        case .startupDiskFull: return "Your Mac’s startup disk is full."
+        case .nameTaken: return "A file with this name is now in “\(folder)”."
+        case .other: return "Couldn’t save to “\(folder)”."
         }
+    }
+
+    var errorDescription: String? {
+        let next: String
+        switch reason {
+        case .noPermission: next = "Choose another folder, then add the file again."
+        case .folderGone: next = "Choose another, then add the file again."
+        case .diskFull: next = "Free some space, then add the file again."
+        case .startupDiskFull: next = "Free up some space, then add the file again."
+        case .nameTaken: next = "Add the file again to save under a new name."
+        case .other: next = "Check the folder, then add the file again."
+        }
+        return "\(summary) \(next)"
     }
 }
 
