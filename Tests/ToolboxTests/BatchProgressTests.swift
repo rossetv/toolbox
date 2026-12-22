@@ -313,56 +313,11 @@ final class BatchProgressTests: XCTestCase {
         try await waitUntil(timeout: 15) { !model.isRunning }
     }
 
-    /// Reads the first file it is given in a second and holds the rest.
-    private struct OneReadThenHeld: OCRing {
-        let base: StubOCREngine
-        let gate = Gate()
-
-        func recognise(_ input: URL, options: OCROptions,
-                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
-            // No progress: a held read must say nothing about how fast reading is.
-            let document = try await base.recognise(input, options: options, progress: { _ in })
-            if base.recogniseCallCount == 1 {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-            } else {
-                await gate.wait()
-                try Task.checkCancellation()
-            }
-            return document
-        }
-
-        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
-            try base.append(recognised, to: target, output: output)
-        }
-    }
-
-    func testTheTimeLeftCountsTheFilesStillToBeRead() async throws {
-        let ocr = OneReadThenHeld(base: StubOCREngine(document: recognition()))
-        let env = try HeavyEnv(ocrEngine: ocr)
-        let model = env.model
-        model.ocrOn = true
-        model.add(try (0..<8).map { _ in try Fixtures.imagePDF() })
-        try await waitUntil(timeout: 10) {
-            model.jobs.count == 8 && model.jobs.allSatisfy { model.pageCount(for: $0) != nil }
-        }
-
-        model.compress()
-        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
-
-        // Seven one-page files left, two at a time, at a second a page or more.
-        let left = try XCTUnwrap(model.batchProgress?.etaSeconds)
-        XCTAssertGreaterThanOrEqual(left, 4)
-        model.cancel()
-        await ocr.gate.open()
-        try await waitUntil(timeout: 15) { !model.isRunning }
-        XCTAssertEqual(model.batchProgress?.etaSeconds, left)
-    }
-
     /// Reads `atOnce` straight away, as a file with its own text is, and `slow` once `slowGate`
     /// opens, and holds the rest. By name, since reads do not start in list order.
     private struct ReadByName: OCRing {
         let base: StubOCREngine
-        let atOnce: URL
+        let atOnce: URL?
         let slow: URL
         let slowGate = Gate()
         let gate = Gate()
@@ -385,7 +340,8 @@ final class BatchProgressTests: XCTestCase {
 
     /// The time left in a text-only run once `finished` files are done. The two `scans` take both
     /// reading slots, `waiting` then line up behind them in order, and the first scan takes a second.
-    private func timeLeft(scans: [URL], waiting: [URL], text: URL,
+    /// A Mac starts as many files at once as it has performance cores: one past that waits unstarted.
+    private func timeLeft(scans: [URL], waiting: [URL], text: URL? = nil,
                           until finished: Int) async throws -> Int {
         let ocr = ReadByName(base: StubOCREngine(document: recognition()), atOnce: text, slow: scans[0])
         let env = try HeavyEnv(ocrEngine: ocr)
@@ -398,11 +354,13 @@ final class BatchProgressTests: XCTestCase {
         try await waitUntil(timeout: 15) {
             model.jobs.allSatisfy { model.legLabel(for: $0.id)?.hasPrefix("Reading") == true }
         }
-        for url in waiting {
+        for (index, url) in waiting.enumerated() {
             model.add([url])
             let id = try XCTUnwrap(model.jobs.last).id
+            let started = scans.count + index < SystemInfo.performanceCoreCount
+            let label: String? = started ? "Waiting to read" : nil
             try await waitUntil(timeout: 10) {
-                model.legLabel(for: id) == "Waiting to read"
+                model.legLabel(for: id) == label
                     && model.jobs.allSatisfy { model.pageCount(for: $0) != nil }
             }
         }
@@ -413,7 +371,19 @@ final class BatchProgressTests: XCTestCase {
         model.cancel()
         await ocr.gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertEqual(model.batchProgress?.etaSeconds, left, "Cancel holds the time left")
         return left
+    }
+
+    func testTheTimeLeftCountsTheFilesStillToBeRead() async throws {
+        // The scan that is read is far the biggest file, so the bar alone would say about a second.
+        let scans = [try Fixtures.imagePDF(), try Fixtures.blankPDF()]
+        let waiting = try (0..<6).map { _ in try Fixtures.blankPDF() }
+
+        let left = try await timeLeft(scans: scans, waiting: waiting, until: 1)
+
+        // Seven one-page files left, two at a time, at a second a page or more.
+        XCTAssertGreaterThanOrEqual(left, 4)
     }
 
     func testALongTextFileWaitingBehindAScanAddsNoReadingTime() async throws {
