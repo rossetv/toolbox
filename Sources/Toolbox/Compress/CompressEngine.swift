@@ -443,12 +443,19 @@ struct CompressEngine {
         }) ?? false
     }
 
+    /// The document a rebuild reads page by page, or nil when it is too long or PDFKit may not
+    /// return all of its pages: the rebuild would lose those, and nothing after it could tell.
+    private static func rebuildSource(_ input: URL, maxPages: Int) -> PDFDocument? {
+        guard let document = PDFDocument(url: input), (1...maxPages).contains(document.pageCount),
+              document.hasSoundPageTree else { return nil }
+        return PDFDocument.inPageOrder(input)
+    }
+
     private func bilevelCompress(_ input: URL,
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument.inPageOrder(input), document.pageCount > 0,
-              document.pageCount <= Self.maxBilevelPages else { return nil }
+        guard let document = Self.rebuildSource(input, maxPages: Self.maxBilevelPages) else { return nil }
 
         // Rung 2 repaints each page as a bitmap, so everything that is not painted pixels is gone
         // unless deliberately carried over: annotations, form fields and bookmarks cannot be, so a
@@ -577,8 +584,7 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument.inPageOrder(input), document.pageCount > 0,
-              document.pageCount <= Self.maxMRCPages,
+        guard let document = Self.rebuildSource(input, maxPages: Self.maxMRCPages),
               // The composed output is a fresh document: bookmarks and attached files cannot be
               // carried, so a scan with either must take the gs path or it silently loses them —
               // the same guard, for the same reason, as `bilevelCompress`.

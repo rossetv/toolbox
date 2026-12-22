@@ -297,6 +297,22 @@ enum Fixtures {
         return url
     }
 
+    /// Three copies of the first page of `source`, in a page tree whose `/Count` says two when
+    /// `undercounted`. Both files are the same size.
+    static func threePagePDF(from source: URL, undercounted: Bool) throws -> URL {
+        let document = PDFDocument()
+        for index in 0..<3 {
+            guard let page = PDFDocument(url: source)?.page(at: 0) else { throw FixtureError.missingResource }
+            document.insert(page, at: index)
+        }
+        guard var data = document.dataRepresentation(),
+              let count = data.range(of: Data("/Count 3".utf8)) else { throw FixtureError.missingResource }
+        if undercounted { data.replaceSubrange(count, with: Data("/Count 2".utf8)) }
+        let url = try uniqueURL("three-pages.pdf")
+        try data.write(to: url)
+        return url.canonical
+    }
+
     /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
     /// each of `names`, as a portfolio when `portfolio`.
     static func attaching(_ contents: String, to source: URL, names: [String] = ["note.txt"],

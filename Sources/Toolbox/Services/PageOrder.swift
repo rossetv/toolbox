@@ -47,6 +47,10 @@ extension PDFDocument {
         }
     }
 
+    /// Whether the page tree can be read and holds as many pages as PDFKit counts. When it does
+    /// not, there may be pages that PDFKit never returns.
+    var hasSoundPageTree: Bool { pageTreeLeaves() != nil }
+
     /// Whether the catalog makes the document a portfolio: a cover around its attached files.
     var isPortfolio: Bool {
         var collection: CGPDFDictionaryRef?

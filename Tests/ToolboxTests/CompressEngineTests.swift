@@ -499,6 +499,28 @@ extension CompressEngineTests {
         XCTAssertEqual(try Data(contentsOf: input), original, line: line)
     }
 
+    /// PDFKit returns two of the three pages. The Ghostscript candidate holds all three and is as
+    /// large as the input, so a rebuild of two pages would be delivered if there were one.
+    func testAScanWithMorePagesThanItsCountIsNeverRebuilt() async throws {
+        let scans: [(source: URL, type: PDFContentType)] = [
+            (try Fixtures.greyscaleBilevelScanPDF(), .scanBilevel),
+            (try Fixtures.colourTextScanPDF(pages: 1), .scanColour),
+        ]
+        for scan in scans {
+            let input = try Fixtures.threePagePDF(from: scan.source, undercounted: true)
+            XCTAssertEqual(PDFDocument(url: input)?.pageCount, 2, "precondition")
+            XCTAssertEqual(try PDFService().classify(input), scan.type, "precondition")
+            let whole = try Data(contentsOf: Fixtures.threePagePDF(from: scan.source, undercounted: false))
+            let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: whole))
+            let output = input.deletingLastPathComponent().appendingPathComponent("undercounted-out.pdf")
+            do {
+                let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                XCTFail("expected a failure for \(scan.type), got \(outcome)")
+            } catch is CompressError {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), "\(scan.type)")
+        }
+    }
+
     /// Size race, both directions, via a stubbed gs candidate of a chosen size. Rung 2's CCITT
     /// rebuild ships only when it beats the gs output, else gs ships — the guard that makes opening
     /// Rung 2 to more scans safe. Both directions of the *numeric* race, with the gs candidate
