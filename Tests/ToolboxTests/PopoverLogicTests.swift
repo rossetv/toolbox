@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -50,16 +51,107 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .maximumQuality), 400)
     }
 
-    /// A row whose analysis has not landed yet (still time-boxed) contributes nothing — it must
-    /// never block the rest of the batch's total from rendering.
-    func testQualityPopoverBatchTotalSkipsMissingAnalysis() {
-        let rows = [
-            QualityPopover.RowInput(overridePreset: nil, estimates: nil),
-            QualityPopover.RowInput(overridePreset: nil, estimates: [
-                .balanced: SizeEstimate(predictedBytes: 200, isFallback: false),
-            ]),
-        ]
-        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 200)
+    /// A sum that left out a file with no estimate would be too low for the batch.
+    func testQualityPopoverShowsTheInputSizeWhenAnyEstimateIsUnknown() {
+        let known = QualityPopover.RowInput(overridePreset: nil, estimates: [
+            .balanced: SizeEstimate(predictedBytes: 200, isFallback: false),
+        ], inputBytes: 1_000_000)
+        for estimates in [nil, [:]] as [[CompressPreset: SizeEstimate]?] {
+            let rows = [known, QualityPopover.RowInput(overridePreset: nil, estimates: estimates,
+                                                       inputBytes: 2_000_000)]
+            XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
+            XCTAssertEqual(QualityPopover.totalText(rows: rows, candidate: .balanced),
+                           "\(QueueByteFormat.string(3_000_000)) total")
+        }
+    }
+
+    func testQualityPopoverShowsADashRatherThanATotalThatLeavesAFileOut() {
+        let unread = [QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: 1_000_000),
+                      QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: nil)]
+        XCTAssertEqual(QualityPopover.totalText(rows: unread, candidate: .balanced), "—")
+        XCTAssertEqual(QualityPopover.totalText(rows: [], candidate: .balanced), "—")
+    }
+
+    func testQualityPopoverTotalsOnlyTheFilesStillToRun() async throws {
+        let env = try HeavyEnv()
+        _ = try await env.runToDone()
+        func running() -> Int {
+            QualityPopover.rows(for: env.model).filter { $0.runsAt.contains(env.model.preset) }.count
+        }
+        XCTAssertEqual(running(), 0)
+
+        try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+
+        XCTAssertEqual(running(), 1)
+    }
+
+    /// Such a file never gets an estimate, so counting it would hide every total for good.
+    func testQualityPopoverLeavesOutFilesThatWillNotRun() async throws {
+        let env = try HeavyEnv()
+        try await env.addRow()
+        let skipped = try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        let locked = try await env.addRow(Fixtures.encryptedPDF())
+        let damaged = try await env.addRow(Fixtures.corruptPDF())
+        try await waitUntil(timeout: 30) {
+            [locked, damaged].allSatisfy { env.model.inspections[$0]?.problem != nil }
+        }
+        env.model.setSkipped(true, for: skipped)
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).map(\.inputBytes), [TestSupport.fileSize(env.input)])
+    }
+
+    func testEachQualityTotalsTheFilesARunAtItWouldProcessWhicheverIsChosen() async throws {
+        let env = try HeavyEnv()
+        _ = try await env.runToDone()
+        try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        try await waitUntil(timeout: 30) {
+            env.model.jobs.allSatisfy { env.model.analysis(for: $0)?.isFinal == true }
+        }
+        func totals() -> [String] {
+            let rows = QualityPopover.rows(for: env.model)
+            return CompressPreset.allCases.map { QualityPopover.totalText(rows: rows, candidate: $0) }
+        }
+        let withBalancedChosen = totals()
+
+        env.model.preset = .smallestSize
+
+        XCTAssertEqual(totals(), withBalancedChosen)
+        XCTAssertEqual(QualityPopover.rows(for: env.model).filter { $0.runsAt.contains(.smallestSize) }.count, 2)
+    }
+
+    /// The files' own size there would read as "this quality shrinks nothing".
+    func testQualityPopoverSaysAnEstimateIsStillComing() {
+        let row = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.balanced: SizeEstimate(predictedBytes: 200_000, isFallback: false)],
+            inputBytes: 1_000_000, isEstimating: true)
+
+        XCTAssertEqual(QualityPopover.totalText(rows: [row], candidate: .balanced), QueueByteFormat.string(200_000))
+        XCTAssertFalse(QualityPopover.totalText(rows: [row], candidate: .smallestSize)
+            .contains(QueueByteFormat.string(1_000_000)))
+    }
+
+    /// A total too wide for its row wraps the text beside it, and the row jumps in height when
+    /// the shorter estimate replaces it.
+    func testQualityPopoverKeepsItsHeightWhileEstimatesAreUnknown() {
+        func height(_ row: QualityPopover.RowInput, selected: CompressPreset) -> CGFloat {
+            NSHostingView(rootView: QualityPopover.presetList(rows: [row], selected: selected,
+                                                              select: { _ in })).fittingSize.height
+        }
+        let estimate = SizeEstimate(predictedBytes: 1_000_000, isFallback: false)
+        let predicted = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.smallestSize: estimate, .balanced: estimate, .maximumQuality: estimate])
+        for selected in CompressPreset.allCases {
+            for bytes in [888_800_000, 88_880_000_000] {
+                let unknown = QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: bytes)
+                XCTAssertEqual(height(unknown, selected: selected), height(predicted, selected: selected),
+                               "\(selected), \(bytes) bytes")
+            }
+            let coming = QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: 1_000_000,
+                                                 isEstimating: true)
+            XCTAssertEqual(height(coming, selected: selected), height(predicted, selected: selected), "\(selected)")
+        }
     }
 
     // MARK: OCRPopover
@@ -553,5 +645,12 @@ final class PopoverLogicTests: XCTestCase {
         let label = RecentBatchesSheet.dayLabel(lastWeek, now: now, calendar: calendar)
         XCTAssertNotEqual(label, "TODAY")
         XCTAssertNotEqual(label, "YESTERDAY")
+    }
+
+    func testChangeQualityRowSpeaksItsSizes() {
+        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "12.3 MB", target: "2 MB", sameSize: false).value,
+                       "12.3 megabytes, 2 megabytes after")
+        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "1 MB", target: "1 MB", sameSize: true).value,
+                       "1 megabyte")
     }
 }

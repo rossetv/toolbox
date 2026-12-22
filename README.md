@@ -25,7 +25,7 @@ Every "free PDF compressor" on the web wants you to **upload your documents to s
 
 Toolbox is different:
 
-- 🔒 **Private by design.** Everything runs on your Mac. Your documents are never uploaded, analysed, or seen by anyone but you — the only network request the app ever makes is a version check against GitHub Releases, which sends nothing about you or your files.
+- 🔒 **Private by design.** Everything runs on your Mac. Your documents are never uploaded, analysed, or seen by anyone but you — the only automatic request is a version check against GitHub Releases, which sends nothing about you or your files; Update downloads the new release.
 - 🆓 **Free forever.** No subscriptions, no fees, no "pro" tier, nothing to pay — ever. No account, no watermark, no page limit. Open source, so it stays that way.
 - 🍎 **A real Mac app.** Native, fast, built for Apple Silicon. Drag files in, press one button.
 - 🛡️ **Your originals are sacred.** Toolbox never touches the source file. Results are saved alongside as new files.
@@ -75,15 +75,15 @@ Requires **macOS 14 or later** on **Apple Silicon**.
 
 ## Using it
 
-1. Pick **Compress** or **OCR** in the sidebar.
-2. Drag PDFs in, or click **Choose Files**.
-3. Press the button. That's it.
+1. Drag PDFs in, or click **Choose Files**.
+2. Turn on **Compress**, **OCR** or both.
+3. Press **Start**.
 
 ## Good to know
 
-- Toolbox checks GitHub for new versions on launch and shows a banner when one exists — it never updates itself; you always choose. That check is the app's only network request.
+- Toolbox checks GitHub for new versions on launch and shows a banner when one exists — nothing is installed until you click **Update**. The only automatic request is the version check; Update downloads the new release.
 - Compression is tuned per document — born-digital text stays sharp; scans get scan-specific treatment.
-- Colour scans compress well, but the very best technique for them (MRC) isn't implemented yet.
+- On *Balanced* and *Smallest*, colour scans can be rebuilt in layers (MRC); Toolbox asks before using the rebuilt version, unless you tell it not to.
 - OCR recognises non-Latin scripts but doesn't yet embed them.
 
 ## Build from source

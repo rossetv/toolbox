@@ -146,6 +146,25 @@ final class CompressEngineMRCTests: XCTestCase {
         }
     }
 
+    /// Cancels whoever reads a page of it.
+    private final class CancellingDocument: PDFDocument {
+        override func page(at index: Int) -> PDFPage? {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return super.page(at: index)
+        }
+    }
+
+    func testACancelDuringARebuildCheckStopsItAtTheNextPage() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 2)
+        for check in [CompressEngine.canRebuildMRC, CompressEngine.canRebuildBilevel] {
+            let document = try XCTUnwrap(CancellingDocument(url: input))
+
+            let result = await Task { try check(document) }.result
+
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        }
+    }
+
     /// Regression: an oversized page whose render clamps below 150 dpi must decline the whole
     /// document (return nil), not ship a degraded rebuild. The effective-DPI floor guard (R13,
     /// `minBilevelDPI`) must be present and enforced, mirroring the Rung-2 guard in

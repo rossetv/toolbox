@@ -35,24 +35,18 @@ import SwiftUI
 ///
 /// **Typography**: the incumbent `caption` case is RE-VALUED to the handoff's small-caption
 /// size (11.5 — distinct from the new `meta` case's 12, so the two don't collide); every
-/// surviving `.themeFont(.caption)` call site was checked for this re-value (still reads
-/// correctly smaller: `Components.swift`'s `Card`/`DropZone`/`ToolHeader` captions, all
-/// secondary/fine-print text that only gets more legible at the handoff's actual size). NEW
+/// surviving `.themeFont(.caption)` call site was checked for this re-value. NEW
 /// cases added for shapes with no incumbent: `windowHeadline`, `sheetTitle`, `rowName`,
 /// `bodyStrong`, `body13`, `meta`, `sectionLabel`.
 ///
 /// **Motion**: NEW `Theme.Motion` enum — the handoff has no incumbent motion tokens at all.
 enum Theme {
     enum Colors {
-        /// App canvas: the sidebar/window background, and the recessed "grouped" fill used by
-        /// rows sitting on top of a `surface` (e.g. `FileRow`, the save-to control) — handoff
-        /// `bg` (`#f5f5f7` light / `#1c1c1e` dark). In the mockup this single tone does double
-        /// duty as both the sidebar canvas and the grey row fill inside a white content pane —
-        /// reproduced here as one token rather than two.
+        /// Window background and grouped row fill — handoff `bg` (`#f5f5f7` light /
+        /// `#1c1c1e` dark).
         static let background = Color(light: NSColor(hex: 0xF5F5F7), dark: NSColor(hex: 0x1C1C1E))
 
-        /// Elevated content surface sitting on top of `background` — the detail pane and card
-        /// containers (`Card`, `DropZone`, unselected `SegmentedPreset` options). Handoff
+        /// Elevated content surface sitting on top of `background`. Handoff
         /// `surface` (`#ffffff` light / `#242426` dark).
         static let surface = Color(light: NSColor(hex: 0xFFFFFF), dark: NSColor(hex: 0x242426))
 
@@ -133,7 +127,7 @@ enum Theme {
         /// PDF file-type iconography (`#ff3b30`) — matches macOS's own red PDF document colour
         /// coding. This is iconography, not an interactive accent, so it sits outside DESIGN.md's
         /// single-accent rule and outside the handoff's token table; used only for the file-type
-        /// badge in `FileRow`/`PDFThumbnail`.
+        /// badge in `PDFThumbnail` and the drag overlay.
         static let documentBadge = Color(hex: 0xFF3B30)
     }
 

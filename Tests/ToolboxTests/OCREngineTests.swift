@@ -565,3 +565,23 @@ private actor OCRGate {
         continuation = nil
     }
 }
+
+// MARK: - error words
+
+final class OCRErrorWordingTests: XCTestCase {
+
+    /// These reach the person on the file's row, so none may speak the code's language.
+    func testReadingErrorsAreInPlainWords() {
+        let errors: [Error] = [
+            OCRError.validationFailed, OCRError.unrenderablePage(index: 1), OCRError.recognisedTextTooLarge,
+            PDFWriterError.cannotRead, PDFWriterError.malformedPDF,
+            PDFWriterError.unsupportedStructure, PDFWriterError.inputTooLarge
+        ]
+        for message in errors.map(\.localizedDescription) {
+            for jargon in ["OCR", "parsed", "object", "validation", "rendered"] {
+                XCTAssertFalse(message.contains(jargon), message)
+            }
+        }
+        XCTAssertTrue(OCRError.unrenderablePage(index: 1).localizedDescription.contains("Page 2"))
+    }
+}

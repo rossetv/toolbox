@@ -32,10 +32,16 @@ enum GhostscriptError: Error, LocalizedError {
 /// outcomes the real binary can't be forced to produce deterministically — chiefly an
 /// exit-0-but-no-output *silent* failure. Production always uses `GhostscriptRunner`.
 protocol GhostscriptRunning {
+    /// The runner to use for a document of `pages` pages.
+    func allowing(pages: Int) -> any GhostscriptRunning
     func run(arguments: [String],
              readPaths: [URL],
              writePaths: [URL],
              onProgress: ((Int) -> Void)?) async throws -> ProcessResult
+}
+
+extension GhostscriptRunning {
+    func allowing(pages: Int) -> any GhostscriptRunning { self }
 }
 
 /// Shared, lock-guarded handle on the launched gs child.
@@ -80,8 +86,12 @@ struct GhostscriptRunner {
     /// Canonical path to the bundled gs binary.
     let gsURL: URL
 
+    /// Allowance per page, several times what gs has been measured to take, so a long document is
+    /// not mistaken for a hung one.
+    private static let secondsPerPage: TimeInterval = 5
+
     /// Wall-clock cap per invocation; a runaway/hung gs is terminated.
-    let wallClockTimeout: TimeInterval
+    private(set) var wallClockTimeout: TimeInterval
 
     /// Production: locate gs inside the app bundle (`Contents/Resources/ghostscript/bin/gs`).
     init(wallClockTimeout: TimeInterval = 300) throws {
@@ -102,6 +112,13 @@ struct GhostscriptRunner {
         }
         self.gsURL = resolved
         self.wallClockTimeout = wallClockTimeout
+    }
+
+    /// A longer cap for a long document, never a shorter one.
+    func allowing(pages: Int) -> any GhostscriptRunning {
+        var runner = self
+        runner.wallClockTimeout = max(wallClockTimeout, TimeInterval(pages) * Self.secondsPerPage)
+        return runner
     }
 
     /// Run gs with `arguments` (device/settings/output/input — the caller must pass canonical
@@ -127,14 +144,15 @@ struct GhostscriptRunner {
              writePaths: [URL],
              onProgress: ((Int) -> Void)? = nil) async throws -> ProcessResult {
         let control = RunControl()
+        let qos = EngineWork.qos
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: qos).async {
                     do {
                         let result = try self.runBlocking(arguments: arguments, readPaths: readPaths,
                                                           writePaths: writePaths, onProgress: onProgress,
-                                                          control: control)
+                                                          qos: qos, control: control)
                         continuation.resume(returning: result)
                     } catch {
                         continuation.resume(throwing: error)
@@ -233,10 +251,26 @@ struct GhostscriptRunner {
         }
     }
 
+    /// The sandboxed gs child, set up and not yet launched.
+    func makeProcess(profile: String,
+                     arguments: [String],
+                     scratchDir: URL,
+                     qos: DispatchQoS.QoSClass) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", profile, gsURL.path, "-dSAFER", "-dBATCH", "-dNOPAUSE"] + arguments
+        // Minimal environment: gs needs nothing but a writable TMPDIR (spike-verified). Not
+        // inheriting the parent environment keeps the sandboxed child clean.
+        process.environment = ["TMPDIR": scratchDir.path]
+        process.qualityOfService = qos == .utility ? .utility : .userInitiated
+        return process
+    }
+
     private func runBlocking(arguments: [String],
                              readPaths: [URL],
                              writePaths: [URL],
                              onProgress: ((Int) -> Void)?,
+                             qos: DispatchQoS.QoSClass,
                              control: RunControl) throws -> ProcessResult {
         let fm = FileManager.default
 
@@ -244,7 +278,9 @@ struct GhostscriptRunner {
         // system temp dir is out of scope, so give gs a private, in-scope scratch directory.
         let scratch = fm.temporaryDirectory
             .appendingPathComponent("toolbox-gs-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try CompressEngine.namingAFullStartupDisk {
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+        }
         let scratchDir = scratch.canonical
         defer { try? fm.removeItem(at: scratchDir) }
 
@@ -253,12 +289,8 @@ struct GhostscriptRunner {
             readPaths: readPaths + [scratchDir],
             writePaths: writePaths + [scratchDir])
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = ["-p", profile, gsURL.path, "-dSAFER", "-dBATCH", "-dNOPAUSE"] + arguments
-        // Minimal environment: gs needs nothing but a writable TMPDIR (spike-verified). Not
-        // inheriting the parent environment keeps the sandboxed child clean.
-        process.environment = ["TMPDIR": scratchDir.path]
+        let process = makeProcess(profile: profile, arguments: arguments,
+                                  scratchDir: scratchDir, qos: qos)
 
         let outPipe = Pipe()
         let errPipe = Pipe()

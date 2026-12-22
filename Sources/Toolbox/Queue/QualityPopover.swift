@@ -14,18 +14,26 @@ import SwiftUI
 struct QualityPopover: View {
     @ObservedObject var model: QueueViewModel
 
+    static let width: CGFloat = 400
+
     var body: some View {
-        PopoverChrome(width: 330) {
+        Self.presetList(rows: Self.rows(for: model), selected: model.preset) { model.preset = $0 }
+    }
+
+    /// Takes the rows ready-made, so each file's size is read once per redraw, not once per preset.
+    static func presetList(rows: [RowInput], selected: CompressPreset,
+                           select: @escaping (CompressPreset) -> Void) -> some View {
+        PopoverChrome(width: width) {
             VStack(spacing: 1) {
                 ForEach(CompressPreset.allCases) { preset in
                     RadioRow(
                         title: preset.title,
-                        subtitle: Self.subtitle(for: preset),
-                        isSelected: model.preset == preset,
-                        trailingValue: QueueByteFormat.string(Self.batchTotal(rows: rows, candidate: preset)),
+                        subtitle: subtitle(for: preset),
+                        isSelected: selected == preset,
+                        trailingValue: totalText(rows: rows, candidate: preset),
                         badge: preset == .balanced ? "RECOMMENDED" : nil,
                         showsUnselectedIndicator: false,
-                        action: { model.preset = preset }
+                        action: { select(preset) }
                     )
                 }
             }
@@ -33,28 +41,71 @@ struct QualityPopover: View {
         }
     }
 
-    /// Every row's own override preset (nil = follows the batch) plus its analysis, decoupled
-    /// from `ToolJob` so the pure total below is directly testable.
-    private var rows: [RowInput] {
-        model.jobs.map { RowInput(overridePreset: model.overrides[$0.id]?.preset,
-                                  estimates: model.analysis(for: $0)?.estimates) }
+    /// Every row Start would compress at one quality or another, with its own override preset
+    /// (nil = follows the batch) and its analysis, decoupled from `ToolJob` so the pure total below
+    /// is directly testable. That leaves out a locked, damaged or skipped file, and counts a
+    /// finished one at each quality that would arm it to run again, whichever is chosen.
+    static func rows(for model: QueueViewModel) -> [RowInput] {
+        model.jobs.compactMap { job -> RowInput? in
+            let isWaiting = QueueRowPartition.classify(job: job, inspections: model.inspections,
+                                                       skipped: model.skippedRows) == .cleanPending
+            let runsAt = CompressPreset.allCases.filter {
+                if isWaiting { return true }
+                if case .armed = model.recompressState(for: job, batch: $0) { return true }
+                return false
+            }
+            guard !runsAt.isEmpty else { return nil }
+            let analysis = model.analysis(for: job)
+            return RowInput(overridePreset: model.overrides[job.id]?.preset,
+                            estimates: analysis?.estimates,
+                            inputBytes: fileSize(of: job.url),
+                            isEstimating: analysis?.isFinal != true,
+                            runsAt: Set(runsAt))
+        }
+    }
+
+    private static func fileSize(of url: URL) -> Int? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
     struct RowInput {
         let overridePreset: CompressPreset?
         let estimates: [CompressPreset: SizeEstimate]?
+        var inputBytes: Int? = nil
+        /// An estimate missing now may still come.
+        var isEstimating = false
+        /// The batch qualities at which Start would compress this file.
+        var runsAt = Set(CompressPreset.allCases)
     }
 
     /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
     /// except a row that overrides its OWN preset never moves off it (spec §6.1): the override
-    /// always wins, regardless of which row the popover is asking about. A row with no analysis
-    /// yet (still time-boxed) contributes nothing rather than blocking the other rows' total.
-    static func batchTotal(rows: [RowInput], candidate: CompressPreset) -> Int {
-        rows.reduce(0) { sum, row in
-            guard let estimates = row.estimates else { return sum }
-            let preset = row.overridePreset ?? candidate
-            return sum + (estimates[preset]?.predictedBytes ?? 0)
+    /// always wins, regardless of which row the popover is asking about. Nil when any row has no
+    /// estimate: a sum without it would read as the whole batch.
+    static func batchTotal(rows: [RowInput], candidate: CompressPreset) -> Int? {
+        var total = 0
+        for row in rows where row.runsAt.contains(candidate) {
+            guard let estimate = row.estimates?[row.overridePreset ?? candidate] else { return nil }
+            total += estimate.predictedBytes
         }
+        return total
+    }
+
+    /// The predicted total, "Estimating…" while a figure it needs may still come, or the files' own
+    /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, or
+    /// a size cannot be read.
+    static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
+        let rows = rows.filter { $0.runsAt.contains(candidate) }
+        guard !rows.isEmpty else { return "—" }
+        if let predicted = batchTotal(rows: rows, candidate: candidate) {
+            return QueueByteFormat.string(predicted)
+        }
+        if rows.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
+            return "Estimating…"
+        }
+        let sizes = rows.compactMap(\.inputBytes)
+        guard sizes.count == rows.count else { return "—" }
+        return "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
     }
 
     /// Copy verbatim from the handoff (screen 04).

@@ -1025,8 +1025,8 @@ final class QueueViewModel: ObservableObject {
     /// in flight). Every preset-keyed structure reads through here — arming, futility, the
     /// displayed estimate and the provenance recorded against the delivered version — so an
     /// overridden row can never be measured against a preset it was not compressed at.
-    func effectivePreset(for id: ToolJob.ID) -> CompressPreset {
-        overrides[id]?.preset ?? activeSettings.preset
+    func effectivePreset(for id: ToolJob.ID, batch: CompressPreset? = nil) -> CompressPreset {
+        overrides[id]?.preset ?? batch ?? activeSettings.preset
     }
 
     /// The verbs this row will run, with the per-row floor applied (spec §6.1): an override may
@@ -1111,6 +1111,8 @@ final class QueueViewModel: ObservableObject {
         // for the armed re-run, and a stale rebuild-path figure there is exactly the over-promise
         // the calibration exists to remove.
         if rebuildChanged, !isRunning, let job = queue.jobs.first(where: { $0.id == id }) {
+            // A finished row's figures only predict its re-run, so the other path's must not stay.
+            if case .done = job.state { analyses[id] = nil }
             scheduleEstimate(for: job)
         }
         publishJobs()
@@ -2680,14 +2682,26 @@ final class QueueViewModel: ObservableObject {
 
         estimationTasks[job.id] = Task { [weak self] in
             guard let self else { return }
-            let analysis = await self.estimator.analyse(job.url, mrcEligible: mrcEligible)
+            var latest = CompressEstimator.Analysis()
+            for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
+                                                         keepsRebuilt: self.rebuildWithoutAsking,
+                                                         first: self.effectivePreset(for: job.id)) {
+                // What was on its way at the cancel describes a file or settings the row has left.
+                guard !Task.isCancelled else { return }
+                latest = analysis
+                // A row being priced again keeps its old figures until there is a new one.
+                if self.analyses[job.id] == nil || !latest.estimates.isEmpty { self.analyses[job.id] = latest }
+                self.inspections[job.id]?.contentType = latest.contentType
+                self.publishJobs()
+            }
             guard !Task.isCancelled else { return }
-            self.analyses[job.id] = analysis
+            latest.isFinal = true
+            self.analyses[job.id] = latest
             // Inspection's second pass (spec §6.6): the classification behind the Ready screen's
             // meta line only exists once this analysis lands, and it can legitimately never land
             // (the analysis is time-boxed). The two writes race in either order — the inspection
             // reads `analyses` when it lands first, this patches it when it lands second.
-            self.inspections[job.id]?.contentType = analysis.contentType
+            self.inspections[job.id]?.contentType = latest.contentType
             self.analysingIDs.remove(job.id)
             self.estimationTasks[job.id] = nil
             self.publishJobs()
@@ -2812,7 +2826,8 @@ final class QueueViewModel: ObservableObject {
         case armed(CompressPreset)
     }
 
-    func recompressState(for job: ToolJob) -> RowRecompressState {
+    /// - Parameter batch: the batch quality to answer for; nil means the chosen one.
+    func recompressState(for job: ToolJob, batch: CompressPreset? = nil) -> RowRecompressState {
         // Nothing arms mid-run: the selector is disabled for the duration (R9), and an armed row
         // whose file is being rewritten underneath it would be describing a moving target.
         guard !isRunning else { return .none }
@@ -2829,7 +2844,7 @@ final class QueueViewModel: ObservableObject {
         guard let row = versions(for: job) else { return .none }
         // The ROW's preset, not the batch's (spec §6.1): an overridden row is armed against what
         // it would actually run at, and equals the batch preset whenever it overrides nothing.
-        let target = effectivePreset(for: job.id)
+        let target = effectivePreset(for: job.id, batch: batch)
         // Ahead of the row-preset check on purpose: a row that came back no-gain at its own preset
         // must show the futile caption rather than read as a plain, unremarkable finished row.
         if futileAttempts.contains(futileKey(job.id, at: target)) { return .futile(target) }
@@ -2907,7 +2922,6 @@ final class QueueViewModel: ObservableObject {
            // A shipped `.original` is the untouched input, not an engine result — there is no
            // observed ratio in it to calibrate with.
            shipped.variant != .original,
-           let baseline = analysis.estimates[shipped.preset]?.predictedBytes, baseline > 0,
            // `contentType` is nil when the analysis timed out or failed — `Analysis`'s own doc
            // says a caller reasoning about the engine path (R16) must not assume one. A shipped
            // `.mrc` variant is only ever produced on a `.scanColour` row, so that gives an
@@ -2918,6 +2932,9 @@ final class QueueViewModel: ObservableObject {
                 && classification == .scanColour && target != .maximumQuality
             let shippedWasMRC = shipped.variant == .mrc
             if targetWantsMRC == shippedWasMRC {
+                // Qualities are measured one at a time: the shipped one's figure may still be coming.
+                guard let baseline = analysis.estimates[shipped.preset]?.predictedBytes,
+                      baseline > 0 else { return nil }
                 predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
             }
         }

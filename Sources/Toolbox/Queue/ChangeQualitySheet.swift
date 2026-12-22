@@ -189,19 +189,24 @@ struct ChangeQualitySheet: View {
                     let target = Self.rowTargetBytes(
                         state: state, currentBytes: currentBytes,
                         prediction: model.recompressPrediction(for: job, at: rowPreset))
+                    let current = QueueByteFormat.string(currentBytes)
+                    let targetText = QueueByteFormat.string(target)
+                    let sameSize = Self.rowIsUnchanged(state)
                     QueueRow(name: job.url.lastPathComponent,
                             meta: Self.mechanismLine(
                                 state: state, preset: rowPreset,
                                 measuredRate: model.measuredPageRate(for: job.id),
                                 pageCount: model.inspections[job.id]?.pageCount,
-                                isExcluded: model.armedExclusions.contains(job.id))) {
+                                isExcluded: model.armedExclusions.contains(job.id)),
+                            speech: Self.rowSpeech(current: current, target: targetText, sameSize: sameSize)) {
                         QueueRowSizeColumn(
-                            current: QueueByteFormat.string(currentBytes),
-                            target: QueueByteFormat.string(target),
-                            sameSize: Self.rowIsUnchanged(state),
+                            current: current,
+                            target: targetText,
+                            sameSize: sameSize,
                             // only-08.html: a changed row's arrow + target read accent here, not
                             // the plain textSecondary the Ready screen's own rows use.
                             changedColor: Theme.Colors.accent)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -263,6 +268,11 @@ struct ChangeQualitySheet: View {
     }
 
     // MARK: pure logic (PopoverLogicTests)
+
+    static func rowSpeech(current: String, target: String, sameSize: Bool) -> RowSpeech {
+        RowSpeech(value: QueueRowsView.spokenSizes(current: current, target: target, sameSize: sameSize)
+            .joined(separator: ", "))
+    }
 
     struct RowSummary {
         let currentBytes: Int

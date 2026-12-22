@@ -287,6 +287,7 @@ struct PDFThumbnail: View {
     var plain: Bool = false
 
     @State private var preview: NSImage?
+    @State private var loadedURL: URL?
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
     /// A fifth of the card. Deep enough to hold the label comfortably, shallow enough that the
@@ -344,6 +345,8 @@ struct PDFThumbnail: View {
     }
 
     private func loadPreview() async {
+        // The task runs again when a lazy row scrolls back: what it already drew stays.
+        if preview != nil, loadedURL == url { return }
         preview = nil
         guard let url else { return }
         let pixels = CGSize(width: width * 3, height: height * 3)   // 3x, so it stays crisp on Retina
@@ -364,6 +367,7 @@ struct PDFThumbnail: View {
         }
         guard !Task.isCancelled else { return }
         preview = rendered
+        if rendered != nil { loadedURL = url }
     }
 }
 
@@ -586,7 +590,7 @@ enum EscapeDepth {
 }
 
 @MainActor
-private enum EscapeResponders {
+enum EscapeResponders {
     private struct Entry {
         let id: UUID
         let depth: EscapeDepth
@@ -600,11 +604,16 @@ private enum EscapeResponders {
         stack.append(Entry(id: id, depth: depth, action: action))
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return event }   // Escape
+            guard takes(keyCode: event.keyCode, under: NSApp.modalWindow) else { return event }
             guard let top = frontmost else { return event }
             top.action()
             return nil                                        // handled: stop dispatch
         }
+    }
+
+    /// Escape, unless a modal window such as the quit question is up: that one answers it itself.
+    static func takes(keyCode: UInt16, under modalWindow: NSWindow?) -> Bool {
+        keyCode == 53 && modalWindow == nil
     }
 
     /// The last-registered popover if any is open, else the last-registered anything. `stack` is

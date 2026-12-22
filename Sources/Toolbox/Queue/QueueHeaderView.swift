@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import AppKit
 import SwiftUI
 
 /// The window's top strip across every non-empty screen state: screen 03's title + verb chips +
@@ -35,10 +36,10 @@ struct QueueHeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             // "3 files" → "Working on 3 files" → "32.6 MB lighter" is a different title row each
-            // time, not edited copy: each settles down from a little above as the last fades, the
-            // handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
+            // time, not edited copy: each settles down from a little above once the last has gone,
+            // the handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
             titleRow
-                .transition(.opacity.combined(with: .offset(y: -8)))
+                .transition(.swapping(.opacity.combined(with: .offset(y: -8)), reduceMotion: reduceMotion))
             if state == .ready {
                 HStack(spacing: 8) {
                     VerbChip(title: "Compress", suffix: model.compressOn ? model.preset.title : nil,
@@ -60,13 +61,18 @@ struct QueueHeaderView: View {
                     Spacer(minLength: Theme.Spacing.small)
                     saveDestinationMenu
                 }
-                .transition(.opacity.combined(with: .offset(y: -6)))
+                // On the pair, not each chip: a neighbour has to move in step with a pill that is
+                // growing or shrinking, or the two overlap.
+                .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+                           value: [model.compressOn, model.ocrOn])
+                .transition(.swapping(.opacity.combined(with: .offset(y: -6)), reduceMotion: reduceMotion))
             }
             if state == .working, let progress = model.batchProgress {
                 CapsuleProgressBar(fraction: progress.fraction)
                     // The bar takes the chips' place as Start is pressed: it grows out of the
                     // hairline rather than appearing at full height.
-                    .transition(.opacity.combined(with: .scale(scale: 0.4, anchor: .leading)))
+                    .transition(.swapping(.opacity.combined(with: .scale(scale: 0.4, anchor: .leading)),
+                                          reduceMotion: reduceMotion))
             }
         }
         .padding(.horizontal, Theme.Spacing.large)
@@ -108,7 +114,7 @@ struct QueueHeaderView: View {
     /// (Add More on a finished batch, spec §7) already ran and contributes nothing to a figure
     /// meant to describe what Start is about to do.
     private var totalInputBytes: Int {
-        model.pendingJobs.compactMap { QueueByteFormat.size(of: $0.url) }.reduce(0, +)
+        model.pendingJobs.compactMap { QueueByteFormat.size(of: $0) }.reduce(0, +)
     }
 
     private var ocrLanguageDisplay: String {
@@ -124,14 +130,16 @@ struct QueueHeaderView: View {
 
     @ViewBuilder
     private var saveDestinationMenu: some View {
-        let destinationLabel = model.outputFolder?.lastPathComponent ?? "Saving beside the originals"
+        let folderName = model.outputFolder?.lastPathComponent
+        let destinationLabel = folderName ?? "Saving beside the originals"
         Menu {
             Button("Beside the originals") { model.outputFolder = nil }
             Button("Choose folder…", action: onChooseFolder)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.down.doc").font(.system(size: 11))
-                Text(destinationLabel).themeFont(.body13)
+                // Cut in the string: a menu's label ignores a width limit and truncation mode.
+                Text(folderName.map { Self.shortFolderName($0) } ?? destinationLabel).themeFont(.body13)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
             // Handoff: `transition:color .15s`, hovering `text3` → `text2`.
@@ -143,6 +151,23 @@ struct QueueHeaderView: View {
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringDestination)
         .accessibilityLabel("Save destination, \(destinationLabel)")
         .accessibilityHint("Opens a menu to change where files are saved")
+        .help(model.outputFolder?.path ?? "")
+    }
+
+    /// Cut in the middle, so both the start and the telling end of a long name survive. By width,
+    /// not length: CJK and wide capitals take far more room per character.
+    static func shortFolderName(_ name: String, maxWidth: CGFloat = 220) -> String {
+        // The size of `.body13`.
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13)]
+        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= maxWidth }
+        guard !fits(name) else { return name }
+        var cut = "…"
+        for kept in 1..<max(1, name.count) {
+            let longer = "\(name.prefix(kept - kept / 2))…\(name.suffix(kept / 2))"
+            guard fits(longer) else { break }
+            cut = longer
+        }
+        return cut
     }
 
     // MARK: Working (screen 05)

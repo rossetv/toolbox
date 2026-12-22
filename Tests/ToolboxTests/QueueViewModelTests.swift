@@ -299,7 +299,8 @@ final class QueueViewModelTests: XCTestCase {
         // `~/Library/Application Support/Toolbox/history.json`.
         let historyRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("history-\(UUID().uuidString)", isDirectory: true)
-        let model = QueueViewModel(history: HistoryStore(directory: historyRoot))
+        let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()),
+                                   history: HistoryStore(directory: historyRoot))
         XCTAssertNil(model.loadError, "Ghostscript should resolve from the test host bundle")
 
         // Three distinct basenames: a shared output folder collision-avoidance race between
@@ -372,7 +373,7 @@ final class QueueViewModelTests: XCTestCase {
     }
 
     func testChangingPresetReestimatesQueuedJobs() async throws {
-        let model = QueueViewModel()
+        let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()))
         let input = try Fixtures.imagePDF()
         model.add([input])
 
@@ -1183,7 +1184,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         let analysis = try XCTUnwrap(model.analysis(for: job))
@@ -1208,7 +1209,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         let analysis = try XCTUnwrap(model.analysis(for: job))
@@ -1231,7 +1232,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
@@ -1252,7 +1253,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize),
@@ -1280,7 +1281,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         let id = try await env.runToDone().id
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         // Positive control: rebuild on, `.scanColour`, Smallest Size, shipped MRC — all three terms
         // agree, so the observed ratio is applied and the answer is NOT the raw estimate.
@@ -1297,6 +1298,7 @@ final class QueueViewModelTests: XCTestCase {
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
+        try await env.waitForEveryEstimate()
 
         job = try XCTUnwrap(model.jobs.first)
         let raw = try XCTUnwrap(model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
@@ -1311,6 +1313,43 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertNotEqual(model.recompressPrediction(for: job, at: .smallestSize),
                           Int((Double(HeavyEnv.heavyBytes) / Double(baseline)) * Double(raw)),
                           "quoting the rebuild's own ratio here is the defect this pins")
+    }
+
+    /// The shipped quality's own figure is what turns an estimate into a prediction.
+    func testNoPredictionUntilTheShippedQualityHasBeenMeasuredToo() async throws {
+        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
+                               sampleEngine: PartialEngine { preset, _ in preset == .smallestSize })
+        let model = env.model
+        defer { model.jobs.forEach(model.remove) }
+        model.preset = .smallestSize
+        try await env.addRow()
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        model.preset = .balanced
+        model.compress()
+        try await waitUntil(timeout: 5) { env.doneHeavyJob(model) != nil }
+
+        model.preset = .smallestSize
+        let job = try XCTUnwrap(model.jobs.first)
+
+        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
+        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
+    }
+
+    func testNoPredictionAfterTheRebuildIsSwitchedOffUntilTheRowIsMeasuredAgain() async throws {
+        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
+                               sampleEngine: PartialEngine { _, rebuildScan in rebuildScan != false })
+        let model = env.model
+        defer { model.jobs.forEach(model.remove) }
+        model.preset = .balanced
+        let id = try await env.runToDone().id
+        try await env.waitForEveryEstimate()
+        model.preset = .smallestSize
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize))
+
+        model.setOverride(RowOverride(rebuildScan: false), for: id)
+
+        XCTAssertNil(model.recompressPrediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
     }
 
     // MARK: recompress commit protocol (R10–R13)
@@ -2386,7 +2425,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
@@ -2419,7 +2458,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .smallestSize
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .balanced
         let job = try XCTUnwrap(model.jobs.first)
@@ -2466,7 +2505,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         let id = try await env.runToDone().id
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .smallestSize
         var job = try XCTUnwrap(model.jobs.first)
@@ -2741,4 +2780,17 @@ final class QueueViewModelTests: XCTestCase {
     }
 
 
+}
+
+/// Halves what it is asked to measure, and never finishes anything else.
+private struct PartialEngine: Compressing {
+    let measures: @Sendable (CompressPreset, _ rebuildScan: Bool?) -> Bool
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        if !measures(preset, rebuildScan) { try await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        return .compressed(before: 1000, after: 500)
+    }
 }

@@ -1298,7 +1298,7 @@ final class QueueAdmissionTests: XCTestCase {
         let model = env.model
         model.preset = .maximumQuality
         let id = try await addOne(env)
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
         let analysis = try XCTUnwrap(model.analysis(for: try XCTUnwrap(model.jobs.first)))
         let atSmallest = try XCTUnwrap(analysis.estimates[.smallestSize]?.predictedBytes)
         let atMaximum = try XCTUnwrap(analysis.estimates[.maximumQuality]?.predictedBytes)

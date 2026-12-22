@@ -354,6 +354,12 @@ final class PDFWriterTests: XCTestCase {
         }
     }
 
+    /// The reader gives up on some files that open fine elsewhere, so it may not call them damaged.
+    func testAFileTheWriterCannotReadIsNotCalledDamaged() {
+        XCTAssertEqual(PDFWriterError.malformedPDF.localizedDescription,
+                       "Toolbox can't add text to this PDF.")
+    }
+
     /// Page order must follow the `/Kids` arrays, depth first — the iterative walk has to
     /// reproduce exactly what the recursive one did.
     func testPageOrderFollowsTheKidsTree() throws {
@@ -513,6 +519,21 @@ final class PDFWriterTests: XCTestCase {
         let output = try sibling(of: input, "objstm-unreadable-ocr.pdf")
         XCTAssertThrowsError(try write(armed, to: output)) {
             XCTAssertEqual($0 as? PDFWriterError, .unsupportedStructure)
+        }
+    }
+
+    // MARK: - A copy that cannot be created
+
+    func testAFileThatCannotBeCreatedReportsWhy() throws {
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let folder = input.deletingLastPathComponent().appendingPathComponent("locked", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        XCTAssertThrowsError(try write(input, to: folder.appendingPathComponent("out.pdf"))) {
+            XCTAssertEqual(($0 as? SaveFailure)?.reason, .noPermission, "\($0)")
         }
     }
 
