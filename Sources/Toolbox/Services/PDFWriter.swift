@@ -40,7 +40,7 @@ enum PDFWriterError: Error, LocalizedError {
         switch self {
         case .cannotRead: return "Toolbox couldn't open this PDF, so no text was added."
         case .sameFile: return "The output path would overwrite the input."
-        case .malformedPDF: return "This PDF is damaged, so text can't be added."
+        case .malformedPDF: return "Toolbox can't add text to this PDF."
         case .unsupportedStructure:
             return "Toolbox can't add text to this kind of PDF."
         case .inputTooLarge: return "Too large to make searchable. Split it and try again."

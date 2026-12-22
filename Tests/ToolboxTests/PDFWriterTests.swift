@@ -354,6 +354,12 @@ final class PDFWriterTests: XCTestCase {
         }
     }
 
+    /// The reader gives up on some files that open fine elsewhere, so it may not call them damaged.
+    func testAFileTheWriterCannotReadIsNotCalledDamaged() {
+        XCTAssertEqual(PDFWriterError.malformedPDF.localizedDescription,
+                       "Toolbox can't add text to this PDF.")
+    }
+
     /// Page order must follow the `/Kids` arrays, depth first — the iterative walk has to
     /// reproduce exactly what the recursive one did.
     func testPageOrderFollowsTheKidsTree() throws {
