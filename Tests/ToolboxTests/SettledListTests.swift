@@ -284,6 +284,13 @@ final class SettledListTests: XCTestCase {
         XCTAssertTrue(list.offersFinder)
     }
 
+    func testTheButtonAfterAStopCountsTheFilesStillToBeRead() {
+        let list = SettledList(files: [done("a", 3_000, 1_000, .notRead), row("b", .notStarted),
+                                       row("c", .notStarted)])
+
+        XCTAssertEqual(list.nextStep, .start(title: "Start the Other 3"))
+    }
+
     func testAStoppedRunWithNoSavingStartsTheSentenceProperly() {
         let list = SettledList(files: [row("a", .same), row("b", .notStarted)])
 

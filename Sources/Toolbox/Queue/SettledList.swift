@@ -402,7 +402,8 @@ struct SettledList: Equatable {
             guard !rows.notStarted.isEmpty else { return run("Start") }
             return run("Start \(rows.ready.count + rows.notStarted.count + rows.notRead.count)")
         }
-        if !rows.notStarted.isEmpty { return run("Start the Other \(rows.notStarted.count)") }
+        // Files still to be read go with them, and are counted: the run works on those too.
+        if !rows.notStarted.isEmpty { return run("Start the Other \(rows.notStarted.count + rows.notRead.count)") }
         if armed > 0 { return run("Start") }
         if canStart, !rows.notRead.isEmpty { return run("Finish Reading") }
         if !rows.made.isEmpty { return .showInFinder }

@@ -508,7 +508,8 @@ filled button:
 |---|---|---|
 | Added files | "Start" | "Show in Finder" |
 | Files to redo at another quality | "Recompress {n} PDFs" | "Show in Finder" (and "Change Quality…") |
-| Rows a stop left | "Start the Other {n}" | "Show in Finder" |
+| Rows a stop left | "Start the Other {n}", {n} counting files still to be read | "Show in Finder" |
+| Rows a stop left, and files added since | "Start {n}" | "Show in Finder" |
 | Text not read | "Finish Reading" | "Show in Finder" |
 | Nothing | "Show in Finder" (▾ and a menu of folders when there are several) | "Change Quality…" (→ 08) |
 | Nothing, and no new file | "Add Files…" | — |
@@ -644,7 +645,7 @@ stands for.
 | Working — queued row meta | "Waiting its turn" |
 | Working — while cancelling | "Stopping…" |
 | Finished — headlines, detail line, groups, row words | §9 06 |
-| Finished — next step | "Start" / "Start the Other {n}" / "Finish Reading" / "Show in Finder" / "Add Files…" |
+| Finished — next step | "Start" / "Start {n}" / "Start the Other {n}" / "Finish Reading" / "Show in Finder" / "Add Files…" |
 | Finished — other buttons | "Change Quality…" / "Open" / "Skip All" / "Choose…" / "Try Again" |
 | Finished — file gone since | "The new file has been moved or deleted since." |
 | Finished — kept an edited file | "The new version is {name}. You changed {name}, so it was left as it is." |
