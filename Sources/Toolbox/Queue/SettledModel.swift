@@ -82,6 +82,7 @@ extension QueueViewModel {
             // False means text was wanted and the file in use has none.
             if searchable == false || (outcome.isDegraded && searchable != true) { return .note }
             guard deliveredURL(for: job) != nil else { return .same }
+            if versions(for: job)?.shipped?.lacksFormFields == true { return .note }
             // Asked to make it smaller and it came out bigger. Text alone always adds a little.
             let sizes = displayedSizes(for: job) ?? (outcome.originalBytes, outcome.finalBytes)
             return outcome.compress != nil && sizes.after > sizes.before ? .note : .done

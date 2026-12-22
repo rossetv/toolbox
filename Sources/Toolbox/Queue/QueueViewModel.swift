@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import Combine
+import CoreGraphics
 import Foundation
 
 /// Drives the unified queue (spec §6.1): owns the `ToolQueue`, the verb set (Compress / OCR) and
@@ -265,6 +266,7 @@ final class QueueViewModel: ObservableObject {
     /// What the original looked like when each row's own pass began, held until its versions are
     /// recorded with it.
     private var pendingSources: [ToolJob.ID: FileStamp] = [:]
+    private var pendingLostFields: [ToolJob.ID: LostFields] = [:]
 
     // `recompressErrors` already exists (Task 4) and is reused here unchanged: deliberately NOT a
     // `.failed` state, because R12 requires the previous result to stay displayed and openable, so
@@ -556,6 +558,7 @@ final class QueueViewModel: ObservableObject {
             pendingPresets[job.id] = nil
             let searchable = pendingSearchable.removeValue(forKey: job.id)
             let source = pendingSources.removeValue(forKey: job.id)
+            let lost = pendingLostFields.removeValue(forKey: job.id) ?? LostFields()
             switch outcome.compress {
             case .compressed(let before, _):
                 guard let url = job.resultURL else { continue }
@@ -563,7 +566,8 @@ final class QueueViewModel: ObservableObject {
                 // user actually has, and the commit re-stat'd it (`RowOutcome.finalBytes`' own
                 // ownership note). A card showing the pre-append number is the wrong number.
                 let shipped = FileVersion(url: url, bytes: outcome.finalBytes, preset: preset,
-                                          variant: outcome.shippedVariant ?? .plain, source: source)
+                                          variant: outcome.shippedVariant ?? .plain, source: source,
+                                          lacksFormFields: lost.shipped)
                 // Whether a second version exists is the DESCRIPTOR's answer, never the winner's
                 // (spec §5's R7 reversal: keying on which variant shipped is the asymmetry the
                 // redesign removes). The parked file's kind comes from the descriptor too — the
@@ -576,7 +580,8 @@ final class QueueViewModel: ObservableObject {
                                                                           bytes: retained.bytes,
                                                                           preset: preset,
                                                                           variant: retained.kind,
-                                                                          source: source),
+                                                                          source: source,
+                                                                          lacksFormFields: lost.parked),
                                                     previous: nil),
                                         for: job.id)
                 } else {
@@ -1942,6 +1947,40 @@ final class QueueViewModel: ObservableObject {
         for task in rebuildTasks.values { task.cancel() }
     }
 
+    /// Which of a run's two files have lost the form fields the original had.
+    private struct LostFields {
+        var shipped = false
+        var parked = false
+    }
+
+    private func lostFields(of original: URL, shipped: URL, parked: URL?) async -> LostFields {
+        let lost = try? await offloadBlocking {
+            guard Self.hasFormFields(original) else { return LostFields() }
+            func lacks(_ url: URL) -> Bool {
+                FileManager.default.fileExists(atPath: url.path) && !Self.hasFormFields(url)
+            }
+            return LostFields(shipped: lacks(shipped), parked: parked.map(lacks) ?? false)
+        }
+        return lost ?? LostFields()
+    }
+
+    /// Whether the PDF has a field a person could fill in. A signature's place is not one, or every
+    /// signed file would be called a form.
+    private nonisolated static func hasFormFields(_ url: URL) -> Bool {
+        var form: CGPDFDictionaryRef?
+        var fields: CGPDFArrayRef?
+        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form,
+              CGPDFDictionaryGetArray(form, "Fields", &fields), let fields else { return false }
+        return (0..<CGPDFArrayGetCount(fields)).contains { index in
+            var field: CGPDFDictionaryRef?
+            var type: UnsafePointer<Int8>?
+            guard CGPDFArrayGetDictionary(fields, index, &field), let field else { return false }
+            guard CGPDFDictionaryGetName(field, "FT", &type), let type else { return true }
+            return strcmp(type, "Sig") != 0
+        }
+    }
+
     /// The engine writes the second version best-effort and describes it even when that copy
     /// failed. A version with no file behind it is not offered.
     private func droppingUnwrittenRunnerUp(_ outcome: RowOutcome, at url: URL?) -> RowOutcome {
@@ -2030,6 +2069,8 @@ final class QueueViewModel: ObservableObject {
                 case .noGain:
                     break       // writes nothing, so there is no output file to point at
                 default:
+                    pendingLostFields[job.id] = await lostFields(of: job.url, shipped: temp,
+                                                                 parked: alternate)
                     do {
                         state.delivered = try await land(temp, as: output, of: job.url, for: job.id)
                     } catch {
@@ -2574,7 +2615,8 @@ final class QueueViewModel: ObservableObject {
         readOutcomes[id] = outcome
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: outcome.finalBytes,
                                             preset: shipped.preset, variant: shipped.variant,
-                                            source: shipped.source),
+                                            source: shipped.source,
+                                            lacksFormFields: shipped.lacksFormFields),
                                 for: id)
         // `setShipped` moves the row's preset to the file's; a later no-gain attempt must stand.
         versionStore.recordAttempt(row.lastAttemptPreset, for: id)
@@ -2582,7 +2624,9 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSlot(.runnerUp, to: FileVersion(url: parked.url, bytes: bytes,
                                                             preset: parked.preset,
                                                             variant: parked.variant,
-                                                            source: parked.source), for: id)
+                                                            source: parked.source,
+                                                            lacksFormFields: parked.lacksFormFields),
+                                 for: id)
         }
         for (card, isSearchable) in searchable {
             versionStore.setSearchable(isSearchable, card: card, for: id)
@@ -2717,12 +2761,13 @@ final class QueueViewModel: ObservableObject {
                 // inside the read must not reach the commit.
                 try Task.checkCancellation()
             }
+            let lost = await lostFields(of: plan.url, shipped: plan.temp, parked: plan.runnerUp)
             await waitToSwitch(plan.id)
             do {
                 defer { endSwitch(plan.id) }
                 try Task.checkCancellation()
                 try await commit(outcome, plan: plan, source: source, report: capturedReport,
-                                 searchable: searchable)
+                                 searchable: searchable, lost: lost)
                 if outcome.isDegraded { runRedoDegraded.insert(plan.id) }
             }
             // R13: a result larger than the version they had still ships — they chose the quality —
@@ -2788,7 +2833,7 @@ final class QueueViewModel: ObservableObject {
     /// the replaced file's (`rerunOCRLeg`'s note).
     private func commit(_ outcome: RowOutcome, plan: RecompressPlan, source: FileStamp?,
                         report: MRCDocumentReport?,
-                        searchable: [VersionCardKey: Bool]) async throws {
+                        searchable: [VersionCardKey: Bool], lost: LostFields) async throws {
         let fm = FileManager.default
         // Both early returns below are unreachable by construction — a plan is only built for an
         // ARMED row, and `recompressState`'s own `guard let row = versions(for: job)` means a row
@@ -2817,7 +2862,7 @@ final class QueueViewModel: ObservableObject {
             if let retained = outcome.runnerUp {
                 runnerUp = FileVersion(url: plan.runnerUp, bytes: retained.bytes,
                                        preset: plan.target, variant: retained.kind,
-                                       source: source)
+                                       source: source, lacksFormFields: lost.parked)
             }
         case .noGain:
             // Nothing was written, so there is nothing to commit — and nothing to clear. The
@@ -2853,7 +2898,8 @@ final class QueueViewModel: ObservableObject {
                     versionStore.setSlot(.previous,
                                          to: FileVersion(url: plan.parked, bytes: old.bytes,
                                                          preset: old.preset, variant: old.variant,
-                                                         source: old.source),
+                                                         source: old.source,
+                                                         lacksFormFields: old.lacksFormFields),
                                          for: plan.id)
                     // The demoted file's claim travels into the slot with it — CARRIED, never
                     // recomputed: its bytes have not changed, and this re-run read nothing about
@@ -2881,7 +2927,8 @@ final class QueueViewModel: ObservableObject {
         }
         let destination = delivered ?? current
         versionStore.setShipped(FileVersion(url: destination, bytes: shippedBytes,
-                                            preset: plan.target, variant: variant, source: source),
+                                            preset: plan.target, variant: variant, source: source,
+                                            lacksFormFields: lost.shipped),
                                 for: plan.id)
         forgetRefusedRead(plan.id)
         versionStore.setOriginalBytes(outcome.originalBytes, for: plan.id)
@@ -3092,6 +3139,7 @@ final class QueueViewModel: ObservableObject {
         refusedReads = refusedReads.filter { liveIDs.contains($0) }
         movedNotes = movedNotes.filter { liveIDs.contains($0.key) }
         pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
+        pendingLostFields = pendingLostFields.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
         // `switchesInFlight` gates `compress()`/`canCompress`/`clearList()` (a416a19/0edc769):
@@ -3471,7 +3519,8 @@ final class QueueViewModel: ObservableObject {
         versionStore.setSlot(slot,
                              to: FileVersion(url: parked, bytes: shipped.bytes,
                                              preset: shipped.preset, variant: shipped.variant,
-                                             source: shipped.source),
+                                             source: shipped.source,
+                                             lacksFormFields: shipped.lacksFormFields),
                              for: job.id)
         versionStore.setOriginalBytes(originalBytes, for: job.id)
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: originalBytes,
@@ -3882,6 +3931,7 @@ final class QueueViewModel: ObservableObject {
             return
         }
         outcome.runnerUp = nil
+        let lost = await lostFields(of: job.url, shipped: made, parked: nil)
 
         // The untouched original is never added to, and reads as it did before.
         var searchable = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
@@ -3914,7 +3964,8 @@ final class QueueViewModel: ObservableObject {
         // exception).
         versionStore.setSlot(.runnerUp,
                              to: FileVersion(url: slot, bytes: outcome.finalBytes, preset: wanted.preset,
-                                             variant: wanted.variant, source: source),
+                                             variant: wanted.variant, source: source,
+                                             lacksFormFields: lost.shipped),
                              for: id)
         versionStore.setSearchable(searchable, card: .runnerUp, for: id)
         // No consent sheet is queued here, deliberately: the user has just named the variant they

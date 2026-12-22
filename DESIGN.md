@@ -502,7 +502,9 @@ version in use lacks the text that was wanted is never a tick: "Compressed, but 
 searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped
 before reading" or "Text couldn't be read. {why}", the last with "Try Again" when another
 read can help. A file asked to be read again that waits for the others says "Will be read
-when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A versions
+when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A new
+file that lost the original's form fields says so on a second line, as a note: "This copy’s
+form fields can’t be filled in any more." A versions
 `CapsuleBadge` sits beside the sizes while there is another version to choose.
 
 **Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
@@ -657,6 +659,7 @@ stands for.
 | Finished — kept an edited file | "The new version is {name}. You changed {name}, so it was left as it is." |
 | Finished — kept the result of an older original | "The new version is {name}. The original has changed, so {name} was kept." |
 | Finished — old version not kept | "Your previous {quality} version could not be kept." |
+| Finished — form fields lost | "This copy’s form fields can’t be filled in any more." |
 | Versions popover — header | "Switch any time before you quit" |
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |

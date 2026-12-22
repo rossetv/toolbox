@@ -709,6 +709,66 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(desk.row?.searchableByCard[.shipped], false)
     }
 
+    // MARK: a form
+
+    /// A one-page PDF with one field, of the kind named.
+    private func form(_ field: String = "Tx") throws -> Data {
+        try Data(contentsOf: Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [ 4 0 R ] >> >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Annots [ 4 0 R ] >>"),
+            Fixtures.rawObject(4, "<< /Type /Annot /Subtype /Widget /FT /\(field) /T (field) "
+                               + "/Rect [ 72 700 300 720 ] >>"),
+        ], root: 1, name: "form"))
+    }
+
+    /// A finished row for `source`, whose new file holds `result`.
+    private func compressed(_ source: Data, to result: Data) async throws -> Desk {
+        let desk = try desk()
+        try source.write(to: desk.input)
+        desk.engine.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: result.count), shippedBytes: result.count,
+                  runnerUpBytes: nil, shippedPayload: result)
+        }
+        try await desk.run()
+        return desk
+    }
+
+    private func words(_ desk: Desk) -> String {
+        QueueRowsView.describe(job: desk.job, model: desk.model, state: .finished).meta
+    }
+
+    private var plain: Data { get throws { try Data(contentsOf: Fixtures.blankPDF()) } }
+
+    func testAFormThatLostItsFieldsSaysSoAsANote() async throws {
+        let desk = try await compressed(try form(), to: try plain)
+
+        XCTAssertTrue(words(desk).contains("form fields"), words(desk))
+        XCTAssertEqual(desk.model.standing(of: desk.job), .note)
+        XCTAssertFalse(desk.model.noteIsFailure(desk.job.id))
+
+        await desk.model.useCard(.originalReference, for: desk.job)
+
+        XCTAssertFalse(words(desk).contains("form fields"), "the original still has them")
+    }
+
+    func testNoFieldsAreReportedLostWhereNoneWere() async throws {
+        let cases = [(try form(), try form()), (try plain, try plain), (try form("Sig"), try plain)]
+        for (source, result) in cases {
+            let desk = try await compressed(source, to: result)
+
+            XCTAssertFalse(words(desk).contains("form fields"), words(desk))
+        }
+    }
+
+    func testAFormRedoneAtAnotherQualitySaysItAgain() async throws {
+        let desk = try await compressed(try form(), to: try plain)
+
+        try await desk.change(to: .smallestSize)
+
+        XCTAssertTrue(words(desk).contains("form fields"), words(desk))
+    }
+
     // MARK: a linked original
 
     private nonisolated func isPlainFile(_ url: URL) -> Bool {

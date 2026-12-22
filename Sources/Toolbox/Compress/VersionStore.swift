@@ -17,6 +17,8 @@ struct FileVersion: Equatable {
     /// What the original looked like when this version was made from it. The original can be
     /// replaced between two versions of one row.
     var source: FileStamp?
+    /// The original had form fields to fill in, and this file has none.
+    var lacksFormFields = false
 }
 
 /// The two parked slots a row can hold. The shipped version has no slot — it is the user's
@@ -171,7 +173,7 @@ final class VersionStore {
               let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         row.shipped = FileVersion(url: url, bytes: parked.bytes,
                                   preset: parked.preset, variant: parked.variant,
-                                  source: parked.source)
+                                  source: parked.source, lacksFormFields: parked.lacksFormFields)
         let key: VersionCardKey = slot == .runnerUp ? .runnerUp : .previous
         row.searchableByCard[.shipped] = row.searchableByCard[key]
         row.searchableByCard[key] = nil
@@ -243,10 +245,10 @@ final class VersionStore {
         guard let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         row.shipped = FileVersion(url: shipped.url, bytes: parked.bytes,
                                   preset: parked.preset, variant: parked.variant,
-                                  source: parked.source)
+                                  source: parked.source, lacksFormFields: parked.lacksFormFields)
         let demoted = FileVersion(url: parked.url, bytes: shipped.bytes,
                                   preset: shipped.preset, variant: shipped.variant,
-                                  source: shipped.source)
+                                  source: shipped.source, lacksFormFields: shipped.lacksFormFields)
         switch slot {
         case .runnerUp: row.runnerUp = demoted
         case .previous: row.previous = demoted

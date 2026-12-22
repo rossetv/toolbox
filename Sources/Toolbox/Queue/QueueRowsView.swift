@@ -989,7 +989,9 @@ struct QueueRowsView: View {
             joined.flatMap { $0 != moved && $0.hasPrefix(moved) ? moved : nil }
         }
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
-        let isNote = words.isNote || note != nil
+        let forms = row?.shipped?.lacksFormFields == true
+            ? "This copy’s form fields can’t be filled in any more." : nil
+        let isNote = words.isNote || note != nil || forms != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 
         let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
@@ -1004,7 +1006,8 @@ struct QueueRowsView: View {
         let retry = !model.canRetryRead(job.id) ? nil
             : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: moved.map { "\(words.meta)\n\($0)" } ?? words.meta, metaLineLimit: moved == nil ? 3 : nil,
+            meta: [words.meta, moved, forms].compactMap { $0 }.joined(separator: "\n"),
+            metaLineLimit: moved == nil && forms == nil ? 3 : nil,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },
