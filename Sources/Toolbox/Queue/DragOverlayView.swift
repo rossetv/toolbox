@@ -7,6 +7,27 @@
 
 import SwiftUI
 
+/// Fades the backdrop in over the first half and the content over the second. One value drives
+/// both, so the content only ever shows on a fully opaque backdrop, however often a drag leaves
+/// and returns part-way.
+private struct DragCover: ViewModifier, Animatable {
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(min(1, max(0, progress * 2 - 1)))
+            .background {
+                Theme.Colors.surface.overlay(Theme.Colors.accent.opacity(0.05))
+                    .opacity(min(1, max(0, progress * 2)))
+            }
+    }
+}
+
 /// Screen 02 — drag-over. A full-bleed overlay `QueueView` shows atop WHATEVER screen is
 /// currently underneath (spec §6.5/§7: every screen accepts drops, including mid-run) — the
 /// handoff's one render happens to capture it over the empty state, but the content beneath is
@@ -24,21 +45,10 @@ struct DragOverlayView: View {
     private var overflow: Int { max(0, fileCount - 3) }
     private static let restTilts: [Double] = [-9, 3, 12]
 
-    /// Opaque, so the screen underneath never reads through. Drawn apart from the content, which
-    /// may only show while this fully covers: it comes in after the backdrop and leaves before it.
-    static var backdrop: some View {
-        Theme.Colors.surface.overlay(Theme.Colors.accent.opacity(0.05))
-    }
-
-    private static let fadeIn = 0.1
-    private static let fadeOut = 0.08
-
-    static let backdropFade = AnyTransition.asymmetric(
-        insertion: .opacity.animation(.easeOut(duration: fadeIn)),
-        removal: .opacity.animation(.easeIn(duration: fadeIn).delay(fadeOut)))
-    static let contentFade = AnyTransition.asymmetric(
-        insertion: .opacity.animation(.easeOut(duration: fadeIn).delay(fadeIn)),
-        removal: .opacity.animation(.easeOut(duration: fadeOut)))
+    /// Brings the screen in over an opaque backdrop, and takes it away again. Animate it from
+    /// outside: an `.animation` on the transition would animate every step of the cover again.
+    static let cover = AnyTransition
+        .modifier(active: DragCover(progress: 0), identity: DragCover(progress: 1))
 
     var body: some View {
         ZStack {
@@ -129,7 +139,7 @@ struct DragOverlayView: View {
 #Preview("Drag-over – 1/2/3/6 files") {
     HStack(spacing: 0) {
         ForEach([1, 2, 3, 6], id: \.self) { count in
-            DragOverlayView(fileCount: count).background(DragOverlayView.backdrop)
+            DragOverlayView(fileCount: count).modifier(DragCover(progress: 1))
                 .frame(width: 240, height: 300)
         }
     }

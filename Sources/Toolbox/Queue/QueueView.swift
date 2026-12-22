@@ -103,12 +103,11 @@ struct QueueView: View {
         .overlay {
             ZStack {
                 if isTargeted {
-                    DragOverlayView.backdrop.transition(DragOverlayView.backdropFade)
-                    DragOverlayView(fileCount: draggedCount).transition(DragOverlayView.contentFade)
+                    DragOverlayView(fileCount: draggedCount).transition(DragOverlayView.cover)
                 }
             }
-            // Opacity only, so Reduce Motion keeps it; each layer's transition sets its own timing.
-            .animation(.default, value: isTargeted)
+            // Opacity only, so Reduce Motion keeps it.
+            .animation(.linear(duration: 0.2), value: isTargeted)
         }
         .onDrop(of: [.fileURL], delegate: QueueDropDelegate(
             isTargeted: $isTargeted, draggedCount: $draggedCount,
