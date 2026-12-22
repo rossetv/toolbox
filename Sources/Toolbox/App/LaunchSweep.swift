@@ -13,11 +13,11 @@ enum LaunchSweep {
     static func run() {
         let environment = ProcessInfo.processInfo.environment
         guard !environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
-        // A folder changed just before the launch may belong to a copy that is starting too.
-        let cutoff = Date(timeIntervalSinceNow: -5 * 60)
+        // Anything newer than the launch may be this run's own.
+        let launched = NSRunningApplication.current.launchDate ?? Date()
         let me = ProcessInfo.processInfo.processIdentifier
         DispatchQueue.global(qos: .utility).async {
-            sweep(FileManager.default.temporaryDirectory, changedBefore: cutoff, me: me) {
+            sweep(FileManager.default.temporaryDirectory, launchedAt: launched, me: me) {
                 NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier) }
             }
         }
@@ -27,7 +27,7 @@ enum LaunchSweep {
     /// `Toolbox/<UUID>` (compression), `toolbox-gs-<UUID>` (Ghostscript) and
     /// `Toolbox-update-<UUID>` (updates). Every copy of Toolbox shares these, so nothing is removed
     /// while another one runs, whatever its bundle id.
-    static func sweep(_ temporary: URL, changedBefore cutoff: Date, me: pid_t,
+    static func sweep(_ temporary: URL, launchedAt launch: Date, me: pid_t,
                       running: () -> [(pid: pid_t, bundleID: String?)]) {
         let fm = FileManager.default
         func entries(_ folder: URL) -> [URL] {
@@ -45,7 +45,7 @@ enum LaunchSweep {
         }
         for url in mine {
             guard let changed = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                .contentModificationDate, changed < cutoff else { continue }
+                .contentModificationDate, changed < launch else { continue }
             // Asked before each removal: a copy can start while the sweep is under way.
             guard !running().contains(where: { $0.pid != me && isToolbox($0.bundleID) }) else { return }
             try? fm.removeItem(at: url)

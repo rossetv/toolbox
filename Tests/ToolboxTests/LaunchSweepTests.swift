@@ -36,9 +36,9 @@ final class LaunchSweepTests: XCTestCase {
         (pid, bundleID)
     }
 
-    private func sweep(changedBefore cutoff: Date,
+    private func sweep(launchedAt launch: Date = Date(timeIntervalSinceNow: 60),
                        running: () -> [(pid: pid_t, bundleID: String?)] = { [] }) {
-        LaunchSweep.sweep(temporary, changedBefore: cutoff, me: 1, running: running)
+        LaunchSweep.sweep(temporary, launchedAt: launch, me: 1, running: running)
     }
 
     func testOnlyToolboxsOwnLeftoversAreRemoved() throws {
@@ -47,22 +47,28 @@ final class LaunchSweepTests: XCTestCase {
         let others = ["Toolbox/notes", "toolbox-gs-notes", "Toolbox-update-notes", id, "other-\(id)"]
         try make(leftovers + others)
 
-        sweep(changedBefore: Date(timeIntervalSinceNow: 60))
+        sweep()
 
         XCTAssertEqual(leftovers.filter(exists), [])
         XCTAssertEqual(others.filter(exists), others)
     }
 
-    func testFoldersChangedSinceTheCutoffAreKept() throws {
-        let name = "toolbox-gs-\(UUID().uuidString)"
-        try make([name])
-        try FileManager.default.setAttributes(
-            [.creationDate: Date(timeIntervalSinceNow: -3600)],
-            ofItemAtPath: temporary.appendingPathComponent(name).path)
+    func testAFolderLeftJustBeforeTheLaunchGoesAndOneChangedSinceStays() throws {
+        let launch = Date(timeIntervalSince1970: 1_800_000_000)
+        let left = "toolbox-gs-\(UUID().uuidString)"
+        let since = "toolbox-gs-\(UUID().uuidString)"
+        try make([left, since])
+        for (name, offset) in [(left, -60.0), (since, 60.0)] {
+            // Both created long ago: it is the last change that counts.
+            try FileManager.default.setAttributes(
+                [.creationDate: launch - 3600, .modificationDate: launch + offset],
+                ofItemAtPath: temporary.appendingPathComponent(name).path)
+        }
 
-        sweep(changedBefore: Date(timeIntervalSinceNow: -60))
+        sweep(launchedAt: launch)
 
-        XCTAssertTrue(exists(name))
+        XCTAssertFalse(exists(left))
+        XCTAssertTrue(exists(since))
     }
 
     func testNothingIsRemovedWhileAnyOtherCopyRuns() throws {
@@ -70,7 +76,7 @@ final class LaunchSweepTests: XCTestCase {
         try make([name])
 
         for other in ["com.toolbox.app", "com.toolbox.app.dev", "com.toolbox.app.devE"] {
-            sweep(changedBefore: Date(timeIntervalSinceNow: 60)) { [app(2, other)] }
+            sweep { [app(2, other)] }
 
             XCTAssertTrue(exists(name), other)
         }
@@ -80,7 +86,7 @@ final class LaunchSweepTests: XCTestCase {
         let name = "toolbox-gs-\(UUID().uuidString)"
         try make([name])
 
-        sweep(changedBefore: Date(timeIntervalSinceNow: 60)) {
+        sweep {
             [app(1, "com.toolbox.app"), app(2, "com.toolbox.apple"), app(3, "com.example.other"), app(4, nil)]
         }
 
@@ -92,7 +98,7 @@ final class LaunchSweepTests: XCTestCase {
         try make(names)
         var looks = 0
 
-        sweep(changedBefore: Date(timeIntervalSinceNow: 60)) {
+        sweep {
             looks += 1
             return looks == 1 ? [] : [app(2, "com.toolbox.app")]
         }
