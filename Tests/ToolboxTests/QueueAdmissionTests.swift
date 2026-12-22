@@ -604,6 +604,47 @@ final class QueueAdmissionTests: XCTestCase {
         try await waitUntil(timeout: 5) { !env.model.isRunning }
     }
 
+    // MARK: two things to say about one row
+
+    func testARedoThatMovesOnAndCannotAddTextSaysBoth() async throws {
+        let (env, ocr) = try readingEnv()
+        let job = try await env.runToDone()
+        try notes.write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
+        ocr.recogniseError = OCRError.validationFailed
+        ocr.throwOnRecogniseCall = 2
+
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains("You changed"), note)
+        XCTAssertTrue(note.contains("Not searchable"), note)
+    }
+
+    func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+        // The rebuild comes back with neither of the pair that was asked for.
+        env.stub.script = { _, _ in
+            var outcome = RowOutcome(originalBytes: 9_000, finalBytes: HeavyEnv.heavyBytes,
+                                     compress: .compressed(before: 9_000, after: HeavyEnv.heavyBytes))
+            outcome.shippedVariant = .mrc
+            outcome.runnerUp = RetainedVariant(kind: .original, bytes: 9_000, searchable: false)
+            return .init(outcome: outcome, shippedBytes: HeavyEnv.heavyBytes, runnerUpBytes: 9_000)
+        }
+
+        await env.model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        XCTAssertNotEqual(new, url)
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains(new.lastPathComponent), note)
+        XCTAssertTrue(note.contains("no longer available"), note)
+    }
+
 
     // MARK: removing and cancelling around work in flight
 

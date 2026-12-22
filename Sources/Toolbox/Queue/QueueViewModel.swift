@@ -235,6 +235,8 @@ final class QueueViewModel: ObservableObject {
     /// The notes above that say which version was kept, as they were written. A switch that lands
     /// clears these and leaves every other note to be read.
     private var keptVersionNotes: [ToolJob.ID: String] = [:]
+    /// The notes that name the new file a row moved to, which later notes are added to.
+    private var movedNotes: [ToolJob.ID: String] = [:]
 
     /// One armed row's fully-allocated recompress: where it reads from, what it writes into, and
     /// the two cache slots its result may claim. Every path here comes from the up-front serial
@@ -2569,17 +2571,16 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSearchable(original, card: .originalReference, for: plan.id)
         }
         if let report { rerunReports[plan.id] = report }
+        if destination != current { noteMoved(plan.id, from: current, to: destination) }
         // The queue's outcome is the first pass's, so a re-run reports its own reading here.
         if case .failed(let reason) = outcome.ocr {
-            recompressErrors[plan.id] = Self.notSearchablePrefix + reason
+            recompressErrors[plan.id] = [recompressErrors[plan.id], Self.notSearchablePrefix + reason]
+                .compactMap { $0 }.joined(separator: " ")
         } else if outcome.ocr != nil, outcome.ocr != .cancelled,
                   case .done(var first)? = queue.jobs.first(where: { $0.id == plan.id })?.state,
                   first.ocr == .cancelled {
             first.ocr = outcome.ocr
             readOutcomes[plan.id] = first
-        }
-        if destination != current {
-            recompressErrors[plan.id] = Self.keptNote(current, destination)
         }
     }
 
@@ -2654,6 +2655,7 @@ final class QueueViewModel: ObservableObject {
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
         refusedReads = refusedReads.filter { liveIDs.contains($0) }
+        movedNotes = movedNotes.filter { liveIDs.contains($0.key) }
         pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
@@ -2976,7 +2978,7 @@ final class QueueViewModel: ObservableObject {
                                     for: job.id)
             versionStore.setSearchable(row.searchableByCard[.originalReference],
                                        card: .shipped, for: job.id)
-            recompressErrors[job.id] = Self.keptNote(shipped.url, free)
+            noteMoved(job.id, from: shipped.url, to: free)
             publishJobs()
             return
         }
@@ -3183,7 +3185,7 @@ final class QueueViewModel: ObservableObject {
             versionStore.ship(slot, at: free, for: job.id)
             versionStore.noteDelivered(free)
             clearNotesSettledBySwitch(job.id)
-            recompressErrors[job.id] = Self.keptNote(shipped.url, free)
+            noteMoved(job.id, from: shipped.url, to: free)
         } else {
             try await store.switchVersions(shipped: shipped.url, runnerUp: parked.url)
             // `swapShipped` also permutes the searchability flags, which describe the bytes.
@@ -3195,8 +3197,15 @@ final class QueueViewModel: ObservableObject {
 
     private static let notSearchablePrefix = "Not searchable — "
 
+    private func noteMoved(_ id: ToolJob.ID, from kept: URL, to new: URL) {
+        let note = Self.keptNote(kept, new)
+        movedNotes[id] = note
+        recompressErrors[id] = note
+    }
+
     private func noteKept(_ id: ToolJob.ID, _ message: String) {
-        recompressErrors[id] = message
+        let moved = movedNotes[id].flatMap { recompressErrors[id]?.hasPrefix($0) == true ? $0 : nil }
+        recompressErrors[id] = [moved, message].compactMap { $0 }.joined(separator: " ")
         keptVersionNotes[id] = message
     }
 
@@ -3204,11 +3213,14 @@ final class QueueViewModel: ObservableObject {
     /// leave the previous attempt's failure note, nor a file that reads be called not searchable.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
         forgetRefusedRead(id)
-        guard let note = recompressErrors[id] else { return }
+        guard var note = recompressErrors[id] else { return }
+        if let kept = keptVersionNotes[id] { note = note.replacingOccurrences(of: kept, with: "") }
         let nowReads = versionStore.versions(for: id)?.searchableByCard[.shipped] == true
-        if note == keptVersionNotes[id] || (nowReads && note.hasPrefix(Self.notSearchablePrefix)) {
-            recompressErrors[id] = nil
+        if nowReads, let settled = note.range(of: Self.notSearchablePrefix) {
+            note = String(note[..<settled.lowerBound])
         }
+        note = note.trimmingCharacters(in: .whitespaces)
+        recompressErrors[id] = note.isEmpty ? nil : note
     }
 
     /// A refused read says nothing about another version, which may have been made from the
@@ -3366,7 +3378,7 @@ final class QueueViewModel: ObservableObject {
         }
         versionStore.noteDelivered(landing)
         versionStore.setOriginalBytes(outcome.originalBytes, for: id)
-        if landing != shipped { recompressErrors[id] = Self.keptNote(shipped, landing) }
+        if landing != shipped { noteMoved(id, from: shipped, to: landing) }
         // The regenerated pair, described from the DESCRIPTOR on both sides: which variant won is
         // `shippedVariant`'s answer, what was parked is the runner-up kind's. The re-run reproduces
         // the row's pair without redefining it, but the BYTES are this run's own — the OCR append
