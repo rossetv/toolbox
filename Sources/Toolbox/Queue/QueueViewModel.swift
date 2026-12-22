@@ -232,9 +232,9 @@ final class QueueViewModel: ObservableObject {
     /// versions and carries the message beside them. Distinct from `switchFailures`, which puts the
     /// row into `.failed` precisely because that row can no longer back what it was claiming.
     @Published private(set) var recompressErrors: [ToolJob.ID: String] = [:]
-    /// The notes above that report a failed switch, as they were written. A switch that lands
+    /// The notes above that say which version was kept, as they were written. A switch that lands
     /// clears these and leaves every other note to be read.
-    private var failedSwitchNotes: [ToolJob.ID: String] = [:]
+    private var keptVersionNotes: [ToolJob.ID: String] = [:]
 
     /// One armed row's fully-allocated recompress: where it reads from, what it writes into, and
     /// the two cache slots its result may claim. Every path here comes from the up-front serial
@@ -2342,7 +2342,7 @@ final class QueueViewModel: ObservableObject {
             // file at all (`ingestCompletedJobs`'s `.noGain` arm records `shipped: nil`), so it must
             // not be told it "kept" a version it never received.
             if let kept = versionStore.versions(for: plan.id)?.shipped?.preset {
-                recompressErrors[plan.id] = "Recompress failed — kept your \(kept.title) version"
+                noteKept(plan.id, "Recompress failed — kept your \(kept.title) version")
             } else {
                 recompressErrors[plan.id] = "Recompress failed — this file is unchanged"
             }
@@ -2583,7 +2583,7 @@ final class QueueViewModel: ObservableObject {
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
-        failedSwitchNotes = failedSwitchNotes.filter { liveIDs.contains($0.key) }
+        keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
         pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
@@ -3064,7 +3064,7 @@ final class QueueViewModel: ObservableObject {
             // row still OWNS that path, and that an allocation must be kept off it by the record
             // rather than by the file happening to exist. Dropping the slot frees a name the row
             // still owns; the card the popover keeps listing simply re-reports this same message.
-            reportFailedSwitch(job.id, "That version is no longer available — recompress at "
+            noteKept(job.id, "That version is no longer available — recompress at "
                                      + "\(parked.preset.title) to get it back.")
             publishJobs()
             return false
@@ -3127,9 +3127,9 @@ final class QueueViewModel: ObservableObject {
 
     private static let notSearchablePrefix = "Not searchable — "
 
-    private func reportFailedSwitch(_ id: ToolJob.ID, _ message: String) {
+    private func noteKept(_ id: ToolJob.ID, _ message: String) {
         recompressErrors[id] = message
-        failedSwitchNotes[id] = message
+        keptVersionNotes[id] = message
     }
 
     /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
@@ -3138,7 +3138,7 @@ final class QueueViewModel: ObservableObject {
         forgetRefusedRead(id)
         guard let note = recompressErrors[id] else { return }
         let nowReads = versionStore.versions(for: id)?.searchableByCard[.shipped] == true
-        if note == failedSwitchNotes[id] || (nowReads && note.hasPrefix(Self.notSearchablePrefix)) {
+        if note == keptVersionNotes[id] || (nowReads && note.hasPrefix(Self.notSearchablePrefix)) {
             recompressErrors[id] = nil
         }
     }
@@ -3161,7 +3161,7 @@ final class QueueViewModel: ObservableObject {
     /// used to hand-repeat this two-line concatenation and, in three of them, the `publishJobs()`
     /// that must follow it.
     private func reportKeptVersion(_ id: ToolJob.ID, preset: CompressPreset) {
-        reportFailedSwitch(id, "Switch failed — kept your \(preset.title) version. Try again.")
+        noteKept(id, "Switch failed — kept your \(preset.title) version. Try again.")
         publishJobs()
     }
 
@@ -3268,7 +3268,7 @@ final class QueueViewModel: ObservableObject {
         // is the descriptor's answer alone (spec §5's R7 reversal), never "the hybrid must have".
         guard case .compressed = outcome.compress, let retained = outcome.runnerUp else {
             versionStore.setSlot(.runnerUp, to: nil, for: id)
-            reportFailedSwitch(id, unavailable)
+            noteKept(id, unavailable)
             return
         }
         let searchable = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
@@ -3292,7 +3292,7 @@ final class QueueViewModel: ObservableObject {
             // the file and drop the record naming it.
             try? FileManager.default.removeItem(at: runnerUp)
             versionStore.setSlot(.runnerUp, to: nil, for: id)
-            reportFailedSwitch(id, unavailable)
+            noteKept(id, unavailable)
             return
         }
         versionStore.noteDelivered(landing)
@@ -3331,7 +3331,7 @@ final class QueueViewModel: ObservableObject {
             // A regenerated pair that holds neither: the engine's classification moved under the
             // row (an opt-out, a different preset path), so the requested version genuinely cannot
             // be produced any more. The pair on disk is canonical and stays.
-            reportFailedSwitch(id, unavailable)
+            noteKept(id, unavailable)
             return
         }
         do {

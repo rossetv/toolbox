@@ -2632,6 +2632,25 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertNil(model.recompressErrors[job.id], "a successful retry clears the failure note")
     }
 
+    func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        try await env.runToDone()
+        for preset in [CompressPreset.smallestSize, .maximumQuality] {
+            if preset == .maximumQuality { env.stub.throwOnCall = env.stub.callCount + 1 }
+            model.preset = preset
+            model.compress()
+            try await waitUntil(timeout: 5) { !model.isRunning }
+        }
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.recompressErrors[job.id])
+
+        await model.useVersion(.previous, for: job)
+
+        XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
+        XCTAssertNil(model.recompressErrors[job.id])
+    }
+
     /// The `.runnerUp` half of the same failure: the parked file here is the row's OWN runner-up,
     /// and `rerunForSwitch` opens by deleting it — so if the "parked file raced away" guard above
     /// were missing for this slot, a transient failure would burn a whole engine run over a runner-up
