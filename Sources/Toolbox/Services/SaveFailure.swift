@@ -100,10 +100,24 @@ extension FileManager {
         if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
         let code = errno
         switch code {
-        // A volume without exclusive rename, or a move across volumes; `moveItem` still refuses
-        // a name it finds taken.
-        case ENOTSUP, EINVAL, EXDEV: try moveItem(at: source, to: destination)
+        // The volume has no exclusive rename, as on exFAT and FAT.
+        case ENOTSUP, EINVAL: try renameOverClaimedName(at: source, to: destination)
+        // A rename cannot cross volumes; `moveItem` copies, and refuses a name it finds taken.
+        case EXDEV: try moveItem(at: source, to: destination)
         default: throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+
+    /// The exclusive move in two steps: takes the name with an empty file, which fails if anything
+    /// holds it, then renames over that file.
+    func renameOverClaimedName(at source: URL, to destination: URL) throws {
+        let claim = open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard claim >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(claim)
+        guard rename(source.path, destination.path) == 0 else {
+            let code = errno
+            unlink(destination.path)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
     }
 }

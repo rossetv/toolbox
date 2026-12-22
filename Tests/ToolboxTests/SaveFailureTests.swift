@@ -33,6 +33,60 @@ final class SaveFailureTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), Data("theirs".utf8))
     }
 
+    /// `moveItem` checks the name and then renames, so a file that arrives in between is replaced.
+    func testExclusiveMoveNeverGoesThroughTheCheckThenRenameMove() throws {
+        final class LateArrival: FileManager {
+            var moved = false
+            override func moveItem(at source: URL, to destination: URL) throws {
+                moved = true
+                try Data("theirs".utf8).write(to: destination)
+                try super.moveItem(at: source, to: destination)
+            }
+        }
+        let files = LateArrival()
+        let source = try Fixtures.uniqueURL("ours")
+        try Data("ours".utf8).write(to: source)
+
+        try files.moveItemExclusively(at: source,
+                                      to: source.deletingLastPathComponent().appendingPathComponent("free"))
+
+        XCTAssertFalse(files.moved)
+    }
+
+    // The two-step move serves volumes without exclusive rename, which no test can mount.
+
+    func testClaimedRenameRefusesATakenNameAndLeavesBothFiles() throws {
+        let source = try Fixtures.uniqueURL("ours")
+        let destination = source.deletingLastPathComponent().appendingPathComponent("theirs")
+        try Data("ours".utf8).write(to: source)
+        try Data("theirs".utf8).write(to: destination)
+
+        XCTAssertThrowsError(try FileManager.default.renameOverClaimedName(at: source, to: destination)) {
+            XCTAssertEqual(SaveFailure($0, saving: destination).reason, .nameTaken, "\($0)")
+        }
+        XCTAssertEqual(try Data(contentsOf: source), Data("ours".utf8))
+        XCTAssertEqual(try Data(contentsOf: destination), Data("theirs".utf8))
+    }
+
+    func testClaimedRenameMovesTheFileToAFreeName() throws {
+        let source = try Fixtures.uniqueURL("ours")
+        let destination = source.deletingLastPathComponent().appendingPathComponent("free")
+        try Data("ours".utf8).write(to: source)
+
+        try FileManager.default.renameOverClaimedName(at: source, to: destination)
+
+        XCTAssertEqual(try Data(contentsOf: destination), Data("ours".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testClaimedRenameThatFailsLeavesNoEmptyFileBehind() throws {
+        let missing = try Fixtures.uniqueURL("gone")
+        let destination = missing.deletingLastPathComponent().appendingPathComponent("free")
+
+        XCTAssertThrowsError(try FileManager.default.renameOverClaimedName(at: missing, to: destination))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
     func testRefusalIsNamedEvenWhenTheFolderLooksWritable() {
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("out.pdf")
         let denied = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
