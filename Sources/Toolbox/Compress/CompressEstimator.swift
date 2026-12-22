@@ -8,7 +8,7 @@
 import Foundation
 
 /// Abstracts the PDF analysis calls `CompressEstimator` needs, so tests can inject a
-/// slow/misbehaving analyser and exercise the time-box fallback without waiting on real
+/// slow/misbehaving analyser and exercise the time box without waiting on real
 /// (slow) I/O. `PDFService` conforms via the retroactive extension below — no shared-layer
 /// file is touched.
 protocol PDFAnalysing {
@@ -29,25 +29,25 @@ enum CompressEstimatorError: Error {
 /// Sample-based: classifies the document (`PDFService.classify`, itself page-sampled) and
 /// combines that with an image-payload-ratio heuristic derived from byte density per page —
 /// a plain vector/text page runs far below a typical PDF's per-page image payload, so density
-/// above that baseline is attributed to embedded images. Time-boxed (default 500 ms — real
-/// per-file analysis is milliseconds; the box only guards a pathological/huge input or a
-/// slow classifier): on overrun, or on any analysis failure, returns a **typical-range
-/// fallback** instead, flagged `isFallback`. The reduction figures are a concrete provisional
-/// baseline (mirrors `CompressPreset`'s own baseline) except `.scanColour` on the scan-rebuild
-/// path, which is measured against the real pipeline (see `scanColourRebuildReduction`).
+/// above that baseline is attributed to embedded images. Time-boxed: real per-file analysis is
+/// milliseconds, and the box only guards a pathological/huge input or a slow classifier. On
+/// overrun, or on any analysis failure, there is no estimate at all rather than a guess. The
+/// reduction figures are a concrete provisional baseline (mirrors `CompressPreset`'s own
+/// baseline) except `.scanColour` on the scan-rebuild path, which is measured against the real
+/// pipeline (see `scanColourRebuildReduction`).
 struct CompressEstimator {
     private let analyser: PDFAnalysing
     private let timeBudget: TimeInterval
 
-    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 0.5) {
+    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 5) {
         self.analyser = analyser
         self.timeBudget = timeBudget
     }
 
     /// A single analysis pass's result: the per-preset predictions, and the classification they
-    /// were derived from. The classification is nil when the analysis failed or overran its time
-    /// box — the estimates are then the typical-range fallback, and any caller that reasons about
-    /// the engine path (R16) must not assume one.
+    /// were derived from. When the analysis failed or overran its time box the classification is
+    /// nil and there are no estimates, so a caller that reasons about the engine path (R16) must
+    /// not assume one.
     struct Analysis {
         let contentType: PDFContentType?
         let estimates: [CompressPreset: SizeEstimate]
@@ -75,12 +75,10 @@ struct CompressEstimator {
             try? Self.measure(input, inputSize: inputSize, analyser: analyser)
         }
         var out: [CompressPreset: SizeEstimate] = [:]
-        for preset in CompressPreset.allCases {
-            if let measured {
+        if let measured {
+            for preset in CompressPreset.allCases {
                 out[preset] = Self.predict(measured, inputSize: inputSize, preset: preset,
                                            mrcEligible: mrcEligible)
-            } else {
-                out[preset] = Self.fallbackEstimate(inputSize: inputSize, preset: preset)
             }
         }
         return Analysis(contentType: measured?.contentType, estimates: out)
@@ -112,24 +110,11 @@ struct CompressEstimator {
         // `.maximumQuality` — MRC D3). All three, or the document is priced on the gs-only path.
         let rebuilds = mrcEligible && m.contentType == .scanColour && preset != .maximumQuality
         let table = rebuilds ? scanColourRebuildReduction : baseReduction[m.contentType]
-        let base = table?[preset] ?? typicalReduction[preset] ?? 0.2
+        let base = table?[preset] ?? 0.2
         let reduction = m.contentType == .bornDigital ? base : base * (0.3 + 0.7 * m.payloadRatio)
         let predicted = max(1, Int(Double(inputSize) * (1 - reduction)))
         return SizeEstimate(predictedBytes: predicted, isFallback: false)
     }
-
-    /// Typical-range fallback (content type unknown/unreliable) — a flat reduction per preset.
-    private static func fallbackEstimate(inputSize: Int, preset: CompressPreset) -> SizeEstimate {
-        let reduction = typicalReduction[preset] ?? 0.3
-        let predicted = max(1, Int(Double(max(inputSize, 1)) * (1 - reduction)))
-        return SizeEstimate(predictedBytes: predicted, isFallback: true)
-    }
-
-    private static let typicalReduction: [CompressPreset: Double] = [
-        .maximumQuality: 0.10,
-        .balanced: 0.35,
-        .smallestSize: 0.55,
-    ]
 
     /// `.scanColour` on the scan-rebuild path (spec §6.7) — the ONE table here MEASURED against
     /// the engine rather than assumed. `baseReduction`'s `.scanColour` row prices the gs-only
@@ -170,11 +155,6 @@ struct CompressEstimator {
     /// growth every sibling path here bounds by a named constant (`CompressEngine.maxBilevelPixels`,
     /// `maxBilevelPages`, `maxMRCPages`). Same figure as `ToolQueue`'s batch cap, for the same
     /// reason: it is what the machine can genuinely work on at once.
-    ///
-    /// Consequence to keep in view: the time box below now covers the wait for a slot as well as
-    /// the analysis, so a drop far larger than this bound settles on `isFallback` estimates for its
-    /// tail. That is the designed degradation — a typical-range prediction shown promptly beats an
-    /// exact one that arrives after a thrash.
     static let maxConcurrentEstimates = SystemInfo.performanceCoreCount
 
     /// The bounded pool every analysis runs on. Static so the bound holds across estimator
@@ -186,15 +166,20 @@ struct CompressEstimator {
         return queue
     }()
 
-    /// Races `work` against a `seconds` deadline off the Swift concurrency cooperative pool
-    /// (mirrors `GhostscriptRunner`'s continuation bridge) and returns whichever finishes first.
+    /// Races `work` against a deadline off the Swift concurrency cooperative pool (mirrors
+    /// `GhostscriptRunner`'s continuation bridge) and returns whichever finishes first. The
+    /// `seconds` count from when `work` starts, so a long line for a slot costs no file its
+    /// estimate.
     /// A `work` that overruns keeps running to completion in the background; its (now-unused)
     /// result is simply discarded.
     private static func timeBoxed<T>(seconds: TimeInterval, work: @escaping () -> T?) async -> T? {
         await withCheckedContinuation { continuation in
             let once = OnceContinuation(continuation)
-            analysisQueue.addOperation { once.resume(work()) }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
+            analysisQueue.addOperation {
+                DispatchQueue.global(qos: .utility)
+                    .asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
+                once.resume(work())
+            }
         }
     }
 

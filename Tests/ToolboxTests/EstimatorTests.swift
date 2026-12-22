@@ -8,8 +8,8 @@
 import XCTest
 @testable import Toolbox
 
-/// An analyser that sleeps before returning — exercises the estimator's time-box fallback
-/// deterministically, without needing a genuinely pathological input.
+/// An analyser that sleeps before returning, so that an analysis takes a known time without
+/// needing a genuinely pathological input.
 private struct SlowAnalyser: PDFAnalysing {
     let delay: TimeInterval
     func pageCount(_ url: URL) throws -> Int {
@@ -22,8 +22,8 @@ private struct SlowAnalyser: PDFAnalysing {
     }
 }
 
-/// An analyser whose `classify` always throws — exercises the "analysis fails" fallback path
-/// distinctly from the "analysis too slow" path.
+/// An analyser whose `classify` always throws — exercises the "analysis fails" path
+/// distinctly from the "analysis too slow" one.
 private struct FailingAnalyser: PDFAnalysing {
     struct Boom: Error {}
     func pageCount(_ url: URL) throws -> Int { 1 }
@@ -87,30 +87,43 @@ final class EstimatorTests: XCTestCase {
         XCTAssertFalse(estimate.isFallback)
     }
 
-    func testSlowClassifierUsesTheFallbackEstimate() async throws {
-        let slow = SlowAnalyser(delay: 2.0)
-        let estimator = CompressEstimator(analyser: slow, timeBudget: 0.2)
+    func testAnalysisThatOverrunsTheTimeBoxGivesNoEstimate() async throws {
+        let estimator = CompressEstimator(analyser: SlowAnalyser(delay: 0.2), timeBudget: 0.05)
         let input = try Fixtures.imagePDF()
 
-        let start = Date()
         let analysis = await estimator.analyse(input, mrcEligible: true)
-        let estimate = try XCTUnwrap(analysis.estimates[.balanced])
-        let elapsed = Date().timeIntervalSince(start)
 
-        XCTAssertLessThan(elapsed, 1.0, "the time box should return well before the injected 2s delay")
-        XCTAssertTrue(estimate.isFallback)
-        XCTAssertGreaterThan(estimate.predictedBytes, 0)
+        XCTAssertNil(analysis.contentType)
+        XCTAssertTrue(analysis.estimates.isEmpty)
     }
 
-    func testFailingAnalysisFallsBack() async throws {
+    /// A drop far larger than the number analysed at once: the files at the back of the line wait
+    /// longer than the whole time box, which must not count against them.
+    func testWaitingInLineDoesNotCountAgainstTheTimeBox() async throws {
+        let estimator = CompressEstimator(analyser: SlowAnalyser(delay: 0.025), timeBudget: 0.25)
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let files = CompressEstimator.maxConcurrentEstimates * 10
+
+        let estimated = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<files {
+                group.addTask {
+                    let analysis = await estimator.analyse(input, mrcEligible: true)
+                    return analysis.estimates[.balanced]?.isFallback == false
+                }
+            }
+            return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+        }
+
+        XCTAssertEqual(estimated, files)
+    }
+
+    func testFailingAnalysisGivesNoEstimate() async throws {
         let estimator = CompressEstimator(analyser: FailingAnalyser(), timeBudget: 0.5)
         let input = try Fixtures.imagePDF()
 
         let analysis = await estimator.analyse(input, mrcEligible: true)
-        let estimate = try XCTUnwrap(analysis.estimates[.smallestSize])
 
-        XCTAssertTrue(estimate.isFallback)
-        XCTAssertGreaterThan(estimate.predictedBytes, 0)
+        XCTAssertTrue(analysis.estimates.isEmpty)
     }
 
     /// One estimate is scheduled per dropped file, and an image-dominated document's analysis holds
@@ -118,7 +131,7 @@ final class EstimatorTests: XCTestCase {
     /// user's drop and must respect a named bound (§4.4), not GCD's incidental thread ceiling.
     func testConcurrentAnalysesNeverExceedTheNamedBound() async throws {
         let counter = ConcurrencyCounter()
-        // A budget far above the injected 20 ms so nothing here times out into the fallback: this
+        // A budget far above the injected 20 ms so nothing here times out: this
         // test is about how many analyses run at once, not about the time box.
         let estimator = CompressEstimator(analyser: CountingAnalyser(counter: counter), timeBudget: 30)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
@@ -132,17 +145,6 @@ final class EstimatorTests: XCTestCase {
         XCTAssertGreaterThan(counter.peak, 0, "precondition: the analyses genuinely ran")
         XCTAssertLessThanOrEqual(counter.peak, CompressEstimator.maxConcurrentEstimates,
                                  "\(counter.peak) analyses were in flight at once")
-    }
-
-    func testUnreadableInputFallsBackRatherThanCrashing() async throws {
-        let estimator = CompressEstimator(timeBudget: 0.5)
-        let missing = FileManager.default.temporaryDirectory
-            .appendingPathComponent("does-not-exist-\(UUID().uuidString).pdf")
-
-        let analysis = await estimator.analyse(missing, mrcEligible: true)
-        let estimate = try XCTUnwrap(analysis.estimates[.balanced])
-
-        XCTAssertTrue(estimate.isFallback)
     }
 
     // MARK: the scan-rebuild calibration (spec §6.7)
@@ -169,14 +171,14 @@ final class EstimatorTests: XCTestCase {
                        "precondition: this fixture must exercise the REBUILD path, not gs alone")
         let measured = 1 - Double(outcome.finalBytes) / Double(outcome.originalBytes)
 
-        // The production 0.5 s box legitimately overruns under the gate's 8 parallel workers, and
-        // a fallback estimate arrives exactly once — so the budget is raised rather than waited on.
+        // A loaded machine can overrun the production time box, so the budget is raised: this test
+        // is about the figure, not about how long it takes.
         let estimator = CompressEstimator(timeBudget: 30)
         let analysis = await estimator.analyse(input, mrcEligible: true)
         let estimate = try XCTUnwrap(analysis.estimates[.balanced])
         XCTAssertEqual(analysis.contentType, .scanColour,
                        "precondition: the estimator must route this document the way the engine did")
-        XCTAssertFalse(estimate.isFallback, "precondition: a fallback estimate prices nothing")
+        XCTAssertFalse(estimate.isFallback, "precondition: the figure must come from the analysis")
 
         let predicted = 1 - Double(estimate.predictedBytes) / Double(inputSize)
         XCTAssertEqual(predicted, measured, accuracy: measured * 0.25,
@@ -230,9 +232,7 @@ final class EstimatorTests: XCTestCase {
         XCTAssertEqual(analysis.estimates.count, CompressPreset.allCases.count)
     }
 
-    /// A failed or timed-out analysis has no classification to offer, and says so rather than
-    /// guessing — the prediction then falls back to the raw estimate.
-    func testAnalysisReportsNoContentTypeWhenAnalysisFails() async throws {
+    func testMissingInputGivesNeitherContentTypeNorEstimate() async throws {
         let estimator = CompressEstimator()
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("absent-\(UUID().uuidString).pdf")
@@ -240,6 +240,6 @@ final class EstimatorTests: XCTestCase {
         let analysis = await estimator.analyse(missing, mrcEligible: true)
 
         XCTAssertNil(analysis.contentType)
-        XCTAssertTrue(analysis.estimates[.balanced]?.isFallback == true)
+        XCTAssertTrue(analysis.estimates.isEmpty)
     }
 }
