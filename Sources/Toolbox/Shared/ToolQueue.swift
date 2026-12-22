@@ -78,11 +78,12 @@ final class ToolQueue: ObservableObject {
         jobs[index].mrcReport = nil
     }
 
-    /// Remove one job. Only a job that has not started is removable — pulling a running job out
-    /// from under its engine would orphan the work in flight.
+    /// Remove one job, finished or not yet started. Never a running one — pulling it out from
+    /// under its engine would orphan the work in flight.
     func remove(_ id: ToolJob.ID) {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
-        if case .queued = jobs[i].state { jobs.remove(at: i) }
+        if case .running = jobs[i].state { return }
+        jobs.remove(at: i)
     }
 
     func removeCompleted() {

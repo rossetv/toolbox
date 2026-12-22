@@ -299,6 +299,23 @@ final class ToolQueueTests: XCTestCase {
         await handle.value
     }
 
+    func testRemoveTakesQueuedDoneAndFailedRowsButNeverARunningOne() async {
+        let queue = ToolQueue()
+        queue.add(urls(2, "remove"))
+        let failing = queue.jobs[1].id
+
+        await queue.run({ job, _ in
+            if job.id == failing { throw CocoaError(.fileNoSuchFile) }
+            await queue.remove(job.id)
+            return JobResult(.compressed(before: 10, after: 5))
+        }, maxConcurrent: 1)
+        XCTAssertEqual(queue.jobs.count, 2, "a running row must survive removal")
+
+        queue.add(urls(1, "still-queued"))
+        for job in queue.jobs { queue.remove(job.id) }
+        XCTAssertTrue(queue.jobs.isEmpty)
+    }
+
     /// A skipped row is excluded from the run by the type that owns the state: it is never
     /// launched, so it never flashes `.running` and stays exactly as the user left it.
     func testSkippedJobsAreNeverLaunched() async {
