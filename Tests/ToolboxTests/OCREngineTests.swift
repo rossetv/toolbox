@@ -468,6 +468,24 @@ extension OCREngineTests {
         XCTAssertEqual(recognised.outcome, .tooFaint)
     }
 
+    // MARK: a text layer the font cannot hold
+
+    func testALayerThatWouldBeMostlyQuestionMarksIsLostThoughOneRunSurvives() {
+        let runs = Array(repeating: "Договор", count: 20) + ["- 3 -"]
+        XCTAssertTrue(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    func testOneLostRunAmongReadableOnesKeepsTheLayer() {
+        let runs = Array(repeating: "Invoice", count: 20) + ["Договор"]
+        XCTAssertFalse(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    private static func recognised(_ runs: [String]) -> RecognisedDocument {
+        let boxes = runs.map { PositionedText(text: $0, boundingBox: .zero) }
+        return RecognisedDocument(pageText: [0: boxes], geometry: [:], pagesRecognised: 1,
+                                  pagesSkipped: 0, pageCount: 1)
+    }
+
     // MARK: fixture
 
     private static func workDir() throws -> URL {

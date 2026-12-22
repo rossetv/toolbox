@@ -45,6 +45,15 @@ struct RecognisedDocument {
     let pagesSkipped: Int
     let pageCount: Int
 
+    /// Characters, not runs: one Latin page number must not carry a page of `?` past. A tenth,
+    /// because Latin-script languages with accents the font lacks (Polish, Czech, Turkish) stay
+    /// just under it, while Cyrillic and Chinese pages are far above.
+    var textLayerWouldBeLost: Bool {
+        let characters = pageText.values.joined().flatMap { $0.text.filter { !$0.isWhitespace } }
+        let lost = characters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count
+        return lost * 10 > characters.count
+    }
+
     /// The row's OCR outcome for this recognition — the single named partition every consumer
     /// reads, so "zero usable runs" cannot be re-derived (and re-derived differently) at each
     /// call site. `.cancelled`/`.failed` are the *caller's* outcomes, never this one's: a
