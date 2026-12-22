@@ -1,0 +1,142 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import Combine
+import Foundation
+
+extension QueueViewModel {
+    /// Worked out once per change however many views read it.
+    var settled: SettledList { SettledCache.shared.list(for: self) }
+
+    func standing(of job: ToolJob) -> RowStanding {
+        let standing = recordedStanding(of: job)
+        // With nothing finished, a stopped run's rows are simply ready again.
+        guard standing == .notStarted,
+              !jobs.contains(where: { if case .done = $0.state { true } else { false } }) else { return standing }
+        return .ready
+    }
+
+    /// The new file the row points at, or nil when there is none.
+    func deliveredURL(for job: ToolJob) -> URL? {
+        switch job.state {
+        case .done, .running: return versions(for: job)?.shipped?.url ?? job.resultURL
+        case .queued, .analysing, .failed: return nil
+        }
+    }
+
+    func skipAllBlocked() {
+        for job in jobs where standing(of: job) == .blocked { setSkipped(true, for: job.id) }
+    }
+
+    func tryAgain(_ id: ToolJob.ID) {
+        // A failed row that still has a result is a lost switch: starting it afresh would discard
+        // the files its message points to.
+        guard let job = jobs.first(where: { $0.id == id }), case .failed = job.state,
+              job.resultURL == nil else { return }
+        locate(id, at: job.url)
+    }
+
+    func locate(_ id: ToolJob.ID, at url: URL) {
+        guard !isRunning, jobs.contains(where: { $0.id == id }) else { return }
+        QueueByteFormat.forgetSize(of: id)
+        rebind(id, to: url)
+        // Start runs every waiting row, so it is pressed here only when this is the sole one.
+        if healthyQueuedCount == 1, armedCount == 0, !jobs.contains(where: { standing(of: $0) == .notRead }) {
+            compress()
+        }
+    }
+
+    fileprivate func makeSettledList() -> SettledList {
+        SettledList(files: jobs.map(settledFile), seconds: lastRunSeconds, canStart: canStart,
+                    armed: armedCount, startTitle: QueueFooterView.startTitle(model: self),
+                    readyNote: QueueFooterView.readySubline(model: self))
+    }
+
+    private func recordedStanding(of job: ToolJob) -> RowStanding {
+        switch job.state {
+        case .queued, .analysing:
+            if skippedRows.contains(job.id) { return .skipped }
+            if inspections[job.id]?.problem != nil { return .blocked }
+            return stoppedRows.contains(job.id) ? .notStarted : .ready
+        case .running:
+            return .switching
+        case .failed:
+            return skippedRows.contains(job.id) ? .skipped : .blocked
+        case .done(let outcome):
+            if switchesInFlight.contains(job.id) { return .switching }
+            if pendingConsents.contains(job.id) { return .question }
+            if recompressErrors[job.id] != nil { return .note }
+            let searchable = versions(for: job)?.searchableByCard[.shipped]
+            if unreadRows.contains(job.id)
+                || (outcome.ocr == .cancelled && searchable == nil && effectiveVerbs(for: job.id).ocr) {
+                return .notRead
+            }
+            if outcome.isDegraded && searchable != true { return .note }
+            guard deliveredURL(for: job) != nil else { return .same }
+            // Asked to make it smaller and it came out bigger. Text alone always adds a little.
+            let sizes = displayedSizes(for: job) ?? (outcome.originalBytes, outcome.finalBytes)
+            return outcome.compress != nil && sizes.after > sizes.before ? .note : .done
+        }
+    }
+
+    private func settledFile(_ job: ToolJob) -> SettledList.File {
+        var file = SettledList.File(id: job.id, standing: recordedStanding(of: job), source: job.url)
+        file.hasNote = recompressErrors[job.id] != nil
+        switch job.state {
+        case .queued, .analysing:
+            file.problem = inspections[job.id]?.problem
+            if file.standing == .ready || file.standing == .notStarted {
+                file.originalBytes = QueueByteFormat.size(of: job)
+                file.estimatedBytes = effectiveVerbs(for: job.id).compress ? job.estimate?.predictedBytes : nil
+            }
+        case .running, .done:
+            let row = versions(for: job)
+            file.delivered = deliveredURL(for: job)
+            if let shipped = row?.shipped { file.compressed = shipped.variant != .original }
+            file.madeSearchable = Self.madeSearchable(row)
+            var sizes = displayedSizes(for: job)
+            // A row being switched reads as running; the store still has its sizes.
+            if case .done(let outcome) = job.state {
+                sizes = sizes ?? (outcome.originalBytes, outcome.finalBytes)
+                // A rescued row (text added, compression failed) has no entry in the store.
+                if row == nil, case .added = outcome.ocr { file.madeSearchable = true }
+                file.alreadySearchable = outcome.compress == nil && outcome.ocr == .alreadySearchable
+            }
+            file.originalBytes = sizes?.before
+            file.deliveredBytes = sizes?.after
+        case .failed(let message):
+            file.problem = RowProblem.fromRunTimeFailure(message)
+            file.lost = job.resultURL != nil
+        }
+        return file
+    }
+}
+
+/// Holds the last `SettledList` until the model says it is about to change.
+@MainActor
+private final class SettledCache {
+    static let shared = SettledCache()
+
+    private weak var model: QueueViewModel?
+    private var list: SettledList?
+    /// The updater changes the start button's words without the model publishing anything.
+    private var wasUpdating = false
+    private var watch: AnyCancellable?
+
+    func list(for model: QueueViewModel) -> SettledList {
+        if model !== self.model {
+            self.model = model
+            list = nil
+            watch = model.objectWillChange.sink { [weak self] _ in self?.list = nil }
+        }
+        if let list, wasUpdating == model.isUpdatingNow { return list }
+        let made = model.makeSettledList()
+        list = made
+        wasUpdating = model.isUpdatingNow
+        return made
+    }
+}
