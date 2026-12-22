@@ -159,7 +159,10 @@ final class QueueViewModel: ObservableObject {
     var isRebuildingVersion: Bool { !rerunProgress.isEmpty }
     /// Progress fraction for a job in the R10 re-run path, overlaid onto its published state.
     private var rerunProgress: [ToolJob.ID: Double] = [:] {
-        didSet { updateActivity() }
+        didSet {
+            if rerunProgress.isEmpty, !isRunning { isStopping = false }
+            updateActivity()
+        }
     }
     /// MRC reports produced by an R10 re-run (spec §6's debugging record), overlaid onto the
     /// published job since the re-run bypasses `ToolQueue.run` and never touches `queue.jobs`.
@@ -1951,7 +1954,7 @@ final class QueueViewModel: ObservableObject {
         // Set FIRST: `queue.cancel()` can let phase 1 return before the next line runs, and the
         // phase-2 guard reads this flag.
         runCancelled = true
-        isStopping = isRunning
+        isStopping = isRunning || isRebuildingVersion
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
         readTask?.cancel()
@@ -3921,6 +3924,8 @@ final class QueueViewModel: ObservableObject {
     /// guard), so `false` tells the caller it must be the one to clear it.
     private func rerunForSwitch(_ job: ToolJob, wanting wanted: FileVersion) -> Bool {
         guard let engine else { return false }
+        // One asked for while another stops has not been cancelled itself.
+        isStopping = false
         rerunProgress[job.id] = 0
         publishJobs()
 

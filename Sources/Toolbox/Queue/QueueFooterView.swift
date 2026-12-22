@@ -76,11 +76,10 @@ struct QueueFooterView: View {
         case .empty:
             EmptyView()
         case .working:
-            SecondaryButton(title: model.isStopping ? "Stopping\u{2026}" : "Cancel", action: onCancel)
-                .disabled(model.isStopping)
+            cancelButton
         case .ready, .finished, .problems:
             if model.isRebuildingVersion {
-                SecondaryButton(title: "Cancel", action: onCancel)
+                cancelButton
             } else {
                 let list = model.settled
                 HStack(spacing: Theme.Spacing.small) {
@@ -101,6 +100,11 @@ struct QueueFooterView: View {
                 }
             }
         }
+    }
+
+    private var cancelButton: some View {
+        SecondaryButton(title: model.isStopping ? "Stopping\u{2026}" : "Cancel", action: onCancel)
+            .disabled(model.isStopping)
     }
 
     @ViewBuilder

@@ -2667,8 +2667,11 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertTrue(model.isRebuildingVersion)
         XCTAssertTrue(FileMenu(model: model, sheetOpen: false).canCancel)
         model.cancel()
+        XCTAssertTrue(model.isStopping)
         await gate.open()
         try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertFalse(model.isStopping)
 
         XCTAssertFalse(model.isRebuildingVersion)
         XCTAssertFalse(FileMenu(model: model, sheetOpen: false).canCancel)
