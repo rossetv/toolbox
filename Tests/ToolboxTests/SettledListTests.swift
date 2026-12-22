@@ -475,6 +475,42 @@ final class SettledListTests: XCTestCase {
 
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .notRead)
         XCTAssertEqual(env.model.settled.details.map(\.text).contains("1 not searchable yet"), true)
+
+        // With its original gone Start would not read it, so nothing may say that it would.
+        try FileManager.default.removeItem(at: env.input)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .note)
+    }
+
+    func testAStoppedRunSaysSoAtOnceAndMarksTheRowsItLeft() async throws {
+        let files = try (0..<2).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[1] }
+        let model = try heldModel(engine)
+        model.add(files)
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+
+        model.cancel()
+        XCTAssertTrue(model.isStopping, "said before the run has unwound")
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertFalse(model.isStopping)
+        XCTAssertEqual(model.jobs.map { model.standing(of: $0) }, [.done, .notStarted])
+        XCTAssertEqual(model.settled.headline, "Stopped after 1 of 2 files")
+        XCTAssertFalse(model.settled.details.contains { $0.text.hasPrefix("took") })
+
+        model.rebind(model.jobs[1].id, to: files[1])
+        XCTAssertEqual(model.standing(of: model.jobs[1]), .ready, "found again, it is a new file")
+    }
+
+    func testAFinishedRunSaysHowLongItTook() async throws {
+        let env = try HeavyEnv()
+        compresses(env)
+        try await env.addRow()
+        env.model.compress()
+        try await finished(env)
+
+        XCTAssertEqual(env.model.settled.details.last?.text.hasPrefix("took "), true)
     }
 
     func testTryAgainLeavesALostSwitchAlone() async throws {

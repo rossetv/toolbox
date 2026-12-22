@@ -71,10 +71,7 @@ extension QueueViewModel {
             if pendingConsents.contains(job.id) { return .question }
             if recompressErrors[job.id] != nil { return .note }
             let searchable = versions(for: job)?.searchableByCard[.shipped]
-            if unreadRows.contains(job.id)
-                || (outcome.ocr == .cancelled && searchable == nil && effectiveVerbs(for: job.id).ocr) {
-                return .notRead
-            }
+            if isUnread(job) { return .notRead }
             if outcome.isDegraded && searchable != true { return .note }
             guard deliveredURL(for: job) != nil else { return .same }
             // Asked to make it smaller and it came out bigger. Text alone always adds a little.

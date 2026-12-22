@@ -283,6 +283,12 @@ final class QueueViewModel: ObservableObject {
     /// non-throwing `Task` does not unwind on cancellation, so the explicit guard is load-bearing
     /// rather than decoration.
     private var runCancelled = false
+    /// From Cancel until the run has unwound.
+    @Published private(set) var isStopping = false
+    /// Waiting rows a stopped run left behind.
+    @Published private(set) var stoppedRows: Set<ToolJob.ID> = []
+    /// How long the last run took; nil when it was stopped.
+    private(set) var lastRunSeconds: Double?
     /// Rows of the current run that have reached a terminal point. A recompress row is `.done`
     /// from beginning to end (R8), so its state cannot carry this. Task 10 reads it for the
     /// progress bar and does NOT re-declare it; this is its single declaration, placed where the
@@ -1315,22 +1321,22 @@ final class QueueViewModel: ObservableObject {
             && (healthyQueuedCount > 0 || armedCount > 0 || !unreadJobs.isEmpty)
     }
 
-    /// Delivered rows whose read was cancelled before it gave an answer: Start reads them without
+    private var unreadJobs: [ToolJob] { jobs.filter(isUnread) }
+
+    /// A delivered row whose read was cancelled before it gave an answer: Start reads it without
     /// compressing again. A row armed for a re-run is read by that instead.
-    private var unreadJobs: [ToolJob] {
-        jobs.filter { job in
-            guard case .done(let outcome) = job.state, outcome.ocr == .cancelled,
-                  effectiveVerbs(for: job.id).ocr, !refusedReads.contains(job.id),
-                  let row = versions(for: job), let shipped = row.shipped,
-                  // Set back to the untouched input, which is never written to.
-                  shipped.variant != .original,
-                  row.searchableByCard[.shipped] == nil,
-                  // Looked for each time, so a file that comes back is offered again.
-                  FileManager.default.fileExists(atPath: job.url.path),
-                  FileManager.default.fileExists(atPath: shipped.url.path) else { return false }
-            if case .armed = recompressState(for: job) { return false }
-            return true
-        }
+    func isUnread(_ job: ToolJob) -> Bool {
+        guard case .done(let outcome) = job.state, outcome.ocr == .cancelled,
+              effectiveVerbs(for: job.id).ocr, !refusedReads.contains(job.id),
+              let row = versions(for: job), let shipped = row.shipped,
+              // Set back to the untouched input, which is never written to.
+              shipped.variant != .original,
+              row.searchableByCard[.shipped] == nil,
+              // Looked for each time, so a file that comes back is offered again.
+              FileManager.default.fileExists(atPath: job.url.path),
+              FileManager.default.fileExists(atPath: shipped.url.path) else { return false }
+        if case .armed = recompressState(for: job) { return false }
+        return true
     }
 
     /// The one place `startTitle`'s copy reads the same fact `canStart` refuses on — internal
@@ -1467,6 +1473,7 @@ final class QueueViewModel: ObservableObject {
         queue.rebind(id, to: url)
         inspections[id] = nil
         skippedRows.remove(id)
+        stoppedRows.remove(id)
         recompressErrors[id] = nil
         switchFailures[id] = nil
         rerunReports[id] = nil
@@ -1620,6 +1627,7 @@ final class QueueViewModel: ObservableObject {
             .filter { isStillQueued($0) && !skippedRows.contains($0.id) }
             .map(\.id)
         for id in runnableIDs { pendingPresets[id] = effectivePreset(for: id) }
+        stoppedRows.subtract(runnableIDs)
         // `armedJobs` is read BEFORE `isRunning` goes true: arming is suppressed for the duration
         // of a run (R9), so the set must be captured while it still exists.
         let armed = armedJobs
@@ -1741,6 +1749,12 @@ final class QueueViewModel: ObservableObject {
                 for id in unread { recompressProgress[id] = nil }
                 publishJobs()
             }
+            if runCancelled {
+                stoppedRows.formUnion(queue.jobs.filter {
+                    runQueuedIDs.contains($0.id) && isStillQueued($0) && !runSkipped.contains($0.id)
+                }.map(\.id))
+            }
+            lastRunSeconds = runCancelled ? nil : batchStartTime.map { Date().timeIntervalSince($0) }
             heldNames = []
             lockedRun = nil
             runIDs = []
@@ -1751,6 +1765,7 @@ final class QueueViewModel: ObservableObject {
             // run's ids until the NEXT `compress()` zeroes it at its own start — a stale collection
             // outliving the run it was scoped to.
             runCompleted = []
+            isStopping = false
             isRunning = false
             // A row still waiting takes its names afresh under the live settings: a cancelled
             // compress-less rescue gave its `-compressed` name up, and settings moved mid-run
@@ -1763,6 +1778,7 @@ final class QueueViewModel: ObservableObject {
         // Set FIRST: `queue.cancel()` can let phase 1 return before the next line runs, and the
         // phase-2 guard reads this flag.
         runCancelled = true
+        isStopping = isRunning
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
     }
@@ -2746,6 +2762,7 @@ final class QueueViewModel: ObservableObject {
         overrides = overrides.filter { liveIDs.contains($0.key) }
         inspections = inspections.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
+        stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
