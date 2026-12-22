@@ -128,7 +128,7 @@ final class BatchProgressTests: XCTestCase {
                                     "batchProgress must survive the run ending, not vanish with it")
         XCTAssertEqual(progress.fraction, 1.0, accuracy: 0.0001)
 
-        model.clearFinished()
+        model.clearList()
         XCTAssertNil(model.batchProgress, "cleared once the queue that batch touched is emptied")
     }
 

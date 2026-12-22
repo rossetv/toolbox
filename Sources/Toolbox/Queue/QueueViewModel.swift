@@ -1354,13 +1354,13 @@ final class QueueViewModel: ObservableObject {
         jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skippedRows) == .cleanPending }.count
     }
 
-    /// Whether "Clear finished" may run — the one gate `clearFinished()` and the view that offers
-    /// it must agree on (CODE_GUIDELINES.md §8.2), mirroring `canStart`'s shape for its sibling
-    /// action.
-    var canClearFinished: Bool {
-        !isRunning && switchesInFlight.isEmpty
-            && jobs.contains { isFinished($0) || skippedRows.contains($0.id) }
+    /// Whether the list may be emptied: nothing may be at work on its files.
+    var canClearList: Bool {
+        !isRunning && switchesInFlight.isEmpty && !isUpdating() && !jobs.isEmpty
     }
+
+    /// The File menu's name for the same question.
+    var canClearFinished: Bool { canClearList }
 
     /// Accepted at any time, a live run included (spec §6.5's drag-during-run). The race the old
     /// `isRunning` guard closed is gone: names are reserved HERE, one row at a time on this actor,
@@ -1549,26 +1549,21 @@ final class QueueViewModel: ObservableObject {
         queue.remove(job.id)
     }
 
-    func clearFinished() {
-        // `canClearFinished` is the one owner of this precondition (CODE_GUIDELINES.md §8.2): a
-        // recompressing row is `.done` throughout (R8), so `isFinished`/`removeCompleted` cannot
-        // tell it apart from a genuinely finished row, and clearing would discard a runner-up
-        // mid-commit; a mid-switch row (ec61602) similarly still displays and queues as `.done`,
-        // so clearing would discard the parked file `useVersion`/`rerunForSwitch` is mid-copy
-        // into. One coarse guard beats threading an excluded-ids filter through
-        // `ToolQueue.removeCompleted()`, a generic queue primitive with no notion of switches.
-        guard canClearFinished else { return }
-        // No explicit discard loop: the `pruneStaleEstimateState()` sweep is a row's one discard
-        // path, reached the instant the queue republishes. That sweep also RELEASES the cleared rows'
-        // reservations (spec §6.5), so re-adding a same-named file is not pushed onto a suffix by
-        // a ledger entry nothing owns any more.
-        let skipped = skippedRows
+    /// Takes every row off the list at once. Delivered and original files stay where they are.
+    func clearList() {
+        // A row being redone or switched still shows as done in the queue, and removing it would
+        // discard the files that work is using.
+        guard canClearList else { return }
+        // The sweep after the last removal drops each row's parked versions and reserved names.
         isClearing = true
-        queue.removeCompleted()
-        for id in skipped { queue.remove(id) }
+        for job in queue.jobs { queue.remove(job.id) }
         isClearing = false
+        lastRunSeconds = nil
         queueChanged(queue.jobs)
     }
+
+    /// The File menu's name for the same action.
+    func clearFinished() { clearList() }
 
     private func isFinished(_ job: ToolJob) -> Bool {
         switch job.state {

@@ -214,7 +214,7 @@ struct QueueView: View {
             QueueHeaderView(
                 model: model, state: screenState,
                 onAdd: { model.add(FilePicker.choosePDFs()) },
-                onClear: { model.clearFinished() },
+                onClear: { model.clearList() },
                 onChooseFolder: { if let folder = FilePicker.chooseFolder() { model.outputFolder = folder } },
                 onRecentBatches: { activeSheet = .recentBatches },
                 onAbout: { showAbout.wrappedValue = true },

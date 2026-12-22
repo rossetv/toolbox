@@ -1045,7 +1045,7 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.pendingConsents, [third])
 
-        model.clearFinished()
+        model.clearList()
 
         XCTAssertTrue(model.pendingConsents.isEmpty, "⊗ Clear takes the row's consent with it")
     }

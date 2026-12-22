@@ -192,7 +192,7 @@ struct QueueHeaderView: View {
     @ViewBuilder
     private func links(_ list: SettledList) -> some View {
         if list.offersAdd { LinkButton(title: "+ Add", action: onAdd) }
-        if model.canClearFinished { LinkButton(title: "Clear", action: onClear) }
+        if model.canClearList { LinkButton(title: "Clear", action: onClear) }
         ellipsisMenu
     }
 

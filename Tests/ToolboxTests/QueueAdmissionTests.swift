@@ -52,10 +52,40 @@ final class QueueAdmissionTests: XCTestCase {
         let id = try await addOne(env)
         env.model.setSkipped(true, for: id)
 
-        XCTAssertTrue(env.model.canClearFinished, "a skipped row has nothing left to wait for")
-        env.model.clearFinished()
+        XCTAssertTrue(env.model.canClearList, "a skipped row has nothing left to wait for")
+        env.model.clearList()
 
         XCTAssertTrue(env.model.jobs.isEmpty)
+    }
+
+    func testClearEmptiesAListWithFilesStillWaitingAndKeepsEveryFile() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let delivered = try XCTUnwrap(env.model.deliveredURL(for: job))
+        let waiting = try Fixtures.imagePDF()
+        _ = try await addOne(env, waiting)
+
+        XCTAssertEqual(rebuilds(of: env.model) { env.model.clearList() }, 1)
+
+        XCTAssertTrue(env.model.jobs.isEmpty)
+        for url in [env.input, waiting, delivered] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), url.lastPathComponent)
+        }
+    }
+
+    func testClearIsRefusedWhileARunIsOn() async throws {
+        let env = try HeavyEnv()
+        let gate = Gate()
+        env.stub.gate = gate
+        _ = try await addOne(env)
+        env.model.compress()
+
+        XCTAssertFalse(env.model.canClearList)
+        env.model.clearList()
+        XCTAssertEqual(env.model.jobs.count, 1)
+
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
     }
 
     func testRemovingAFinishedRowKeepsItsDeliveredFile() async throws {
@@ -115,7 +145,7 @@ final class QueueAdmissionTests: XCTestCase {
         model.add(absentFiles(40))
         for job in model.jobs { model.setSkipped(true, for: job.id) }
 
-        XCTAssertLessThan(rebuilds(of: model) { model.clearFinished() }, 5)
+        XCTAssertLessThan(rebuilds(of: model) { model.clearList() }, 5)
 
         XCTAssertTrue(model.jobs.isEmpty)
         XCTAssertTrue(model.skippedRows.isEmpty)
@@ -983,7 +1013,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         model.compress()
         try await waitUntil(timeout: 15) { !model.isRunning }
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertNil(model.reservedDelivery(for: id))
 

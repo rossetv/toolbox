@@ -91,7 +91,7 @@ import XCTest
 //                                               own additions live in `QueuePassTests`
 //   testUseVersionIsIgnoredWhileARunIsInFlight .. adapt (body unchanged)
 //   testCompressIsRefusedWhileASwitchIsInFlight . adapt — F4 `canCompress` → `canStart`
-//   testClearFinishedRefusedWhileASwitchIsInFlight ... adapt (body unchanged)
+//   testClearRefusedWhileASwitchIsInFlight ... adapt (body unchanged)
 //   testSwitchFailingAfterRerunLeavesStateCanonical ... adapt (body unchanged)
 //   testRerunSwitchClearsAStaleRecompressErrorOnSuccess ... adapt (body unchanged)
 //   testLaterBatchDoesNotRewriteAFinishedRowsPreset ... adapt (body unchanged) — spec §5 keeps
@@ -777,10 +777,10 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { !model.isRunning }
     }
 
-    /// A mid-switch row still shows/queues as `.done` (ec61602), so `clearFinished()` must refuse
+    /// A mid-switch row still shows/queues as `.done` (ec61602), so `clearList()` must refuse
     /// outright while a switch is in flight — otherwise it would discard the parked file the swap
     /// is mid-copy into.
-    func testClearFinishedRefusedWhileASwitchIsInFlight() async throws {
+    func testClearRefusedWhileASwitchIsInFlight() async throws {
         let env = try HeavyEnv()
         let model = env.model
         try await env.runToDone()
@@ -798,7 +798,7 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
         XCTAssertTrue(model.switchesInFlight.contains(job.id))
 
-        model.clearFinished()
+        model.clearList()
         XCTAssertEqual(model.jobs.count, 1, "the row survives while its switch is in flight")
         XCTAssertNotNil(model.versions(for: job)?.runnerUp,
                          "the parked slot the re-run is regenerating must survive")
@@ -809,8 +809,8 @@ final class QueueViewModelTests: XCTestCase {
         _ = await switching
         try await waitUntil(timeout: 5) { !model.switchesInFlight.contains(job.id) }
 
-        // Now that the switch has landed, clearFinished() must work again.
-        model.clearFinished()
+        // Now that the switch has landed, clearList() must work again.
+        model.clearList()
         XCTAssertTrue(model.jobs.isEmpty)
     }
 
@@ -1001,10 +1001,10 @@ final class QueueViewModelTests: XCTestCase {
         let runnerUpURL = try XCTUnwrap(env.doneHeavyJob(model)?.alternateURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: runnerUpURL.path))
 
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertFalse(FileManager.default.fileExists(atPath: runnerUpURL.path),
-                       "clearFinished must discard runner-ups")
+                       "clearing must discard runner-ups")
     }
 
     /// Cancelling the batch reclaims a second version written by a job that then delivered nothing.
@@ -2378,7 +2378,7 @@ final class QueueViewModelTests: XCTestCase {
         let previous = try XCTUnwrap(model.versions(for: try XCTUnwrap(model.jobs.first))?.previous?.url)
         XCTAssertTrue(FileManager.default.fileExists(atPath: previous.path))
 
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path),
                        "the parked previous version must go with the row")
