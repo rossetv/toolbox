@@ -308,8 +308,11 @@ private struct PinnedHeading: View {
 struct QueueRowsView: View {
     @ObservedObject var model: QueueViewModel
     let state: QueueScreenState
-    /// Answers a finished scan's question. Without it a row does not ask.
+    /// Answers a finished scan's question. Without it, or `onCompare`, a row does not ask.
     var onChoose: ((ToolJob.ID) -> Void)? = nil
+    /// Opens a finished file's versions side by side, from its versions button and its question.
+    /// Without it the button opens the versions popover.
+    var onCompare: ((ToolJob.ID) -> Void)? = nil
     /// Told as the list leaves or reaches its top.
     var onAtTop: (Bool) -> Void = { _ in }
 
@@ -471,14 +474,14 @@ struct QueueRowsView: View {
     @ViewBuilder
     private func row(for job: ToolJob, isWide: Bool) -> some View {
         let isGone = missing[job.id].map { $0 == Self.urlToOpen(for: job, model: model) } ?? false
-        let described = Self.describe(job: job, model: model, state: state, onChoose: onChoose)
+        let described = Self.describe(job: job, model: model, state: state, onChoose: onCompare ?? onChoose)
         let base = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
         let descriptor = Self.overlaidForVersionChoice(base, isChoosing: versionsJobID == job.id)
         let open: (() -> Void)? = descriptor.canOpen
             ? { use(job) { NSWorkspace.shared.open($0) } } : nil
         let settings: (() -> Void)? = descriptor.canConfigure ? { perFileJobID = job.id } : nil
         let versions: (() -> Void)? = descriptor.capsuleTitle != nil && descriptor.versionsOffReason == nil
-            ? { versionsJobID = job.id } : nil
+            ? { if let onCompare { onCompare(job.id) } else { versionsJobID = job.id } } : nil
         let remove: (() -> Void)? = descriptor.canRemove ? { model.remove(job) } : nil
         let hasResult = if case .done = job.state { true } else { false }
         let delivered = model.deliveredURL(for: job)
@@ -1123,11 +1126,11 @@ struct QueueRowsView: View {
         }
     }
 
-    /// The versions capsule renders only when there is another version to choose.
+    /// The versions button renders only when there is another version to choose.
     private static func capsuleTitle(_ row: RowVersions?) -> String? {
         guard let row, row.count > 1,
               row.runnerUp != nil || row.previous != nil || row.leftAnEditedFile else { return nil }
-        return row.capsuleTitle
+        return row.nameInUse
     }
 
     // MARK: failed (run-time terminal failure)

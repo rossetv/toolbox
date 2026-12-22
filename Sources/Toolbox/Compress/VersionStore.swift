@@ -126,13 +126,8 @@ struct RowVersions: Equatable {
 
     var count: Int { cards.count }
 
-    /// The capsule's label — the number of rows the popover lists (handoff screens 06/07).
-    ///
-    /// The capsule RENDERS only when a parked version exists (`runnerUp != nil || previous != nil`),
-    /// never on `cards.count`: the always-present Original reference row puts every delivered row at
-    /// two or more cards, while the renders show no capsule at all on a plain compressed row. Under
-    /// that gate the count is always at least two, so there is no singular form to write.
-    var capsuleTitle: String { "\(cards.count) versions" }
+    /// What the file in use is called, on the button that offers the others.
+    var nameInUse: String { shipped.map(name(of:)) ?? "Original" }
 }
 
 /// Cheap facts that change when a file is edited or replaced.

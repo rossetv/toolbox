@@ -546,7 +546,7 @@ final class QueueViewModelTests: XCTestCase {
     }
 
     /// The honest-label invariant the superseded `testCapsuleTitleFlipsOnSwitch` used to carry now
-    /// lives on the popover's rows: the capsule only counts them, so a switch must flip the SHIPPED
+    /// lives on the popover's rows and the button's name, so a switch must flip the SHIPPED
     /// card's variant — the vocabulary `VersionsPopoverContent` renders per row.
     func testShippedCardFlipsOnSwitch() async throws {
         let env = try HeavyEnv()
@@ -557,9 +557,9 @@ final class QueueViewModelTests: XCTestCase {
         var versions = try XCTUnwrap(model.versions(for: job))
         XCTAssertEqual(versions.cards.first?.key, .shipped)
         XCTAssertEqual(versions.cards.first?.version.variant, .mrc)
-        // Three from F5a on: the batch's commit records the untouched input, so the popover's
-        // always-present Original reference row joins the pair (spec §6.4).
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        // The pair, and the untouched original the batch's commit records.
+        XCTAssertEqual(versions.count, 3)
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
 
         await model.useVersion(.runnerUp, for: job)
         job = try XCTUnwrap(env.doneHeavyJob(model))
@@ -569,14 +569,15 @@ final class QueueViewModelTests: XCTestCase {
         // The runner-up card BY KEY, not `cards.last`: the reference row is appended last now.
         XCTAssertEqual(versions.cards.first(where: { $0.key == .runnerUp })?.version.variant, .mrc,
                        "and the heavy version is now the parked one")
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        XCTAssertEqual(versions.count, 3)
+        XCTAssertEqual(versions.nameInUse, "Real paper")
 
         await model.useVersion(.runnerUp, for: job)
         job = try XCTUnwrap(env.doneHeavyJob(model))
         versions = try XCTUnwrap(model.versions(for: job))
         XCTAssertEqual(versions.cards.first?.version.variant, .mrc,
                        "switching back restores the heavy version to the shipped card")
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
     }
 
     /// When the runner-up is the untouched original (R6/R7 field fix), the popover must surface it
@@ -592,7 +593,8 @@ final class QueueViewModelTests: XCTestCase {
         let parked = try XCTUnwrap(versions.cards.first { $0.key == .runnerUp })
         XCTAssertEqual(parked.version.variant, .original,
                        "the parked file IS the input, and the card must say so")
-        XCTAssertEqual(versions.capsuleTitle, "2 versions")
+        XCTAssertEqual(versions.count, 2)
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
 
         await model.useVersion(.runnerUp, for: job)
         let switchedJob = try XCTUnwrap(env.doneHeavyJob(model))
@@ -2171,7 +2173,7 @@ final class QueueViewModelTests: XCTestCase {
         // The cap is four ROWS, not four slots: two parked versions, the file in use, and the
         // untouched original referenced in place (spec §5's ruling; the popover lists exactly this).
         XCTAssertEqual(row.cards.map(\.key), [.shipped, .runnerUp, .previous, .originalReference])
-        XCTAssertEqual(row.capsuleTitle, "4 versions")
+        XCTAssertEqual(row.count, 4)
 
         // Every named version is really on disk — a card advertising a switch to a file that is not
         // there is the mislabel R12 forbids.
@@ -2414,7 +2416,7 @@ final class QueueViewModelTests: XCTestCase {
         // it holds a `previous`, and a row with no parked version draws none however many cards
         // the popover would list.
         XCTAssertEqual(row.count, 3, "current + previous + the original still draws the capsule")
-        XCTAssertEqual(row.capsuleTitle, "3 versions")
+        XCTAssertEqual(row.nameInUse, "Real paper", "plain beside the sharp text kept from before")
     }
 
     // MARK: the armed banner's arithmetic (R4)

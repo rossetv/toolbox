@@ -79,10 +79,10 @@ final class QueueRowSpeechTests: XCTestCase {
                        "Working, 90 percent, 1 second left")
     }
 
-    func testARowSaysHowManyVersionsItHas() {
-        let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "3 versions")
+    func testARowSaysWhichVersionIsInUse() {
+        let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "Sharp text")
         XCTAssertEqual(QueueRowsView.speech(for: row, hasResult: true).value,
-                       "1 megabyte, Needs attention, 3 versions")
+                       "1 megabyte, Needs attention, Sharp text")
     }
 
     func testRowsWithoutAMarkSayTheirOwnState() {

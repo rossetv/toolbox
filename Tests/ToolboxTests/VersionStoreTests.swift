@@ -132,7 +132,7 @@ final class VersionStoreTests: XCTestCase {
 
     /// The capsule's label counts the popover's rows (handoff screens 06/07) — it no longer names a
     /// variant, so a switch cannot make it stale.
-    func testCapsuleTitleCountsEveryCard() throws {
+    func testTheVersionsButtonNamesTheVersionInUse() throws {
         let (store, _, root) = try makeStore()
         let id = UUID()
         let shipped = try file(root, "out.pdf", bytes: 100)
@@ -144,15 +144,15 @@ final class VersionStoreTests: XCTestCase {
                                                        preset: .balanced, variant: .plain),
                                  previous: nil),
                      for: id)
-        XCTAssertEqual(store.versions(for: id)?.capsuleTitle, "2 versions")
+        XCTAssertEqual(store.versions(for: id)?.nameInUse, "Sharp text")
 
         store.swapShipped(with: .runnerUp, for: id)
-        XCTAssertEqual(store.versions(for: id)?.capsuleTitle, "2 versions",
+        XCTAssertEqual(store.versions(for: id)?.nameInUse, "Real paper")
+        XCTAssertEqual(store.versions(for: id)?.count, 2,
                        "a switch moves descriptions between rows; it never adds or removes one")
 
         store.setSlot(.previous, to: FileVersion(url: try file(root, "p.pdf", bytes: 5), bytes: 5,
                                                  preset: .maximumQuality, variant: .plain), for: id)
-        XCTAssertEqual(store.versions(for: id)?.capsuleTitle, "3 versions")
         XCTAssertEqual(store.versions(for: id)?.count, 3)
     }
 
@@ -250,7 +250,7 @@ final class VersionStoreTests: XCTestCase {
 
         let row = try XCTUnwrap(store.versions(for: id))
         XCTAssertEqual(row.cards.map(\.key), [.shipped, .runnerUp, .previous])
-        XCTAssertEqual(row.capsuleTitle, "3 versions")
+        XCTAssertEqual(row.nameInUse, "Sharp text")
     }
 
     /// After a switch to the original, the shipped file IS the input — the reference row would be
@@ -272,7 +272,7 @@ final class VersionStoreTests: XCTestCase {
 
         let row = try XCTUnwrap(store.versions(for: id))
         XCTAssertEqual(row.cards.map(\.key), [.shipped, .previous])
-        XCTAssertEqual(row.capsuleTitle, "2 versions")
+        XCTAssertEqual(row.nameInUse, "Original")
     }
 
     /// Both parked slots occupied (a consent-retained loser plus a recompress park) is the widest
@@ -297,7 +297,7 @@ final class VersionStoreTests: XCTestCase {
         let row = try XCTUnwrap(store.versions(for: id))
         XCTAssertEqual(row.cards.map(\.key),
                        [.shipped, .runnerUp, .previous, .originalReference])
-        XCTAssertEqual(row.capsuleTitle, "4 versions")
+        XCTAssertEqual(row.count, 4)
     }
 
     /// An empty `searchableByCard` is the honest state of a row whose OCR leg never ran: no mutator

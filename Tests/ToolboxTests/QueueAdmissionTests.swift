@@ -318,7 +318,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         let now = try XCTUnwrap(env.model.jobs.first)
         let row = QueueRowsView.describe(job: now, model: env.model, state: .finished)
-        XCTAssertEqual(row.capsuleTitle, "2 versions")
+        XCTAssertEqual(row.capsuleTitle, "Balanced")
     }
 
     func testSwitchingToTheOriginalLeavesAnEditedFile() async throws {
