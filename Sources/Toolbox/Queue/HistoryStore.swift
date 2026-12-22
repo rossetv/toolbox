@@ -49,6 +49,13 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// one file — see `QueueViewModel`'s recording site.
     var cancelled: Bool
 
+    /// The note without "cancelled", which a line that already says "stopped" must not repeat.
+    var noteBesideStopped: String? {
+        guard cancelled, let failureNote else { return failureNote }
+        let rest = failureNote.components(separatedBy: ", ").filter { $0 != "cancelled" }
+        return rest.isEmpty ? nil : rest.joined(separator: ", ")
+    }
+
     /// "N of M files in <folder>" when the batch delivered fewer files than it set out to
     /// (screens 01/11); plain "M files in <folder>" otherwise. Shared by the empty-state strip
     /// and the Recent-batches sheet — the same line, computed once.

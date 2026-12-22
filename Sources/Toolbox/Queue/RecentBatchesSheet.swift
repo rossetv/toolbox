@@ -76,7 +76,7 @@ struct RecentBatchesSheet: View {
             parts.append("OCR only")
         }
         if batch.cancelled { parts.append("stopped") }
-        if let note = batch.failureNote {
+        if let note = batch.noteBesideStopped {
             parts.append(note)
         } else if batch.problem {
             parts.append("some files needed attention")

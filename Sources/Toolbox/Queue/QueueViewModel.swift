@@ -832,9 +832,8 @@ final class QueueViewModel: ObservableObject {
         // Nothing of a stopped run is left to do.
         if old.unread, batch.cancelled, !cutShortEntries.contains(batch.id),
            !rows.contains(where: \.unread) {
+            batch.failureNote = batch.noteBesideStopped
             batch.cancelled = false
-            let rest = batch.failureNote?.components(separatedBy: ", ").filter { $0 != "cancelled" }
-            batch.failureNote = rest.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
         }
         history.amend(batch, lifetimeChange: new.credited - old.credited)
     }

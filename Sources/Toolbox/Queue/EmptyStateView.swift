@@ -111,7 +111,7 @@ struct EmptyStateView: View {
             parts.append("OCR only")
         }
         if batch.cancelled { parts.append("stopped") }
-        let note = batch.failureNote ?? (batch.problem ? "needs attention" : nil)
+        let note = batch.noteBesideStopped ?? (batch.problem ? "needs attention" : nil)
         if batch.savedBytes > 0 {
             parts.append("\(QueueByteFormat.string(batch.savedBytes)) smaller")
         } else if note == nil, !batch.cancelled {

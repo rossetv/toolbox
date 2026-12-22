@@ -131,6 +131,16 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertTrue(RecentBatchesSheet.subtitle(for: stopped).contains("stopped"))
     }
 
+    func testAStoppedRunSaysItStoppedOnlyOnce() {
+        let stopped = batch(cancelled: true, note: "cancelled, 2 not started")
+
+        for subtitle in [EmptyStateView.subtitle(for: stopped), RecentBatchesSheet.subtitle(for: stopped)] {
+            XCTAssertTrue(subtitle.contains("stopped"), subtitle)
+            XCTAssertFalse(subtitle.contains("cancelled"), subtitle)
+            XCTAssertTrue(subtitle.contains("2 not started"), subtitle)
+        }
+    }
+
     func testTheHistoryStripKeepsTheSavingBesideAProblem() {
         let subtitle = EmptyStateView.subtitle(for: batch(cancelled: false, note: "one was password-locked"))
 
