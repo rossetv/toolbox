@@ -128,7 +128,8 @@ struct PDFService {
     /// fully blank). So the canvas is sized from the *displayed* dimensions. Because the raster is
     /// already upright, every consumer that embeds it (the MRC/bilevel composers) must emit
     /// `/Rotate 0` and a MediaBox at these displayed dimensions — re-stamping the source `/Rotate`
-    /// would turn the page a second time.
+    /// would turn the page a second time. `draw` also moves the box's own origin to 0,0, so nothing here
+    /// may: subtracting it again pushes the page off the canvas.
     func render(_ page: PDFPage, maxDimension: CGFloat) throws -> CGImage {
         let bounds = page.bounds(for: .mediaBox)
         let rotation = ((page.rotation % 360) + 360) % 360
@@ -154,7 +155,6 @@ struct PDFService {
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.saveGState()
         ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
         page.draw(with: .mediaBox, to: ctx)
         ctx.restoreGState()
         guard let image = ctx.makeImage() else { throw PDFServiceError.renderFailed }
