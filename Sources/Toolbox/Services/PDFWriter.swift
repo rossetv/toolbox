@@ -189,14 +189,14 @@ struct PDFWriter {
     where C.Element == UInt8, C.Index == Int {
 
         let index = try indexObjects(bytes)
-        let root = try findRoot(bytes, objects: index)
+        let root = try findRoot(bytes)
         let pageObjs = try orderedPageObjects(bytes, objects: index, root: root)
 
         // Allocate above every object number the file could already be using — including any
         // the scan failed to reach, which the trailer's `/Size` still accounts for. Allocating
         // into a number that already exists would make the appended xref silently replace a
         // live object.
-        var maxObj = max(index.highestObjectNumber, (trailerSize(bytes, objects: index) ?? 1) - 1)
+        var maxObj = max(index.highestObjectNumber, (try trailerSize(bytes) ?? 1) - 1)
         // Every object number reaching this point came through `PDFSyntax.parseInt`, which
         // refuses anything above `maxPlausibleInteger`; the check makes the invariant explicit
         // so `allocate()` can never trap on overflow.
@@ -1112,75 +1112,55 @@ struct PDFWriter {
 
     // MARK: - Document structure
 
-    /// The `/Root` reference: from the last classic `trailer`, else the latest `/Type /XRef`
-    /// stream dict, else a scan for `/Type /Catalog`.
-    static func findRoot<C: RandomAccessCollection>(
-        _ b: C, objects: ObjectIndex) throws -> (num: Int, gen: Int)
+    /// The `/Root` reference of the newest revision. A file that does not say where that is gets
+    /// refused: any other catalog in it may be an old one, or part of an attached file.
+    static func findRoot<C: RandomAccessCollection>(_ b: C) throws -> (num: Int, gen: Int)
     where C.Element == UInt8, C.Index == Int {
-        if let dictAt = lastTrailerDict(b), let ref = PDFSyntax.dictRef(of: "Root", in: b, dictAt: dictAt) {
-            return ref
+        guard let ref = PDFSyntax.dictRef(of: "Root", in: b, dictAt: try newestTrailer(b)) else {
+            throw PDFWriterError.malformedPDF
         }
-        // XRef-stream file: the object carrying /Type /XRef holds /Root.
-        if let xref = latestObject(b, objects: objects, ofType: "XRef"),
-           let ref = PDFSyntax.dictRef(of: "Root", in: xref.dict, dictAt: 0) {
-            return ref
-        }
-        // Last resort: the catalog object itself, which may be packed in an object stream.
-        if let catalog = latestObject(b, objects: objects, ofType: "Catalog") {
-            return (catalog.num, catalog.gen)
-        }
-        // Sorted, not dictionary order: with two packed catalogs — an object-stream file that has
-        // been incrementally updated — hash order would pick a different `/Root` per process
-        // launch, and the appended trailer could point at the stale catalog.
-        if let num = objects.packed.keys.sorted().first(where: {
-            guard let entry = objects.packed[$0] else { return false }
-            return PDFSyntax.dictName(of: "Type", in: entry.bytes, dictAt: 0) == "Catalog"
-        }) {
-            return (num, 0)
-        }
-        throw PDFWriterError.malformedPDF
+        return ref
     }
 
-    /// `/Size` from the last classic trailer, else from the latest `/Type /XRef` stream dict.
-    static func trailerSize<C: RandomAccessCollection>(
-        _ b: C, objects: ObjectIndex) -> Int?
+    /// Byte offset of the `<<` opening the newest trailer: found as a reader finds it, from the
+    /// final `startxref`, so that nothing inside a stream is taken for it. It follows the `xref`
+    /// table there (a hybrid file's too), or is the cross-reference stream's own dictionary.
+    private static func newestTrailer<C: RandomAccessCollection>(_ b: C) throws -> Int
     where C.Element == UInt8, C.Index == Int {
-        if let dictAt = lastTrailerDict(b), let size = PDFSyntax.dictInt(of: "Size", in: b, dictAt: dictAt) {
-            return size
-        }
-        guard let xref = latestObject(b, objects: objects, ofType: "XRef") else { return nil }
-        return PDFSyntax.dictInt(of: "Size", in: xref.dict, dictAt: 0)
-    }
-
-    /// Byte offset of the `<<` opening the file's last `trailer` dictionary.
-    private static func lastTrailerDict<C: RandomAccessCollection>(_ b: C) -> Int?
-    where C.Element == UInt8, C.Index == Int {
-        let kw = Array("trailer".utf8)
-        var i = b.endIndex - kw.count
-        while i >= b.startIndex {
-            if b[i] == 0x74, PDFSyntax.isKeyword(b, at: i, kw) {
-                let d = PDFSyntax.skipSpace(b, from: i + kw.count)
-                if d + 1 < b.endIndex, b[d] == 0x3C, b[d + 1] == 0x3C { return d }
-                return nil
+        let offset = try lastStartxref(b)
+        guard offset >= b.startIndex, offset < b.endIndex else { throw PDFWriterError.malformedPDF }
+        var i = PDFSyntax.skipSpace(b, from: offset)
+        let isTable = PDFSyntax.isKeyword(b, at: i, Array("xref".utf8))
+        if isTable {
+            i += 4
+            // Nothing but numbers and the letters n and f comes before the word `trailer`.
+            while true {
+                guard let token = PDFSyntax.readToken(b, from: i) else { throw PDFWriterError.malformedPDF }
+                i = token.end
+                if token.bytes == Array("trailer".utf8) { break }
+                guard PDFSyntax.parseInt(token.bytes) != nil || token.bytes == [0x6E]
+                        || token.bytes == [0x66] else { throw PDFWriterError.malformedPDF }
             }
-            i -= 1
+        } else {
+            guard let num = PDFSyntax.readToken(b, from: i), PDFSyntax.parseInt(num.bytes) != nil,
+                  let gen = PDFSyntax.readToken(b, from: num.end), PDFSyntax.parseInt(gen.bytes) != nil,
+                  let keyword = PDFSyntax.readToken(b, from: gen.end), keyword.bytes == objKW else {
+                throw PDFWriterError.malformedPDF
+            }
+            i = keyword.end
         }
-        return nil
+        let dictAt = PDFSyntax.skipSpace(b, from: i)
+        guard dictAt + 1 < b.endIndex, b[dictAt] == 0x3C, b[dictAt + 1] == 0x3C,
+              isTable || PDFSyntax.dictName(of: "Type", in: b, dictAt: dictAt) == "XRef" else {
+            throw PDFWriterError.malformedPDF
+        }
+        return dictAt
     }
 
-    /// The latest-defined object whose dictionary declares `/Type /<type>`.
-    private static func latestObject<C: RandomAccessCollection>(
-        _ b: C, objects: ObjectIndex, ofType type: String) -> (num: Int, gen: Int, dict: [UInt8])?
+    /// `/Size` from the newest trailer.
+    static func trailerSize<C: RandomAccessCollection>(_ b: C) throws -> Int?
     where C.Element == UInt8, C.Index == Int {
-        var best: (num: Int, gen: Int, dict: [UInt8])?
-        var bestOffset = -1
-        for (num, info) in objects.topLevel where info.headerStart > bestOffset {
-            guard let obj = objectDict(b, objects: objects, objNum: num),
-                  PDFSyntax.dictName(of: "Type", in: obj.bytes, dictAt: 0) == type else { continue }
-            best = (num, obj.gen, obj.bytes)
-            bestOffset = info.headerStart
-        }
-        return best
+        PDFSyntax.dictInt(of: "Size", in: b, dictAt: try newestTrailer(b))
     }
 
     /// Ordered leaf page object numbers, walking `/Root → /Pages → /Kids`.

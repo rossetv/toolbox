@@ -449,7 +449,7 @@ final class PDFWriterTests: XCTestCase {
         let index = PDFWriter.ObjectIndex(topLevel: topLevel,
                                           packed: PDFWriter.indexObjectStreams(bytes, topLevel: topLevel))
 
-        let root = try PDFWriter.findRoot(bytes, objects: index)
+        let root = try PDFWriter.findRoot(bytes)
         XCTAssertEqual(root.num, 1)
         XCTAssertEqual(try PDFWriter.orderedPageObjects(bytes, objects: index, root: root), [3])
 

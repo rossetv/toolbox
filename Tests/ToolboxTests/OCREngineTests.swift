@@ -489,6 +489,75 @@ extension OCREngineTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
     }
 
+    // MARK: files updated after they were written
+
+    /// An attached PDF, stored uncompressed, holds words that look like the file's own structure.
+    func testTextAddedToAnUpdatedFileKeepsItsNewestCatalogAndAttachment() throws {
+        var pdf = RevisedPDF()
+        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1, asStream: 4)
+        let attached = "%PDF-1.4\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
+        pdf.add([(6, "<< /Type /Catalog /Pages 7 0 R /Names << /EmbeddedFiles "
+                  + "<< /Names [(a.pdf) 9 0 R] >> >> >>"),
+                 (7, "<< /Type /Pages /Kids [8 0 R] /Count 1 >>"),
+                 (8, "<< /Type /Page /Parent 7 0 R /MediaBox [0 0 400 400] >>"),
+                 (9, "<< /Type /Filespec /F (a.pdf) /EF << /F 10 0 R >> >>"),
+                 (10, "<< /Length \(attached.utf8.count) >>\nstream\n\(attached)\nendstream")],
+                root: 6, asStream: 11)
+
+        let output = try addText(to: pdf.data)
+
+        let document = try XCTUnwrap(PDFDocument(url: output))
+        let page = try XCTUnwrap(document.page(at: 0))
+        XCTAssertEqual(page.bounds(for: .mediaBox).width, 400)
+        XCTAssertTrue(page.string?.contains("Invoice") == true)
+        XCTAssertEqual(document.attachedFileCount, 1)
+    }
+
+    /// The page's later, unlisted copy has no note. A reader follows the table to the one that does.
+    func testAResultThatLosesAnAttachmentNoteIsRefused() throws {
+        var pdf = RevisedPDF()
+        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>"),
+                 (4, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS 5 0 R >>"),
+                 (5, "<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>"),
+                 (6, "<< /Length 4 >>\nstream\nkept\nendstream")], root: 1,
+                unlisted: "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>\nendobj\n")
+
+        XCTAssertThrowsError(try addText(to: pdf.data)) {
+            XCTAssertEqual($0.localizedDescription, OCRError.validationFailed.localizedDescription)
+        }
+    }
+
+    /// Guessing which catalog is current could bring back an old one.
+    func testAFileWhoseStructureCannotBeFollowedIsRefused() throws {
+        var pdf = RevisedPDF()
+        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1)
+        let broken = pdf.data + Data("startxref\n7\n%%EOF\n".utf8)
+
+        XCTAssertThrowsError(try addText(to: broken)) {
+            XCTAssertEqual($0.localizedDescription, PDFWriterError.malformedPDF.localizedDescription)
+        }
+    }
+
+    private func addText(to data: Data) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("updated.pdf")
+        let output = folder.appendingPathComponent("searchable.pdf")
+        try data.write(to: file)
+        let run = PositionedText(text: "Invoice", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1))
+        let recognised = RecognisedDocument(pageText: [0: [run]], geometry: [:], pagesRecognised: 1,
+                                            pagesSkipped: 0, pageCount: 1)
+        try OCREngine().append(recognised, to: file, output: output)
+        return output
+    }
+
     // MARK: a text layer the font cannot hold
 
     func testALayerThatWouldBeMostlyQuestionMarksIsLostThoughOneRunSurvives() {
@@ -605,6 +674,48 @@ extension OCREngineTests {
         guard let union else { return nil }
         return CGRect(x: (union.minX - box.minX) / box.width, y: (union.minY - box.minY) / box.height,
                       width: union.width / box.width, height: union.height / box.height)
+    }
+}
+
+/// A PDF written revision by revision, each with its cross-reference section: a table, or with
+/// `asStream` the stream of that object number.
+private struct RevisedPDF {
+    private(set) var data = Data("%PDF-1.7\n".utf8)
+    private var previous: Int?
+
+    mutating func add(_ objects: [(Int, String)], root: Int, asStream number: Int? = nil,
+                      unlisted: String = "") {
+        var offsets: [(Int, Int)] = []
+        for (num, body) in objects {
+            offsets.append((num, data.count))
+            data.append(Data("\(num) 0 obj\n\(body)\nendobj\n".utf8))
+        }
+        data.append(Data(unlisted.utf8))
+        let start = data.count
+        let size = (objects.map(\.0) + [number ?? 0]).max()! + 1
+        let trailer = "/Size \(size) /Root \(root) 0 R" + (previous.map { " /Prev \($0)" } ?? "")
+        if let number {
+            offsets.append((number, start))
+            var rows = Data()
+            for (_, offset) in offsets {
+                rows.append(1)
+                withUnsafeBytes(of: UInt32(offset).bigEndian) { rows.append(contentsOf: $0) }
+                rows.append(contentsOf: [0, 0])
+            }
+            let index = offsets.map { "\($0.0) 1" }.joined(separator: " ")
+            data.append(Data(("\(number) 0 obj\n<< /Type /XRef \(trailer) /W [1 4 2] /Index [\(index)] "
+                              + "/Length \(rows.count) >>\nstream\n").utf8))
+            data.append(rows)
+            data.append(Data("\nendstream\nendobj\n".utf8))
+        } else {
+            var table = "xref\n0 1\n0000000000 65535 f \n"
+            for (num, offset) in offsets {
+                table += "\(num) 1\n" + String(format: "%010d 00000 n \n", offset)
+            }
+            data.append(Data((table + "trailer\n<< \(trailer) >>\n").utf8))
+        }
+        data.append(Data("startxref\n\(start)\n%%EOF\n".utf8))
+        previous = start
     }
 }
 

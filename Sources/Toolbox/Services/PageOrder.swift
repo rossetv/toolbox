@@ -78,6 +78,11 @@ extension PDFDocument {
         fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
     }
 
+    /// How many notes on the pages hold an attached file.
+    var attachmentNoteCount: Int {
+        noteSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
+    }
+
     /// False when an attached file is larger than `keepsAttachedFiles` will compare.
     func canCompareAttachedFiles(largest: Int = largestComparedFile) -> Bool {
         attachedFileDigests(largest: largest) != nil

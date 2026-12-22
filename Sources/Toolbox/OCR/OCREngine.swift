@@ -346,6 +346,13 @@ struct OCREngine {
         guard let outDoc = PDFDocument(url: output), outDoc.pageCount == pageCount else {
             throw OCRError.validationFailed
         }
+        // Unchanged bytes do not prove that the new revision still leads to them: it can name an
+        // older catalog or page. Counted, not unpacked, so the size of an attachment does not matter.
+        guard let inDoc = PDFDocument(url: input),
+              outDoc.attachedFileCount >= inDoc.attachedFileCount,
+              outDoc.attachmentNoteCount >= inDoc.attachmentNoteCount else {
+            throw OCRError.validationFailed
+        }
         // 3. Every page we wrote text into must still render AND yield extractable text: rendering
         //    proves the page object still parses, extraction proves the layer actually landed.
         //    Checking all of them (not a sample) is what makes single-page corruption fail loud.
