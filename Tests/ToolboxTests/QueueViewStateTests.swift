@@ -392,6 +392,28 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(kind, .unchanged)
     }
 
+    // MARK: row sizes
+
+    /// Views ask for a size on every redraw, so it is read once per file; a row pointed at another
+    /// file ("Find it…") is read again, and a file that could not be read is tried again.
+    func testRowSizeIsReadOncePerFileAndAFailedReadIsRetried() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let first = folder.appendingPathComponent("first.pdf")
+        var job = ToolJob(url: first)
+        XCTAssertNil(QueueByteFormat.size(of: job))
+
+        try Data(count: 10).write(to: first)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 10)
+        try Data(count: 20).write(to: first)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 10)
+
+        job.url = folder.appendingPathComponent("second.pdf")
+        try Data(count: 30).write(to: job.url)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 30)
+    }
+
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)
 
     /// noGain compress with OCR `.tooFaint` renders the spec's pinned composite "Already optimised · too faint to read"

@@ -30,8 +30,17 @@ private struct RowPoof: ViewModifier {
 /// Byte formatting shared by the header/rows/footer copy — one place so a figure never reads
 /// differently two lines apart.
 enum QueueByteFormat {
-    static func size(of url: URL) -> Int? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    /// Views ask on every redraw, so each file is read once. The URL is part of the key because
+    /// "Find it…" points a row at another file; a failed read is not remembered.
+    @MainActor private static var sizes: [ToolJob.ID: (url: URL, bytes: Int)] = [:]
+
+    @MainActor static func size(of job: ToolJob) -> Int? {
+        if let known = sizes[job.id], known.url == job.url { return known.bytes }
+        // A fresh URL value: `URL` caches resource values of its own.
+        let url = URL(fileURLWithPath: job.url.path)
+        guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
+        sizes[job.id] = (job.url, bytes)
+        return bytes
     }
 
     static func string(_ bytes: Int) -> String {
@@ -60,19 +69,20 @@ struct QueueRowsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 2) {
+            // Lazy, so a long queue builds and animates only the rows on screen.
+            LazyVStack(spacing: 2) {
                 ForEach(model.jobs) { job in
                     row(for: job)
                         // The handoff lands dropped rows rising into place; a removed row puffs
                         // out (see `RowPoof`) rather than the list snapping shut under the pointer.
                         .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .offset(y: 26)),
+                            insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
                             removal: rowRemoval
                         ))
                 }
                 if state == .ready {
                     dropHint
-                        .transition(.opacity)
+                        .transition(.swapping(reduceMotion: reduceMotion))
                 }
             }
             .padding(.horizontal, Theme.Spacing.large)
@@ -82,16 +92,19 @@ struct QueueRowsView: View {
             // run's own state writes), and animating in the view layer keeps every one of them
             // from having to remember a `withAnimation`. Progress writes don't change the id
             // list, so a running batch doesn't re-trigger this.
-            .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: model.jobs.map(\.id))
+            // Under Reduce Motion the other rows jump, and only once a removed row has faded.
+            .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
+                                    : Theme.Motion.standard,
+                       value: model.jobs.map(\.id))
         }
     }
 
     /// `RowPoof` on its own fast ease-out, deliberately shorter than the standard spring the rows
     /// below close the gap on: measured on a screen recording, the ghost is gone in ~0.24s while
     /// the gap is still closing, so the two read as one gesture instead of a snap. Under Reduce
-    /// Motion it is a plain fade — the row still leaves visibly, with no transform (DESIGN.md §8).
+    /// Motion it is a plain fade: the row still leaves visibly, with no transform (DESIGN.md §8).
     private var rowRemoval: AnyTransition {
-        guard !reduceMotion else { return .opacity }
+        guard !reduceMotion else { return .opacity.animation(.linear(duration: Theme.Motion.hover)) }
         return .modifier(active: RowPoof(progress: 1), identity: RowPoof(progress: 0))
             .animation(.easeOut(duration: Theme.Motion.rowPoof))
     }
@@ -140,7 +153,9 @@ struct QueueRowsView: View {
             versionsPopoverContent: descriptor.capsuleTitle != nil
                 ? { AnyView(VersionsPopoverContent(model: model, jobID: job.id)) } : nil
         ) {
-            trailing(for: job, descriptor: descriptor)
+            AnyView(trailing(for: job, descriptor: descriptor)
+                .id(descriptor.trailing.shape)
+                .transition(.swapping(reduceMotion: reduceMotion)))
         }
         // A row that loses its capsule — a failed switch drops it to `.failed`, a re-run to
         // `.running` — takes its popover with it, so the binding above that clears this never
@@ -227,6 +242,18 @@ struct QueueRowsView: View {
             case problem(primary: RowAction?, link: RowAction?)
             case problemPair(RowAction?, RowAction?)
             case skipped(onUndo: RowAction?)
+
+            /// Which controls the slot holds: a change of these replaces the slot, while a change
+            /// of figures alone updates it in place.
+            var shape: Int {
+                switch self {
+                case .sizeColumn(_, _, let kind, _): return kind == nil ? 0 : 1
+                case .status: return 2
+                case .problem: return 3
+                case .problemPair: return 4
+                case .skipped: return 5
+                }
+            }
 
             static func == (lhs: Trailing, rhs: Trailing) -> Bool {
                 switch (lhs, rhs) {
@@ -357,7 +384,7 @@ struct QueueRowsView: View {
         if state == .working {
             // Not yet started while siblings run (screen 05's "Next" queued row).
             let current = job.estimate.map { QueueByteFormat.string($0.predictedBytes) }
-                ?? QueueByteFormat.size(of: job.url).map(QueueByteFormat.string) ?? ""
+                ?? QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? ""
             return RowDescriptor(meta: "Next", trailing: .status(text: current, kind: .queued), canOpen: true)
         }
         // Per-file override (spec §7, DESIGN.md §9 04c): an overridden row's meta gets the
@@ -368,13 +395,13 @@ struct QueueRowsView: View {
         guard model.effectiveVerbs(for: job.id).compress else {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
-            let sizeText = QueueByteFormat.size(of: job.url).map(QueueByteFormat.string) ?? "—"
+            let sizeText = QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? "—"
             return RowDescriptor(meta: meta, metaAccent: metaAccent,
                                   trailing: .sizeColumn(current: sizeText, target: sizeText, sameSize: true),
                                   canOpen: true, canConfigure: true, canRemove: true,
                                   isOverridden: isOverridden)
         }
-        guard let estimate = job.estimate, let inputBytes = QueueByteFormat.size(of: job.url) else {
+        guard let estimate = job.estimate, let inputBytes = QueueByteFormat.size(of: job) else {
             return RowDescriptor(meta: meta, metaAccent: metaAccent,
                                   trailing: .sizeColumn(current: "—", target: "—"),
                                   canOpen: true, canConfigure: true, canRemove: true,

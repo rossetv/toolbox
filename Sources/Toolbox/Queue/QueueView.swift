@@ -70,23 +70,28 @@ struct QueueView: View {
                     model.add(FilePicker.choosePDFs())
                 }
                 // The window becoming (or ceasing to be) a queue is the biggest change it makes:
-                // the two sides cross-fade and settle a few points rather than cutting.
-                .transition(.opacity.combined(with: .offset(y: 10)))
+                // the new side settles a few points rather than cutting.
+                .transition(.swapping(.opacity.combined(with: .offset(y: 10)), reduceMotion: reduceMotion))
             } else {
                 queueScreen
-                    .transition(.opacity.combined(with: .offset(y: -10)))
+                    .transition(.swapping(.opacity.combined(with: .offset(y: -10)), reduceMotion: reduceMotion))
             }
         }
+        // A string that changes in place cuts; the default cross-fade draws old and new together.
+        .contentTransition(.identity)
         // Scopes one spring to everything the screen change touches — the empty↔queue swap above,
         // and the header/footer swapping their own copy and controls underneath. Deliberately NOT
-        // `.id(screenState)`: that would give the same cross-fade by tearing the subtree down and
+        // `.id(screenState)`: that would also swap the sides, but by tearing the subtree down and
         // rebuilding it, throwing away every `@State` behind it — each row's rendered thumbnail,
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
         // way from ready to working.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: screenState)
         .background(Theme.Colors.surface)
         .overlay {
-            if isTargeted { DragOverlayView(fileCount: draggedCount) }
+            ZStack {
+                if isTargeted { DragOverlayView(fileCount: draggedCount).transition(.opacity) }
+            }
+            .animation(.easeOut(duration: Theme.Motion.hover), value: isTargeted)
         }
         .onDrop(of: [.fileURL], delegate: QueueDropDelegate(
             isTargeted: $isTargeted, draggedCount: $draggedCount,
@@ -296,6 +301,17 @@ struct QueueView: View {
     /// alike — the handoff's own rows dim carries no transition either.
     static func rowsDimOpacity(qualityOpen: Bool, ocrOpen: Bool) -> Double {
         (qualityOpen || ocrOpen) ? 0.4 : 1.0
+    }
+}
+
+extension AnyTransition {
+    /// For content that replaces other content in the same place: the outgoing side fades out
+    /// before the incoming one starts, so two texts are never readable on top of each other.
+    static func swapping(_ entrance: AnyTransition = .opacity, reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .identity }
+        let exit = 0.08
+        return .asymmetric(insertion: entrance.animation(Theme.Motion.standard.delay(exit)),
+                           removal: .opacity.animation(.easeOut(duration: exit)))
     }
 }
 

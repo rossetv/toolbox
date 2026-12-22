@@ -35,10 +35,10 @@ struct QueueHeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             // "3 files" → "Working on 3 files" → "32.6 MB lighter" is a different title row each
-            // time, not edited copy: each settles down from a little above as the last fades, the
-            // handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
+            // time, not edited copy: each settles down from a little above once the last has gone,
+            // the handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
             titleRow
-                .transition(.opacity.combined(with: .offset(y: -8)))
+                .transition(.swapping(.opacity.combined(with: .offset(y: -8)), reduceMotion: reduceMotion))
             if state == .ready {
                 HStack(spacing: 8) {
                     VerbChip(title: "Compress", suffix: model.compressOn ? model.preset.title : nil,
@@ -60,13 +60,14 @@ struct QueueHeaderView: View {
                     Spacer(minLength: Theme.Spacing.small)
                     saveDestinationMenu
                 }
-                .transition(.opacity.combined(with: .offset(y: -6)))
+                .transition(.swapping(.opacity.combined(with: .offset(y: -6)), reduceMotion: reduceMotion))
             }
             if state == .working, let progress = model.batchProgress {
                 CapsuleProgressBar(fraction: progress.fraction)
                     // The bar takes the chips' place as Start is pressed: it grows out of the
                     // hairline rather than appearing at full height.
-                    .transition(.opacity.combined(with: .scale(scale: 0.4, anchor: .leading)))
+                    .transition(.swapping(.opacity.combined(with: .scale(scale: 0.4, anchor: .leading)),
+                                          reduceMotion: reduceMotion))
             }
         }
         .padding(.horizontal, Theme.Spacing.large)
@@ -108,7 +109,7 @@ struct QueueHeaderView: View {
     /// (Add More on a finished batch, spec §7) already ran and contributes nothing to a figure
     /// meant to describe what Start is about to do.
     private var totalInputBytes: Int {
-        model.pendingJobs.compactMap { QueueByteFormat.size(of: $0.url) }.reduce(0, +)
+        model.pendingJobs.compactMap { QueueByteFormat.size(of: $0) }.reduce(0, +)
     }
 
     private var ocrLanguageDisplay: String {
