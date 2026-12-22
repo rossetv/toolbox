@@ -80,31 +80,48 @@ extension PDFDocument {
 
     /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
     /// document byte for byte. Ghostscript can cut one short and still report success.
-    func keepsAttachedFiles(of source: PDFDocument) -> Bool {
-        guard attachedFileCount >= source.attachedFileCount else { return false }
-        let expected = source.attachedFileDigests
-        return expected.isEmpty || expected.isSubset(of: attachedFileDigests)
+    ///
+    /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
+    ///   bytes than this counts as not kept.
+    func keepsAttachedFiles(of source: PDFDocument, largest: Int = 200_000_000) -> Bool {
+        guard attachedFileCount >= source.attachedFileCount,
+              let expected = source.attachedFileDigests(largest: largest) else { return false }
+        return expected.isEmpty
+            || attachedFileDigests(largest: largest).map(expected.isSubset) == true
     }
 
-    /// One digest for each different attached file, read one at a time as they can be large.
-    private var attachedFileDigests: Set<Data> {
+    /// One digest for each different attached file, read one at a time as they can be large. Nil
+    /// when one is larger than `largest`.
+    private func attachedFileDigests(largest: Int) -> Set<Data>? {
         var digests: Set<Data> = []
         var seen: Set<CGPDFStreamRef> = []
         for stream in (fileSpecifications + noteSpecifications).flatMap(Self.fileStreams)
         where seen.insert(stream).inserted {
-            autoreleasepool {
+            let small = autoreleasepool { () -> Bool in
+                // The size the file states, where it does, saves unpacking one that is too large.
+                let dictionary = CGPDFStreamGetDictionary(stream)
+                var parameters: CGPDFDictionaryRef?
+                var stated: CGPDFInteger = 0
+                if let dictionary, CGPDFDictionaryGetDictionary(dictionary, "Params", &parameters),
+                   let parameters, CGPDFDictionaryGetInteger(parameters, "Size", &stated),
+                   stated > largest {
+                    return false
+                }
                 var format = CGPDFDataFormat.raw
                 if let data = CGPDFStreamCopyData(stream, &format) {
+                    guard CFDataGetLength(data) <= largest else { return false }
                     digests.insert(Data(SHA256.hash(data: data as Data)))
                 } else {
                     // Core Graphics cannot decode it, so only its stored length can be compared.
                     var length: CGPDFInteger = 0
-                    if let dictionary = CGPDFStreamGetDictionary(stream) {
+                    if let dictionary {
                         CGPDFDictionaryGetInteger(dictionary, "Length", &length)
                     }
                     digests.insert(Data("undecoded \(length)".utf8))
                 }
+                return true
             }
+            guard small else { return nil }
         }
         return digests
     }

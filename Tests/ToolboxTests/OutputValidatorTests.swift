@@ -95,6 +95,27 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }
 
+    func testAnAttachedFileTooLargeToCompareIsNotCountedAsKept() throws {
+        let page = try Fixtures.bornDigitalPDF(pages: 1)
+        let file = try Fixtures.attaching(String(repeating: "x", count: 1000), to: page)
+        let document = try XCTUnwrap(PDFDocument(url: file))
+        XCTAssertTrue(document.keepsAttachedFiles(of: document, largest: 1000))
+        XCTAssertFalse(document.keepsAttachedFiles(of: document, largest: 999))
+    }
+
+    /// The stated size is read before anything is unpacked.
+    func testAnAttachedFileThatSaysItIsHugeIsRefused() throws {
+        let file = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles "
+                               + "<< /Names [(a.txt) 4 0 R] >> >> >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+            Fixtures.rawObject(4, "<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>"),
+            Fixtures.rawStream(5, body: Data("small".utf8), extraKeys: "/Params << /Size 900000000 >>"),
+        ], root: 1, name: "huge.pdf")
+        XCTAssertFalse(try validator.validate(input: file, output: file))
+    }
+
     func testPageCountMismatchFails() throws {
         let input = try Fixtures.bornDigitalPDF(pages: 3)
         let output = try Fixtures.bornDigitalPDF(pages: 2)
