@@ -372,6 +372,79 @@ final class QualityRunTests: XCTestCase {
         XCTAssertEqual(model.qualityStanding(of: id(0, model)), .changed)
     }
 
+    /// One scan at Smallest, its question open and its Balanced version kept.
+    private func scanAtSmallest(_ env: Env) async throws -> ToolJob.ID {
+        let model = env.model, files = try files(1)
+        env.engine.scans = Set(files)
+        model.preset = .balanced
+        model.add(files)
+        model.compress()
+        try await finish(model)
+        await model.changeQuality(to: .smallestSize, ids: [id(0, model)])
+        try await finish(model)
+        XCTAssertEqual(model.waitingScans, [id(0, model)], "precondition")
+        return id(0, model)
+    }
+
+    /// Makes the scan again at Balanced, and calls `meanwhile` as the run takes the row to put the
+    /// new pair in place.
+    private func remake(_ scan: ToolJob.ID, _ env: Env,
+                        meanwhile: @escaping @MainActor () -> [Task<Void, Never>]) async throws {
+        let model = env.model
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(model.versions(for: model.jobs[0])?.previous?.url))
+        var tasks: [Task<Void, Never>] = []
+        let watch = model.$switchesInFlight.sink { switching in
+            if switching.contains(scan), tasks.isEmpty { tasks = meanwhile() }
+        }
+        await model.changeQuality(to: .balanced, ids: [scan])
+        try await finish(model)
+        watch.cancel()
+        XCTAssertFalse(tasks.isEmpty, "precondition")
+        for task in tasks { await task.value }
+        try await waitUntil(timeout: 10) { model.switchesInFlight.isEmpty }
+    }
+
+    func testAnAnswerThatWaitedOutAChangeOfQualityDoesNotUndoIt() async throws {
+        let env = try env(), model = env.model
+        let scan = try await scanAtSmallest(env)
+
+        let change = Task { await model.changeQuality(to: .balanced, ids: [scan]) }
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+        await model.resolveConsent(scan, keeping: .plain)
+        await change.value
+
+        XCTAssertEqual(try shipped(0, model).preset, .balanced)
+        XCTAssertEqual(try delivered(0, model), balanced)
+        XCTAssertEqual(model.qualityStanding(of: scan), .changed)
+        XCTAssertEqual(model.waitingScans, [], "the version kept beside it is of the other quality")
+    }
+
+    func testAnAnswerAboutTheOldPairLeavesTheRemadeOneToBeChosen() async throws {
+        let env = try env(), model = env.model
+        let scan = try await scanAtSmallest(env)
+
+        try await remake(scan, env) { [Task { await model.resolveConsent(scan, keeping: .plain) }] }
+
+        XCTAssertEqual(try shipped(0, model).preset, .balanced)
+        XCTAssertEqual(try shipped(0, model).variant, .mrc, "as the run delivered it")
+        XCTAssertEqual(model.waitingScans, [scan])
+    }
+
+    func testAnAnswerForEveryScanSettlesTheRemadePairAnOldAnswerLeftAlone() async throws {
+        let env = try env(), model = env.model
+        let scan = try await scanAtSmallest(env)
+
+        try await remake(scan, env) {
+            [Task { await model.resolveConsent(scan, keeping: .mrc) },
+             Task { await model.setScanPreference(.realPaper) }]
+        }
+
+        XCTAssertEqual(try shipped(0, model).preset, .balanced)
+        XCTAssertEqual(try shipped(0, model).variant, .plain)
+        XCTAssertEqual(model.waitingScans, [])
+    }
+
     func testStartPutsBackTheKeptVersionsACancelLeftAlongWithNewFiles() async throws {
         let env = try env(), model = env.model
         _ = try await changedOnce(2, env)

@@ -835,8 +835,18 @@ final class QueueViewModel: ObservableObject {
         guard !isUpdating(), let place = pendingConsents.firstIndex(of: id) else { return }
         pendingConsents.remove(at: place)
         answersUnderWay.insert(id)
+        let quality = versionStore.versions(for: id)?.shipped?.preset
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
+        // Unless the file's quality was changed meanwhile: the second version may be of the old
+        // one, and taking it would undo the change.
+        if let row = versionStore.versions(for: id), row.shipped?.preset != quality {
+            answersUnderWay.remove(id)
+            endSwitch(id)
+            // A new pair is a new question. A kept version put back has no second of its quality.
+            if let pair = row.scanPair, pair.sharp.preset == pair.paper.preset { surfaceConsent(for: id) }
+            return
+        }
         let isKept = await keep(kind, for: id)
         answersUnderWay.remove(id)
         if !isKept { askAgain(id, at: place) }
