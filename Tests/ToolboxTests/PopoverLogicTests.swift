@@ -273,6 +273,36 @@ final class PopoverLogicTests: XCTestCase {
             cards: [(.shipped, shipped)], highlighted: nil))
     }
 
+    // MARK: VersionPreview
+
+    func testAParkedVersionOpensAsAReadOnlyCopy() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let slot = folder.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data("parked".utf8).write(to: slot)
+        let version = FileVersion(url: slot, bytes: 6, preset: .balanced, variant: .mrc)
+        let original = folder.appendingPathComponent("lease.pdf")
+
+        for key in [VersionCardKey.runnerUp, .previous] {
+            let opened = try await VersionPreview.url(for: key, version: version, of: original)
+            defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
+
+            XCTAssertNotEqual(opened.path, slot.path)
+            XCTAssertEqual(opened.lastPathComponent, "lease (Rebuilt).pdf")
+            XCTAssertEqual(try Data(contentsOf: opened), Data("parked".utf8))
+            XCTAssertFalse(FileManager.default.isWritableFile(atPath: opened.path))
+        }
+    }
+
+    func testTheDeliveredFileAndTheOriginalOpenAsTheyAre() async throws {
+        for key in [VersionCardKey.shipped, .originalReference] {
+            let version = fileVersion(100)
+            let opened = try await VersionPreview.url(for: key, version: version, of: version.url)
+            XCTAssertEqual(opened, version.url)
+        }
+    }
+
     // MARK: model-level wiring
 
     /// Tapping the already-in-use card is inert (`useCard`'s `.shipped` arm is a documented

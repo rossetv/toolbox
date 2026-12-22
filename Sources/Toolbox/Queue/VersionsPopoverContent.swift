@@ -5,7 +5,6 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
-import AppKit
 import SwiftUI
 
 /// The versions popover (handoff screen 07), opened from a finished row's "N versions" capsule:
@@ -18,6 +17,7 @@ struct VersionsPopoverContent: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var highlighted: VersionCardKey?
+    @State private var couldNotOpen = false
 
     var body: some View {
         Group {
@@ -54,7 +54,7 @@ struct VersionsPopoverContent: View {
                         .continuousHover { hovering in if hovering { highlighted = card.key } }
                     }
                 }
-                SecondaryButton(title: "Compare versions…") { compareVersions(cards: cards) }
+                SecondaryButton(title: "Compare versions…") { compareVersions(cards: cards, of: job.url) }
                     .frame(maxWidth: .infinity)
                     .disabled(Self.compareVersionsPair(cards: cards, highlighted: highlighted) == nil)
             }
@@ -63,13 +63,14 @@ struct VersionsPopoverContent: View {
     }
 
     private func header(job: ToolJob) -> some View {
-        PopoverFileHeader(job: job, caption: "Switch any time before you quit") { dismiss() }
+        PopoverFileHeader(job: job, caption: couldNotOpen ? "Couldn't open that version. Try again."
+                                                          : "Switch any time before you quit") { dismiss() }
     }
 
-    private func compareVersions(cards: [(key: VersionCardKey, version: FileVersion)]) {
+    private func compareVersions(cards: [(key: VersionCardKey, version: FileVersion)], of original: URL) {
         guard let pair = Self.compareVersionsPair(cards: cards, highlighted: highlighted) else { return }
-        NSWorkspace.shared.open(pair.0)
-        NSWorkspace.shared.open(pair.1)
+        let chosen = cards.filter { $0.version.url == pair.0 || $0.version.url == pair.1 }
+        Task { couldNotOpen = !(await VersionPreview.open(chosen, of: original)) }
     }
 
     // MARK: pure logic (PopoverLogicTests)
