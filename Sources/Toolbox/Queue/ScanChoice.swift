@@ -25,8 +25,13 @@ enum ScanPreference: String, CaseIterable {
     private static let rebuildWithoutAskingKey = "rebuildScansWithoutAsking"
 
     static func saved(in defaults: UserDefaults) -> ScanPreference {
-        if let saved = defaults.string(forKey: key) { return ScanPreference(rawValue: saved) ?? .ask }
-        return defaults.bool(forKey: rebuildWithoutAskingKey) ? .sharpText : .ask
+        // `save` takes the old key away, so one that is there was written since, by an older release.
+        if defaults.object(forKey: rebuildWithoutAskingKey) != nil {
+            let later: ScanPreference = defaults.bool(forKey: rebuildWithoutAskingKey) ? .sharpText : .ask
+            later.save(to: defaults)
+            return later
+        }
+        return defaults.string(forKey: key).flatMap(ScanPreference.init) ?? .ask
     }
 
     func save(to defaults: UserDefaults) {

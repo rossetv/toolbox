@@ -68,6 +68,20 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertEqual(ScanPreference.saved(in: switchedOn), .ask)
     }
 
+    func testAnAnswerGivenInAnOlderReleaseSinceIsTheOneKept() throws {
+        let defaults = try defaults()
+        ScanPreference.realPaper.save(to: defaults)
+
+        defaults.set(true, forKey: "rebuildScansWithoutAsking")
+        XCTAssertEqual(ScanPreference.saved(in: defaults), .sharpText)
+        XCTAssertEqual(ScanPreference.saved(in: defaults), .sharpText, "and it is kept from then on")
+
+        ScanPreference.realPaper.save(to: defaults)
+        XCTAssertEqual(ScanPreference.saved(in: defaults), .realPaper)
+        defaults.set(false, forKey: "rebuildScansWithoutAsking")
+        XCTAssertEqual(ScanPreference.saved(in: defaults), .ask)
+    }
+
     func testAnAnswerOutlivesTheSessionThatGaveIt() async throws {
         let defaults = try defaults()
         let first = try HeavyEnv(defaults: defaults)
