@@ -1877,7 +1877,7 @@ final class QueuePassTests: XCTestCase {
 
         let recorded = try XCTUnwrap(env.history.batches.first)
         XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
-        XCTAssertEqual(recorded.failureNote, "cancelled")
+        XCTAssertNil(recorded.failureNote)
     }
 
     /// A file delivered but not read, its read cancelled.

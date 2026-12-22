@@ -956,6 +956,10 @@ final class QueueViewModel: ObservableObject {
         let fileCount = runIDs.filter { !onlyRead.contains($0) }.count
         // A file stopped part way is as unfinished as one never started.
         if successCount + failures.count < fileCount { cutShortEntries.insert(entry) }
+        // A file whose read was cut short is not finished either. Only the reads owed to an earlier
+        // entry being stopped leaves this one whole.
+        let isStopped = runCancelled
+            && (cutShortEntries.contains(entry) || rows.values.contains(where: \.unread))
         // What the list calls not started is every new file left waiting, under way or not. Only
         // with none of those is it the redos that never began.
         let left = runQueuedIDs.filter { id in
@@ -968,9 +972,9 @@ final class QueueViewModel: ObservableObject {
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
             savedBytes: rows.values.reduce(0) { $0 + $1.saved }, searchableCount: searchableCount,
             successCount: successCount,
-            failureNote: batchNote(failures: failures, skipped: skipped,
+            failureNote: batchNote(stopped: isStopped, failures: failures, skipped: skipped,
                                    notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).subtracting(runReadOnly).count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
+            partial: partial, problem: !failures.isEmpty, cancelled: isStopped))
         return Set(rows.keys)
     }
 
@@ -986,8 +990,9 @@ final class QueueViewModel: ObservableObject {
     }
 
     /// The batch card's phrase for what did not go to plan (design screens 01/11), or nil.
-    private func batchNote(failures: [FailureCause], skipped: Int, notStarted: Int) -> String? {
-        var parts: [String] = runCancelled ? ["cancelled"] : []
+    private func batchNote(stopped: Bool, failures: [FailureCause], skipped: Int,
+                           notStarted: Int) -> String? {
+        var parts: [String] = stopped ? ["cancelled"] : []
         func count(_ n: Int) -> String { n == 1 ? "one" : "\(n)" }
         for cause in FailureCause.allCases {
             let n = failures.filter { $0 == cause }.count
