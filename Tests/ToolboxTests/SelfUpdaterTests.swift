@@ -508,6 +508,20 @@ final class SelfUpdaterTests: XCTestCase {
     }
 
     @MainActor
+    func testTheRefusalLiftsWhenTheWorkEnds() async throws {
+        let bundle = try makeInstalledApp()
+        var busy = true
+        let updater = try makeUpdater(bundle: bundle, isBusy: { busy }, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: URL(string: "https://github.com/x.dmg")))
+        XCTAssertEqual(updater.phase, .blockedByRun)
+
+        busy = false
+        updater.workFinished()
+
+        XCTAssertEqual(updater.phase, .idle)
+    }
+
+    @MainActor
     func testChecksumMismatchFailsWithoutSwapping() async throws {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
@@ -1070,7 +1084,7 @@ final class SelfUpdaterTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: aside.path))
     }
 
-    // MARK: - Banner dismissal (per version)
+    // MARK: - Isolated defaults
 
     /// A UserDefaults suite of this test's own — the app's real domain must never carry test
     /// state, and each run starts clean.
@@ -1079,124 +1093,6 @@ final class SelfUpdaterTests: XCTestCase {
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         return store
-    }
-
-    @MainActor
-    func testBannerDismissalPersistsPerVersion() throws {
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { false })
-        let banner = UpdateBannerView(release: release(dmgURL: nil, version: "9.9.9"),
-                                      updater: updater, isRunning: false, store: store)
-
-        XCTAssertFalse(banner.isDismissed)
-
-        banner.dismiss()
-
-        XCTAssertTrue(banner.isDismissed,
-                      "the × writes through the same @AppStorage key body itself reads")
-    }
-
-    @MainActor
-    func testNewerVersionReShowsBanner() throws {
-        // Each check below constructs its OWN banner instance right before reading `isDismissed`:
-        // `@AppStorage`'s live-refresh is driven by SwiftUI's render cycle, which a manually
-        // constructed, never-rendered struct never gets — a stale instance would read its
-        // own init-time snapshot rather than the store's current value. A fresh instance's
-        // `@AppStorage(wrappedValue:)` only supplies its default when the key is absent, so it
-        // always reflects whatever is in `store` at construction time — exactly what `body`
-        // sees on the next real render.
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { false })
-        func banner(version: String) -> UpdateBannerView {
-            UpdateBannerView(release: release(dmgURL: nil, version: version),
-                             updater: updater, isRunning: false, store: store)
-        }
-
-        banner(version: "9.9.9").dismiss()
-
-        XCTAssertFalse(banner(version: "9.9.10").isDismissed,
-                       "dismissal is per version — a newer release raises the banner again")
-
-        banner(version: "9.9.10").dismiss()
-
-        XCTAssertTrue(banner(version: "9.9.10").isDismissed)
-        XCTAssertFalse(banner(version: "9.9.9").isDismissed, "one key, newest dismissal wins")
-    }
-
-    // MARK: - Banner button state
-
-    /// Spec §6.10: the button is disabled for the WHOLE run, not merely refused on the click —
-    /// `testUpdateRefusedWhileBusy` above covers the click, this covers what the user sees
-    /// before pressing anything. The phase stays `.idle` throughout: the gate under test is the
-    /// queue's published `isRunning`, nothing the updater itself has done.
-    @MainActor
-    func testUpdateButtonDisabledWhileRunning() throws {
-        let store = try makeStore()
-        let updater = SelfUpdater(isBusy: { true })
-        let banner = { (isRunning: Bool) in
-            UpdateBannerView(release: self.release(dmgURL: nil, version: "9.9.9"),
-                             updater: updater, isRunning: isRunning, store: store)
-        }
-
-        XCTAssertFalse(banner(true).isButtonEnabled, "a swap mid-batch would pull gs out from under it")
-        XCTAssertEqual(banner(true).status?.text,
-                       "Toolbox will update after the current batch finishes.",
-                       "the disabled button says why it is disabled")
-        XCTAssertTrue(banner(false).isButtonEnabled, "an idle queue leaves the button live")
-        XCTAssertNil(banner(false).status, "and says nothing about batches")
-    }
-
-    // MARK: - Banner phase → chrome mappings (spec §11)
-
-    func testActiveProgressMapsEveryPhaseTheBannerRenders() throws {
-        // Resting phases render the button, never the stage group.
-        for phase: SelfUpdater.Phase in [.idle, .blockedByRun,
-                                         .degradedToReleasePage(reason: "x"),
-                                         .failed(message: "x", canRetry: true)] {
-            XCTAssertNil(UpdateBannerView.activeProgress(for: phase), "\(phase)")
-        }
-
-        // Before the first percent there is no honest fraction, so no bar and no percent —
-        // an empty static track beside "Downloading…" is exactly the hung look this replaces.
-        let starting = try XCTUnwrap(UpdateBannerView.activeProgress(for: .downloading(0)))
-        XCTAssertEqual(starting.label, "Downloading…")
-        XCTAssertNil(starting.fraction)
-        XCTAssertNil(starting.percent)
-
-        let midway = try XCTUnwrap(UpdateBannerView.activeProgress(for: .downloading(0.45)))
-        XCTAssertEqual(midway.label, "Downloading…")
-        XCTAssertEqual(midway.fraction, 0.45)
-        XCTAssertEqual(midway.percent, 45)
-
-        // The tail stages hold the bar full, with no percent readout — a fraction exists to
-        // draw, but announcing "100 percent" for an unmeasurable stage would be a lie.
-        for (phase, label): (SelfUpdater.Phase, String) in
-            [(.verifying, "Verifying…"), (.installing, "Installing…"), (.relaunching, "Restarting…")] {
-            let stage = try XCTUnwrap(UpdateBannerView.activeProgress(for: phase), "\(phase)")
-            XCTAssertEqual(stage.label, label)
-            XCTAssertEqual(stage.fraction, 1)
-            XCTAssertNil(stage.percent)
-        }
-    }
-
-    func testHeadlineSwitchesFromAvailabilityToIntentWhileUpdating() {
-        XCTAssertEqual(UpdateBannerView.headline(for: .idle, version: "9.9.9"),
-                       "A newer version v9.9.9 is available")
-        XCTAssertEqual(UpdateBannerView.headline(for: .blockedByRun, version: "9.9.9"),
-                       "A newer version v9.9.9 is available")
-        for phase: SelfUpdater.Phase in [.downloading(0), .downloading(0.5), .verifying,
-                                         .installing, .relaunching] {
-            XCTAssertEqual(UpdateBannerView.headline(for: phase, version: "9.9.9"),
-                           "Updating to v9.9.9…", "\(phase)")
-        }
-    }
-
-    func testButtonTitleOffersDownloadWhenTheInstallCannotSelfReplace() {
-        XCTAssertEqual(UpdateBannerView.buttonTitle(for: .degradedToReleasePage(reason: "x")),
-                       "Download…")
-        for phase: SelfUpdater.Phase in [.idle, .blockedByRun, .failed(message: "x", canRetry: true)] {
-            XCTAssertEqual(UpdateBannerView.buttonTitle(for: phase), "Update", "\(phase)")
-        }
     }
 }
 

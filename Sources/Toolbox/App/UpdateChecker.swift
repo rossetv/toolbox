@@ -36,6 +36,9 @@ final class UpdateChecker: ObservableObject {
     }
 
     @Published private(set) var available: Release?
+    /// A version whose banner was closed after a failed update: hidden until the app is next
+    /// opened, not for good.
+    @Published var hiddenForNow: String?
 
     enum Outcome: Equatable {
         case available, upToDate, failed
@@ -77,7 +80,10 @@ final class UpdateChecker: ObservableObject {
     func checkNow(currentVersion: String? = nil, store: UserDefaults = .standard) async -> Outcome {
         let outcome = await fetch(currentVersion: currentVersion)
         // The key `UpdateBannerView` records the dismissed version under.
-        if outcome == .available { store.removeObject(forKey: "bannerDismissed") }
+        if outcome == .available {
+            store.removeObject(forKey: "bannerDismissed")
+            hiddenForNow = nil
+        }
         return outcome
     }
 

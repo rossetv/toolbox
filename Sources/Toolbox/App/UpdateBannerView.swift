@@ -9,173 +9,267 @@ import AppKit
 import SwiftUI
 
 /// The update banner (design screen 11): a strip under the titlebar carrying the new version,
-/// a link to the release notes, the Update button — which performs the whole self-update
-/// (`SelfUpdater`, spec §6.10) — and a × that dismisses this version for good.
-///
-/// Dismissal is PER VERSION: `bannerDismissed` holds the version the user waved away, so the
-/// next release raises the banner again. `dismissedVersion`'s `@AppStorage` wrapper is what
-/// invalidates the view the moment × writes — a static `UserDefaults` read would register no
-/// SwiftUI dependency.
+/// a link to the release notes and the self-update's state and controls (`SelfUpdater`).
+/// `RootView` decides whether it shows at all.
 struct UpdateBannerView: View {
-    private static let dismissKey = "bannerDismissed"
+    /// Where the version the person dismissed for good is kept, so a newer release raises the
+    /// banner again.
+    static let dismissKey = "bannerDismissed"
 
-    /// Copy pinned by spec §6.10's "after the current batch finishes" — two readers, one string.
-    private static let blockedLine = "Toolbox will update after the current batch finishes."
+    /// Caps the content's width, so the button stays near the words on a wide window.
+    private static let contentWidth: CGFloat = 852
 
     let release: UpdateChecker.Release
-    /// Whether a batch is in flight, as a VALUE. `SelfUpdater` holds the same fact as an
-    /// `isBusy` closure, but calling a closure registers no SwiftUI dependency — the button
-    /// would stay live-looking until something unrelated redrew the banner.
-    let isRunning: Bool
-    @ObservedObject private var updater: SelfUpdater
-    @AppStorage(UpdateBannerView.dismissKey) private var dismissedVersion: String = ""
+    /// Values, not closures: calling a closure registers no SwiftUI dependency, so the button
+    /// would look live until something unrelated redrew the banner.
+    let isBusy: Bool
+    let hasList: Bool
+    @ObservedObject var updater: SelfUpdater
+    let onClose: (Close) -> Void
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isCancelling = false
     @State private var isHoveringDismiss = false
 
-    init(release: UpdateChecker.Release, updater: SelfUpdater, isRunning: Bool,
-         store: UserDefaults = .standard) {
-        self.release = release
-        self.isRunning = isRunning
-        _updater = ObservedObject(wrappedValue: updater)
-        _dismissedVersion = AppStorage(wrappedValue: "", Self.dismissKey, store: store)
+    // MARK: - Phase → what the banner says
+
+    struct Content: Equatable {
+        var headline: String
+        var message: String?
+        var isWarning = false
+        var progress: Progress?
+        var button: Action?
+        var isButtonEnabled = true
+        var close = Close.none
     }
 
-    /// Whether THIS release's banner has been dismissed — the exact comparison `body` uses to
-    /// decide whether to render at all, exposed so tests can drive the real path instead of a
-    /// separate re-implementation of the rule.
-    var isDismissed: Bool { dismissedVersion == release.version }
+    struct Progress: Equatable {
+        var label: String
+        /// Nil where there is no honest fraction to draw.
+        var fraction: Double?
+        var percent: Int?
+        var isIndeterminate = false
+    }
 
-    /// Dismiss this version's banner. (`@AppStorage`'s setter is nonmutating.)
-    func dismiss() { dismissedVersion = release.version }
+    enum Action: Equatable {
+        case update, tryAgain, restart, downloadPage
+        case showSavedCopy(URL)
 
-    var body: some View {
-        if !isDismissed {
-            UpdateBannerChrome {
-                HStack(spacing: Theme.Spacing.small) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Theme.Colors.accent)
-                    Text(headline)
-                        .themeFont(.body13)
-                        .foregroundStyle(Theme.Colors.text)
-                        .fixedSize()
-                    LinkButton(title: "See what changed") {
-                        NSWorkspace.shared.open(release.pageURL)
-                    }
-                    if let status {
-                        Text(status.text)
-                            .themeFont(.caption)
-                            .foregroundStyle(status.isError ? Theme.Colors.danger : Theme.Colors.textSecondary)
-                            .lineLimit(2)
-                            .help(status.text)
-                    }
-                    Spacer(minLength: Theme.Spacing.small)
-                    ZStack {
-                        // Invisible sizer: the banner's height is the button's in EVERY phase,
-                        // so the button→bar swap never changes it — the bar + caption alone are
-                        // shorter and the whole strip would jump on click. Hidden from
-                        // accessibility too: `.hidden()` documents no accessibility-tree
-                        // removal, and a phantom disabled "Update" is VoiceOver noise.
-                        PrimaryButton(title: "Update", isEnabled: false, compact: true, action: {})
-                            .hidden()
-                            .accessibilityHidden(true)
-                        if let progress = activeProgress {
-                            progressGroup(progress)
-                                .transition(entrance)
-                        } else {
-                            PrimaryButton(title: buttonTitle, isEnabled: isButtonEnabled,
-                                          compact: true, action: buttonAction)
-                                .transition(entrance)
-                        }
-                    }
-                    dismissButton
-                }
-                // Keyed on the stage LABEL, not the phase: the label changes once per stage,
-                // so the button↔bar swap and stage renames animate while the per-percent
-                // fraction ticks stay with the bar's own 0.2s fill animation.
-                .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: activeProgress?.label)
+        var title: String {
+            switch self {
+            case .update: return "Update"
+            case .tryAgain: return "Try Again"
+            case .restart: return "Restart to update"
+            case .downloadPage: return "Download…"
+            case .showSavedCopy: return "Show in Finder"
             }
         }
     }
 
-    /// Button → progress-group swap: a small fade + settle (DESIGN.md §8's un-tokenised
-    /// one-shot transforms). Under Reduce Motion the driving animation below is nil, so the
-    /// swap is a hard cut — this transition simply never rides.
+    enum Close: Equatable {
+        /// × that keeps this version dismissed.
+        case dismissVersion
+        /// × that lasts until the app is next opened.
+        case hideForNow
+        case cancel
+        case none
+    }
+
+    static func isHidden(_ version: String, dismissed: String, hiddenForNow: String?) -> Bool {
+        version == dismissed || version == hiddenForNow
+    }
+
+    static func content(for phase: SelfUpdater.Phase, version: String, isBusy: Bool,
+                        hasList: Bool, isCancelling: Bool = false) -> Content {
+        let available = "A newer version \(version) is available"
+        let failed = "Version \(version) wasn't installed"
+
+        func running(_ label: String, fraction: Double? = nil, percent: Int? = nil,
+                     isIndeterminate: Bool = false, canCancel: Bool) -> Content {
+            var progress = Progress(label: label, fraction: fraction, percent: percent,
+                                    isIndeterminate: isIndeterminate)
+            if isCancelling { progress = Progress(label: "Cancelling…", isIndeterminate: true) }
+            return Content(headline: "Updating to \(version)…", progress: progress,
+                           close: canCancel && !isCancelling ? .cancel : .none)
+        }
+
+        switch phase {
+        case .idle, .blockedByRun:
+            return Content(headline: available,
+                           message: isBusy ? "You can update when this batch finishes." : nil,
+                           button: .update, isButtonEnabled: !isBusy, close: .dismissVersion)
+        case .downloading(let fraction):
+            // No bar until the first percent: an empty track beside "Downloading…" looks hung.
+            return fraction > 0
+                ? running("Downloading…", fraction: fraction,
+                          percent: Int((fraction * 100).rounded()), canCancel: true)
+                : running("Downloading…", canCancel: true)
+        case .verifying:
+            return running("Verifying…", isIndeterminate: true, canCancel: true)
+        case .installing:
+            return running("Installing…", isIndeterminate: true, canCancel: false)
+        case .relaunching:
+            return running("Restarting…", isIndeterminate: true, canCancel: false)
+        case .readyToRestart:
+            let message = isBusy ? "You can restart to update when this batch finishes."
+                : hasList ? "Restarting clears your list." : nil
+            return Content(headline: "Version \(version) is ready to install", message: message,
+                           button: .restart, isButtonEnabled: !isBusy, close: .cancel)
+        case .degradedToReleasePage(let reason):
+            return Content(headline: available, message: reason, isWarning: true,
+                           button: .downloadPage, close: .hideForNow)
+        case .failed(let message, let canRetry):
+            let wait = canRetry && isBusy ? " You can try again when this batch finishes." : ""
+            return Content(headline: failed, message: message + wait, isWarning: true,
+                           button: canRetry ? .tryAgain : .downloadPage,
+                           isButtonEnabled: !(canRetry && isBusy), close: .hideForNow)
+        case .restoreFailed(let message, let savedCopy):
+            return Content(headline: failed, message: message, isWarning: true,
+                           button: .showSavedCopy(savedCopy), close: .hideForNow)
+        }
+    }
+
+    private var content: Content {
+        Self.content(for: updater.phase, version: release.version, isBusy: isBusy,
+                     hasList: hasList, isCancelling: isCancelling)
+    }
+
+    // MARK: - Chrome
+
+    var body: some View {
+        let content = content
+        HStack(spacing: Theme.Spacing.small) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Theme.Colors.accent)
+                .accessibilityHidden(true)
+            words(content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ZStack(alignment: .trailing) {
+                // Invisible sizer: the strip is the button's height in every phase, so the
+                // button → bar swap never changes it.
+                PrimaryButton(title: "Update", isEnabled: false, compact: true, action: {})
+                    .hidden()
+                    .accessibilityHidden(true)
+                if let progress = content.progress {
+                    progressGroup(progress)
+                        .transition(entrance)
+                } else if let action = content.button {
+                    PrimaryButton(title: action.title, isEnabled: content.isButtonEnabled,
+                                  compact: true) { perform(action) }
+                        .transition(entrance)
+                }
+            }
+            closeControl(content.close)
+        }
+        // Keyed on the stage label, not the phase, so per-percent ticks stay with the bar's
+        // own fill animation.
+        .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: content.progress?.label)
+        .frame(maxWidth: Self.contentWidth)
+        .padding(.vertical, 9)
+        .padding(.horizontal, Theme.Spacing.large)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.Colors.accent.opacity(0.09))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Theme.Colors.hairline).frame(height: 0.5)
+        }
+        .onChange(of: updater.phase) { _, phase in
+            if !phase.isActiveUpdate { isCancelling = false }
+        }
+    }
+
+    /// The headline and link, with the message beside them while it fits on the line and on a
+    /// line of its own, wrapped in full, when it does not.
+    private func words(_ content: Content) -> some View {
+        let title = HStack(spacing: Theme.Spacing.small) {
+            Text(content.headline)
+                .themeFont(.body13)
+                .foregroundStyle(Theme.Colors.text)
+                .fixedSize()
+            LinkButton(title: "See what changed") {
+                NSWorkspace.shared.open(release.pageURL)
+            }
+            .fixedSize()
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Spacing.small) {
+                title
+                if let message = content.message {
+                    messageLine(message, isWarning: content.isWarning).fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                title
+                if let message = content.message {
+                    messageLine(message, isWarning: content.isWarning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func messageLine(_ message: String, isWarning: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            if isWarning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.Colors.danger)
+                    .accessibilityLabel("Warning")
+            }
+            Text(message)
+                .themeFont(.caption)
+                .foregroundStyle(isWarning ? Theme.Colors.text : Theme.Colors.textSecondary)
+                .textSelection(.enabled)   // a saved copy's path is worth copying
+        }
+    }
+
     private var entrance: AnyTransition {
         .opacity.combined(with: .scale(scale: 0.92))
     }
 
-    private var dismissButton: some View {
-        Button(action: dismiss) {
-            Image(systemName: "xmark")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(isHoveringDismiss ? Theme.Colors.textSecondary : Theme.Colors.textTertiary)
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(isHoveringDismiss ? Theme.Colors.fill : .clear))
-                .contentShape(Circle())
-        }
-        .buttonStyle(MotionButtonStyle())
-        .clearsClickFocus()
-        .continuousHover($isHoveringDismiss)
-        .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringDismiss)
-        .pointingHandCursor()
-        .accessibilityLabel("Dismiss this update")
-        .help("Don't show this version again")
-    }
-
-    // MARK: - Phase → chrome
-
-    /// The banner's leading line: what is available when resting, what is HAPPENING while the
-    /// update runs — the stage group carries the detail, this carries the intent, so a glance
-    /// mid-update never reads as "still waiting for me to click".
-    private var headline: String { Self.headline(for: updater.phase, version: release.version) }
-
-    /// The phase→chrome mappings below are pure statics over `Phase`, with instance wrappers,
-    /// so each mapping can be asserted directly for every phase (spec §11) without driving a
-    /// real update into that phase — `Phase` is `private(set)` on the updater, deliberately.
-    static func headline(for phase: SelfUpdater.Phase, version: String) -> String {
-        activeProgress(for: phase) == nil
-            ? "A newer version v\(version) is available"
-            : "Updating to v\(version)…"
-    }
-
-    /// The stage label, bar fraction and whole-percent readout while an update is actually in
-    /// flight; nil in every resting phase (which render the button instead). A nil FRACTION
-    /// draws no bar at all: it means no honest fraction exists yet — the download hasn't
-    /// received its first percent, or the server declared no Content-Length — and an empty
-    /// track sitting dead beside "Downloading…" is exactly the hung look this UI replaces.
-    /// Verify/install/restart hold the bar full rather than emptying it; with motion on, the
-    /// sweep and cap glow keep it visibly alive (under Reduce Motion it is a static full bar
-    /// and the stage label alone carries the state — §8's carve-out is for real-progress
-    /// fills, never decoration).
-    var activeProgress: (label: String, fraction: Double?, percent: Int?)? {
-        Self.activeProgress(for: updater.phase)
-    }
-
-    static func activeProgress(for phase: SelfUpdater.Phase)
-        -> (label: String, fraction: Double?, percent: Int?)? {
-        switch phase {
-        case .downloading(let fraction):
-            return fraction > 0
-                ? ("Downloading…", fraction, Int((fraction * 100).rounded()))
-                : ("Downloading…", nil, nil)
-        case .verifying: return ("Verifying…", 1, nil)
-        case .installing: return ("Installing…", 1, nil)
-        case .relaunching: return ("Restarting…", 1, nil)
-        case .idle, .blockedByRun, .readyToRestart, .degradedToReleasePage, .failed,
-             .restoreFailed: return nil
+    private func perform(_ action: Action) {
+        switch action {
+        case .update, .tryAgain: Task { await updater.update(release: release) }
+        case .restart: Task { await updater.restartToUpdate() }
+        case .downloadPage: NSWorkspace.shared.open(release.pageURL)
+        case .showSavedCopy(let url): NSWorkspace.shared.activateFileViewerSelecting([url])
         }
     }
 
-    private func progressGroup(_ progress: (label: String, fraction: Double?, percent: Int?)) -> some View {
+    @ViewBuilder private func closeControl(_ close: Close) -> some View {
+        switch close {
+        case .cancel:
+            LinkButton(title: "Cancel") {
+                // Stopping a check takes a moment; say so rather than look stuck.
+                isCancelling = updater.phase.isActiveUpdate
+                updater.cancel()
+            }
+        case .dismissVersion, .hideForNow:
+            Button { onClose(close) } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHoveringDismiss ? Theme.Colors.textSecondary : Theme.Colors.textTertiary)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(isHoveringDismiss ? Theme.Colors.fill : .clear))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(MotionButtonStyle())
+            .clearsClickFocus()
+            .continuousHover($isHoveringDismiss)
+            .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringDismiss)
+            .pointingHandCursor()
+            .accessibilityLabel("Dismiss this update")
+            .help(close == .dismissVersion ? "Don't show this version again" : "Hide for now")
+        case .none:
+            EmptyView()
+        }
+    }
+
+    private func progressGroup(_ progress: Progress) -> some View {
         HStack(spacing: Theme.Spacing.small) {
             ZStack(alignment: .trailing) {
-                // Invisible sizer at the widest readout, so the label's width never changes
-                // as the percent gains digits — without it every 9%→10% tick shoves the
-                // whole trailing cluster sideways. Explicitly hidden from accessibility:
-                // `.hidden()` alone documents no accessibility-tree removal, and inside the
-                // group's `children: .combine` a leaked "100%" would be a false completion
-                // announcement mid-download.
+                // Sizer at the widest readout, so the percent gaining digits never shoves the
+                // cluster sideways. Hidden from VoiceOver too, or "100%" leaks into the group.
                 Text("Downloading… 100%").themeFont(.caption).monospacedDigit()
                     .hidden()
                     .accessibilityHidden(true)
@@ -188,79 +282,47 @@ struct UpdateBannerView: View {
             if let fraction = progress.fraction {
                 CapsuleProgressBar(fraction: fraction)
                     .frame(width: 150)
+            } else if progress.isIndeterminate {
+                IndeterminateBar()
+                    .frame(width: 150)
+                    .accessibilityHidden(true)
             }
         }
         .accessibilityElement(children: .combine)
-        // The bar's own value would announce "100 percent" through Verifying/Installing/
-        // Restarting — a completion claim for stages with no measurable fraction. The stage
-        // label is the truth; the percent joins it only while one exists.
         .accessibilityValue(progress.percent.map { "\($0) percent" } ?? "")
     }
+}
 
-    private var buttonTitle: String { Self.buttonTitle(for: updater.phase) }
+/// A soft accent glint crossing an empty track, for work with no measurable fraction. Still,
+/// and evenly tinted, under Reduce Motion. Driven by the clock, so a redraw or a view arriving
+/// mid-slide cannot strand it.
+private struct IndeterminateBar: View {
+    private static let period: TimeInterval = 1.4
 
-    static func buttonTitle(for phase: SelfUpdater.Phase) -> String {
-        switch phase {
-        // "Download…", not "Update": this install cannot be replaced in place, so the button
-        // opens the release page — promising an in-app update it can't deliver would be a lie,
-        // and the trailing ellipsis is the macOS convention for "leads somewhere else".
-        case .degradedToReleasePage: return "Download…"
-        case .idle, .blockedByRun, .failed, .restoreFailed: return "Update"
-        case .readyToRestart: return "Restart to update"
-        // Unreachable while `activeProgress` maps every active phase to the progress group —
-        // exhaustive so a future Phase case breaks the build here instead of silently
-        // rendering "Update" mid-update.
-        case .downloading, .verifying, .installing, .relaunching: return "Update"
-        }
-    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// Internal, not private, so the disabled-while-running state can be asserted directly
-    /// (spec §11) — as `isDismissed` is, for the same reason.
-    var isButtonEnabled: Bool {
-        // A swap mid-batch would pull the bundled gs out from under the running jobs, so the
-        // button is dead for the whole run, not merely refused on the click (the caption says
-        // so). `.blockedByRun` below stays live all the same: it is what a click that raced the
-        // run starting lands on, and `update(release:)`'s own `isBusy` check remains the
-        // authority — this only stops the user reaching it.
-        guard !isRunning else { return false }
-        switch updater.phase {
-        case .blockedByRun, .downloading, .verifying, .installing, .relaunching,
-             .restoreFailed: return false
-        case .idle, .readyToRestart, .failed, .degradedToReleasePage: return true
-        }
-    }
-
-    /// The line beside the headline: why the button is disabled, why it degraded, or what went
-    /// wrong. Nil while the update is simply running — the button's own label carries that.
-    /// Internal for the same reason as `isButtonEnabled`. Only the idle case consults
-    /// `isRunning`: a batch started mid-download must not replace "Downloading…"'s silence with
-    /// a promise to start later, and a failure line outranks it.
-    var status: (text: String, isError: Bool)? {
-        switch updater.phase {
-        case .idle, .readyToRestart:
-            return isRunning ? (Self.blockedLine, false) : nil
-        case .blockedByRun:
-            return (Self.blockedLine, false)
-        case .degradedToReleasePage(let reason):
-            return (reason, false)
-        case .failed(let message, _), .restoreFailed(let message, _):
-            return (message, true)
-        case .downloading, .verifying, .installing, .relaunching:
-            return nil
-        }
-    }
-
-    private func buttonAction() {
-        // Degraded: there is nothing to install here, so the button is the release page.
-        if case .degradedToReleasePage = updater.phase {
-            NSWorkspace.shared.open(release.pageURL)
-            return
-        }
-        if case .readyToRestart = updater.phase {
-            Task { await updater.restartToUpdate() }
-            return
-        }
-        Task { await updater.update(release: release) }
+    var body: some View {
+        Capsule()
+            .fill(Theme.Colors.track)
+            .overlay {
+                if reduceMotion {
+                    Theme.Colors.accent.opacity(0.4)
+                } else {
+                    GeometryReader { geo in
+                        TimelineView(.animation) { timeline in
+                            let turn = timeline.date.timeIntervalSinceReferenceDate
+                                .truncatingRemainder(dividingBy: Self.period) / Self.period
+                            let glint = geo.size.width * 0.5
+                            LinearGradient(colors: [.clear, Theme.Colors.accent, .clear],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: glint)
+                                .offset(x: -glint + (geo.size.width + glint) * turn)
+                        }
+                    }
+                }
+            }
+            .clipShape(Capsule())
+            .frame(height: 6)
     }
 }
 
@@ -270,9 +332,10 @@ struct UpdateBannerView: View {
             version: "1.4",
             pageURL: URL(string: "https://github.com/rossetv/toolbox/releases/tag/v1.4")!,
             dmgURL: nil),
+        isBusy: false,
+        hasList: false,
         updater: SelfUpdater(isBusy: { false }),
-        isRunning: false,
-        store: UserDefaults(suiteName: "toolbox.preview.banner") ?? .standard)
+        onClose: { _ in })
     .frame(width: 900)
     .background(Theme.Colors.surface)
 }
