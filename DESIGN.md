@@ -496,7 +496,8 @@ ready to start", "{n} finished" (notes first), "{n} not started", "{n} skipped".
 version in use lacks the text that was wanted is never a tick: "Compressed, but not
 searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped
 before reading" or "Text couldn't be read. {why}", the last with "Try Again" when another
-read can help. The reason stays with the row when its version is switched. A versions
+read can help. A file asked to be read again that waits for the others says "Will be read
+when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A versions
 `CapsuleBadge` sits beside the sizes while there is another version to choose.
 
 **Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
