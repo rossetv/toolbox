@@ -536,6 +536,23 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(env.model.settled.details.last?.text.hasPrefix("took "), true)
     }
 
+    func testARunOfOneFileDoesNotSayHowLongTheWholeListTook() async throws {
+        let env = try HeavyEnv()
+        compresses(env)
+        env.stub.throwOnCall = 1
+        try await env.addRow()
+        try await env.addRow(Fixtures.imagePDF())
+        env.model.compress()
+        try await finished(env)
+        let failed = try XCTUnwrap(env.model.jobs.first { env.model.standing(of: $0) == .blocked })
+
+        env.model.tryAgain(failed.id)
+        try await waitUntil(timeout: 15) { env.stub.callCount == 3 && !env.model.isRunning }
+
+        XCTAssertEqual(env.model.jobs.map { env.model.standing(of: $0) }, [.done, .done])
+        XCTAssertFalse(env.model.settled.details.contains { $0.text.hasPrefix("took") })
+    }
+
     func testTryAgainLeavesALostSwitchAlone() async throws {
         let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
         let job = try await env.runToDone()

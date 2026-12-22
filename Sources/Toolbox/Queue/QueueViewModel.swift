@@ -290,7 +290,14 @@ final class QueueViewModel: ObservableObject {
     /// Rows asked to be read again, waiting for Start: nothing stopped them.
     @Published private(set) var queuedReads: Set<ToolJob.ID> = []
     /// How long the last run took; nil when it was stopped.
-    private(set) var lastRunSeconds: Double?
+    private var lastRun: (seconds: Double, ids: Set<ToolJob.ID>)?
+    /// How long the last run took, while it covered every finished file in the list.
+    var lastRunSeconds: Double? {
+        guard let lastRun, jobs.allSatisfy({
+            if case .done = $0.state { lastRun.ids.contains($0.id) } else { true }
+        }) else { return nil }
+        return lastRun.seconds
+    }
     /// Rows of the current run that have reached a terminal point. A recompress row is `.done`
     /// from beginning to end (R8), so its state cannot carry this. Task 10 reads it for the
     /// progress bar and does NOT re-declare it; this is its single declaration, placed where the
@@ -1657,7 +1664,7 @@ final class QueueViewModel: ObservableObject {
         isClearing = true
         for job in queue.jobs { queue.remove(job.id) }
         isClearing = false
-        lastRunSeconds = nil
+        lastRun = nil
         queueChanged(queue.jobs)
     }
 
@@ -1851,7 +1858,7 @@ final class QueueViewModel: ObservableObject {
                     runQueuedIDs.contains($0.id) && isStillQueued($0) && !runSkipped.contains($0.id)
                 }.map(\.id))
             }
-            lastRunSeconds = runCancelled ? nil : batchStartTime.map { Date().timeIntervalSince($0) }
+            lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames = []
             lockedRun = nil
             runIDs = []
