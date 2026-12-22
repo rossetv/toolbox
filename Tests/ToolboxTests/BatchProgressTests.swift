@@ -466,6 +466,7 @@ func heldModel(_ engine: HeldEngine, history: HistoryStore? = nil) throws -> Que
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("held-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    TemporaryFolders.shared.removeAfterTheTest(root)
     let model = QueueViewModel(engine: engine,
                                store: RunnerUpStore(rootOverride: root.appendingPathComponent("cache")),
                                history: history ?? HistoryStore(directory: root))

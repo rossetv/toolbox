@@ -18,6 +18,7 @@ final class VersionStoreTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("version-store-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(root)
         let cache = RunnerUpStore(rootOverride: root)
         return (VersionStore(cache: cache), cache, root)
     }

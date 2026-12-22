@@ -960,8 +960,7 @@ extension CompressEngineTests {
         bmp.fill(CGRect(x: 90, y: Double(h) - 520, width: 420, height: 420))
         let image = bmp.makeImage()!
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("asym-bilevel-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("asym-bilevel.pdf")
         var media = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = CGContext(url as CFURL, mediaBox: &media, nil)!
         pdf.beginPDFPage(nil)

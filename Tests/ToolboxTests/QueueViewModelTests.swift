@@ -299,6 +299,7 @@ final class QueueViewModelTests: XCTestCase {
         // `~/Library/Application Support/Toolbox/history.json`.
         let historyRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("history-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(historyRoot)
         let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()),
                                    history: HistoryStore(directory: historyRoot))
         XCTAssertNil(model.loadError, "Ghostscript should resolve from the test host bundle")

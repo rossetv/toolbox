@@ -18,6 +18,7 @@ final class HistoryStoreTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("history-store-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(root)
         return root
     }
 

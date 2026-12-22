@@ -278,7 +278,7 @@ final class VisionOCRTests: XCTestCase {
     }
 
     private static func scanPDF(_ pages: [CGImage]) throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("scan-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("scan.pdf")
         var box = CGRect(x: 0, y: 0, width: 595, height: 842)
         let pdf = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &box, nil))
         for page in pages {

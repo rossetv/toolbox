@@ -2114,6 +2114,7 @@ final class QueuePassTests: XCTestCase {
     private func sameNamedFiles() throws -> [URL] {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("same-name-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(root)
         let source = try Fixtures.imagePDF()
         return try ["first", "second"].map { name in
             let folder = root.appendingPathComponent(name, isDirectory: true)
@@ -2445,6 +2446,7 @@ final class QueuePassTests: XCTestCase {
     func testBatchWithLockedRowRecordsSuccessCountAndFailureNote() async throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("f6b-locked-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(tmp)
         let outputFolder = tmp.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: outputFolder, withIntermediateDirectories: true)
         let history = HistoryStore(directory: tmp.appendingPathComponent("history", isDirectory: true))

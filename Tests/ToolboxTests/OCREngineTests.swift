@@ -584,6 +584,7 @@ extension OCREngineTests {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ocr-split-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical
     }
 
@@ -618,8 +619,7 @@ extension OCREngineTests {
         }
         let image = try XCTUnwrap(bmp.makeImage())
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rotated-word-scan-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("rotated-word-scan.pdf")
         var media = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &media, nil))
         pdf.beginPDFPage(nil)

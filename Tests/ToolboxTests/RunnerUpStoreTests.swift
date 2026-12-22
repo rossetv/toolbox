@@ -19,6 +19,7 @@ final class RunnerUpStoreTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("runner-up-store-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir
     }
 

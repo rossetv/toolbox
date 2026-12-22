@@ -1364,8 +1364,10 @@ final class QueueViewStateTests: XCTestCase {
     /// roots its own) gets a temp-directory `HistoryStore` — never the developer's real
     /// `history.json` (F6's own hermeticity rule).
     private func makeHermeticHistory() -> HistoryStore {
-        HistoryStore(directory: FileManager.default.temporaryDirectory
-            .appendingPathComponent("qvst-\(UUID().uuidString)", isDirectory: true))
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qvst-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(folder)
+        return HistoryStore(directory: folder)
     }
 
     private func makeView(model: QueueViewModel) -> QueueView {
