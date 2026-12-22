@@ -31,8 +31,8 @@ struct VisionOCR {
 
     /// One Vision request over one image. It blocks its thread.
     var read: @Sendable (CGImage, OCROptions) throws -> [Line] = VisionOCR.readWithVision
-    /// For the whole second reading of a page. It normally takes a few seconds at most, but Vision
-    /// has been seen to stall for minutes inside one request.
+    /// For the whole second reading of a page. A slow or busy Mac can take tens of seconds, and
+    /// Vision has been seen to stall for minutes inside one request.
     var secondReadingLimit: TimeInterval = 60
 
     /// Recognise text in `image`. `options.accuracy` selects the recognition level and
@@ -49,38 +49,43 @@ struct VisionOCR {
         }
     }
 
-    /// A second reading of a page that gave nothing whole, in 2 x 3 overlapping parts. Returns
-    /// nothing if it outlasts `secondReadingLimit`.
-    func recogniseInParts(_ image: CGImage, options: OCROptions) async throws -> [PositionedText] {
-        let (results, continuation) = AsyncStream.makeStream(of: [PositionedText].self)
+    /// A second reading of a page that gave nothing whole, in 2 x 3 overlapping parts. When it
+    /// outlasts `secondReadingLimit`, returns the parts read by then and says so.
+    func recogniseInParts(_ image: CGImage,
+                          options: OCROptions) async throws -> (runs: [PositionedText], timedOut: Bool) {
+        let (ended, continuation) = AsyncStream.makeStream(of: Bool.self)    // true: at the limit
+        let found = OSAllocatedUnfairLock(initialState: [PositionedText]())
         // A request that has stalled cannot be interrupted, so nothing here waits for its thread:
         // the thread is left to finish by itself and reads no further part.
         let abandoned = OSAllocatedUnfairLock(initialState: false)
         DispatchQueue.global(qos: .userInitiated).async { [read] in
-            var found: [PositionedText] = []
             for row in 0..<Self.rows {
                 for column in 0..<Self.columns {
                     guard !abandoned.withLock({ $0 }) else { return }
                     // A part that cannot be read leaves the page as the whole reading left it.
-                    found += (try? Self.readPart(column: column, row: row, of: image) {
+                    let part = (try? Self.readPart(column: column, row: row, of: image) {
                         try read($0, options)
                     }) ?? []
+                    found.withLock { $0 += part }
                 }
             }
-            continuation.yield(found)
+            continuation.yield(false)
             continuation.finish()
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + secondReadingLimit) {
-            continuation.yield([])
+        Self.limits.asyncAfter(deadline: .now() + secondReadingLimit) {
+            continuation.yield(true)
             continuation.finish()
         }
         defer { abandoned.withLock { $0 = true } }
-        // Also returns, with nothing, as soon as the task is cancelled.
-        var iterator = results.makeAsyncIterator()
-        let found = await iterator.next()
+        // Also returns as soon as the task is cancelled.
+        var iterator = ended.makeAsyncIterator()
+        let timedOut = await iterator.next() ?? false
         try Task.checkCancellation()
-        return found ?? []
+        return (found.withLock { $0 }, timedOut)
     }
+
+    /// A queue of its own gets a thread even when stalled requests have filled the shared pool.
+    private static let limits = DispatchQueue(label: "Toolbox.VisionOCR.limits")
 
     private static let columns = 2
     private static let rows = 3
@@ -133,6 +138,7 @@ struct VisionOCR {
         }
     }
 
+    @Sendable
     private static func readWithVision(_ image: CGImage, options: OCROptions) throws -> [Line] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = options.accuracy == .fast ? .fast : .accurate

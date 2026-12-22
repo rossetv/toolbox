@@ -9,6 +9,12 @@ import CoreGraphics
 import Foundation
 import PDFKit
 
+/// The files attached to the PDF cannot be shown to have come through, because one of them is too
+/// large to compare.
+struct AttachmentTooLargeError: LocalizedError {
+    var errorDescription: String? { "Has an attached file too large to check. Left unchanged." }
+}
+
 /// Re-validates a compressed/OCR'd output before it is called done (spec §5.4). Asserts the
 /// output opens, has the **same page count** as the input, and that N sample pages **render
 /// without error and are non-blank** — catching blank-page / stream corruption that "it opens"
@@ -23,7 +29,8 @@ struct OutputValidator {
         self.service = service
     }
 
-    func validate(input: URL, output: URL, samplePages: Int = 3) throws -> Bool {
+    func validate(input: URL, output: URL, samplePages: Int = 3,
+                  comparingAttachments: Bool = true) throws -> Bool {
         // An input that cannot be read in order is still a fair, if weaker, reference.
         // Only a wrong hint table can be put right, and checking every page of a long file is slow.
         let orderedInput = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
@@ -32,8 +39,11 @@ struct OutputValidator {
             return false
         }
         guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount,
-              outputDoc.keepsAttachedFiles(of: inputDoc),
               !(PDFDocument.isLinearised(output) && outputDoc.hasMisplacedPages()) else {
+            return false
+        }
+        if comparingAttachments, !outputDoc.keepsAttachedFiles(of: inputDoc) {
+            guard inputDoc.canCompareAttachedFiles() else { throw AttachmentTooLargeError() }
             return false
         }
 

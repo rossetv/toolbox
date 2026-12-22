@@ -78,12 +78,19 @@ extension PDFDocument {
         fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
     }
 
+    /// False when an attached file is larger than `keepsAttachedFiles` will compare.
+    func canCompareAttachedFiles(largest: Int = largestComparedFile) -> Bool {
+        attachedFileDigests(largest: largest) != nil
+    }
+
+    static var largestComparedFile: Int { 200_000_000 }
+
     /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
     /// document byte for byte. Ghostscript can cut one short and still report success.
     ///
     /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
     ///   bytes than this counts as not kept.
-    func keepsAttachedFiles(of source: PDFDocument, largest: Int = 200_000_000) -> Bool {
+    func keepsAttachedFiles(of source: PDFDocument, largest: Int = largestComparedFile) -> Bool {
         guard attachedFileCount >= source.attachedFileCount,
               let expected = source.attachedFileDigests(largest: largest) else { return false }
         return expected.isEmpty

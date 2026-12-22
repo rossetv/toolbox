@@ -113,7 +113,9 @@ final class OutputValidatorTests: XCTestCase {
             Fixtures.rawObject(4, "<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>"),
             Fixtures.rawStream(5, body: Data("small".utf8), extraKeys: "/Params << /Size 900000000 >>"),
         ], root: 1, name: "huge.pdf")
-        XCTAssertFalse(try validator.validate(input: file, output: file))
+        XCTAssertThrowsError(try validator.validate(input: file, output: file)) {
+            XCTAssertTrue($0.localizedDescription.contains("too large to check"), $0.localizedDescription)
+        }
     }
 
     func testPageCountMismatchFails() throws {

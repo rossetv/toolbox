@@ -243,6 +243,8 @@ struct OCREngine {
         var skipped = 0
         var ocrPages = 0
         var retainedRuns = 0
+        // One stalled page costs a minute and a thread; the document's other pages must not.
+        var secondReadingStalled = false
 
         for i in 0..<count {
             try Task.checkCancellation()
@@ -262,7 +264,9 @@ struct OCREngine {
                 ocrPages += 1
                 var boxes = try await vision.recognise(image, options: options)
                 // Very small print can come back empty from a whole page and still be read in parts.
-                if boxes.isEmpty { boxes = try await vision.recogniseInParts(image, options: options) }
+                if boxes.isEmpty, !secondReadingStalled {
+                    (boxes, secondReadingStalled) = try await vision.recogniseInParts(image, options: options)
+                }
                 if !boxes.isEmpty {
                     retainedRuns = try Self.accumulate(runs: retainedRuns, adding: boxes.count)
                     pageText[i] = boxes
@@ -308,7 +312,9 @@ struct OCREngine {
         // left on disk where the caller asked for a sound one.
         var sound = false
         defer { if !sound { try? FileManager.default.removeItem(at: output) } }
-        guard try validator.validate(input: target, output: output) else {
+        // The attached files need no comparing: `validateOCROutput` holds the original bytes to be
+        // unchanged, and comparing would refuse a sound file over the size of an attachment.
+        guard try validator.validate(input: target, output: output, comparingAttachments: false) else {
             throw OCRError.validationFailed
         }
         try validateOCROutput(input: target, output: output,

@@ -54,7 +54,7 @@ final class VisionOCRTests: XCTestCase {
             }
         })
 
-        let runs = try await ocr.recogniseInParts(try Self.blankImage(), options: OCROptions())
+        let runs = try await ocr.recogniseInParts(try Self.blankImage(), options: OCROptions()).runs
 
         XCTAssertEqual(runs.map(\.text), ["(kept", "seam."])
         let seam = try XCTUnwrap(runs.last?.boundingBox)
@@ -80,12 +80,72 @@ final class VisionOCRTests: XCTestCase {
             return []
         }, secondReadingLimit: 0.2)
 
-        let runs = try await ocr.recogniseInParts(try Self.blankImage(), options: OCROptions())
+        let reading = try await ocr.recogniseInParts(try Self.blankImage(), options: OCROptions())
 
-        XCTAssertTrue(runs.isEmpty)
+        XCTAssertTrue(reading.timedOut)
+        XCTAssertTrue(reading.runs.isEmpty)
         await fulfillment(of: [first], timeout: 2)
         gate.signal()
         await fulfillment(of: [second], timeout: 0.2)
+    }
+
+    func testTheLimitKeepsThePartsAlreadyRead() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let ocr = VisionOCR(read: { _, _ in
+            guard calls.withLock({ count in count += 1; return count }) == 1 else {
+                gate.wait()
+                return []
+            }
+            return [Self.line("early", [("early", CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.1))])]
+        }, secondReadingLimit: 0.5)
+
+        let reading = try await ocr.recogniseInParts(try Self.blankImage(), options: OCROptions())
+
+        XCTAssertTrue(reading.timedOut)
+        XCTAssertEqual(reading.runs.map(\.text), ["early"])
+    }
+
+    func testOneStalledPageEndsSecondReadingsForTheDocument() async throws {
+        let url = try Self.scanPDF([CGImage](repeating: try Self.bitmap().image(), count: 3))
+        defer { try? FileManager.default.removeItem(at: url) }
+        let gate = DispatchSemaphore(value: 0)
+        defer { for _ in 0..<3 { gate.signal() } }
+        let parts = OSAllocatedUnfairLock(initialState: 0)
+        let engine = OCREngine(vision: VisionOCR(read: { image, _ in
+            // A part is narrower than the 2,480 pixels a page is rendered at.
+            if image.width < 2000 {
+                parts.withLock { $0 += 1 }
+                gate.wait()
+            }
+            return []
+        }, secondReadingLimit: 0.2))
+
+        _ = try await engine.recognise(url, options: OCROptions()) { _ in }
+
+        XCTAssertEqual(parts.withLock { $0 }, 1)
+    }
+
+    func testTheLimitFiresThoughEveryPooledThreadIsBlocked() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let threads = 80   // more than the shared pool will ever start
+        let release = { for _ in 0..<threads { gate.signal() } }
+        // A thread of its own, so that a limit which needs the pool still ends the test.
+        let watchdog = Thread {
+            Thread.sleep(forTimeInterval: 4)
+            release()
+        }
+        defer { release() }   // the pool must be free again for the next test
+        for _ in 0..<threads { DispatchQueue.global(qos: .userInitiated).async { gate.wait() } }
+        watchdog.start()
+        let ocr = VisionOCR(read: { _, _ in [] }, secondReadingLimit: 0.2)
+        let image = try Self.blankImage()
+        let started = Date()
+
+        _ = try await ocr.recogniseInParts(image, options: OCROptions())
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
     }
 
     func testCancelEndsAStalledSecondReading() async throws {

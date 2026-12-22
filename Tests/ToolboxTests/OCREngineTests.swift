@@ -468,6 +468,27 @@ extension OCREngineTests {
         XCTAssertEqual(recognised.outcome, .tooFaint)
     }
 
+    /// Adding text only appends, so the attached files need no comparing, whatever their size.
+    func testTextIsAddedToAFileWithAnAttachmentTooLargeToCompare() throws {
+        let file = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles "
+                               + "<< /Names [(a.txt) 4 0 R] >> >> >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>"),
+            Fixtures.rawObject(4, "<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>"),
+            Fixtures.rawStream(5, body: Data("small".utf8), extraKeys: "/Params << /Size 900000000 >>"),
+        ], root: 1, name: "huge.pdf")
+        let output = file.deletingLastPathComponent().appendingPathComponent("searchable-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let run = PositionedText(text: "Invoice", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1))
+        let recognised = RecognisedDocument(pageText: [0: [run]], geometry: [:], pagesRecognised: 1,
+                                            pagesSkipped: 0, pageCount: 1)
+
+        try OCREngine().append(recognised, to: file, output: output)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    }
+
     // MARK: a text layer the font cannot hold
 
     func testALayerThatWouldBeMostlyQuestionMarksIsLostThoughOneRunSurvives() {
