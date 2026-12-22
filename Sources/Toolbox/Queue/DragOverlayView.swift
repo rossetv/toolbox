@@ -26,6 +26,8 @@ struct DragOverlayView: View {
 
     var body: some View {
         ZStack {
+            // Nearly opaque: the queue underneath has text where this screen puts its own.
+            Theme.Colors.surface.opacity(0.97)
             Theme.Colors.accent.opacity(0.05)
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8]))
@@ -76,6 +78,10 @@ struct DragOverlayView: View {
                     .background(Theme.Colors.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.Colors.stroke, lineWidth: 1))
                     .offset(x: 44, y: -30)
+                    // Arrives with the last page, not ahead of the fan.
+                    .offset(y: hasEntered || reduceMotion ? 0 : 45)
+                    .opacity(hasEntered || reduceMotion ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.5).delay(0.14), value: hasEntered)
             }
         }
         .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 6)
