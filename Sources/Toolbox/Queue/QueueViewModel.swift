@@ -3652,6 +3652,8 @@ final class QueueViewModel: ObservableObject {
               let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return false }
 
         switchesInFlight.insert(job.id)
+        // What an earlier press said is not about this one.
+        clearKeptNote(job.id)
         // Cleared before every return except the hand-off to `rerunForSwitch`, which owns clearing
         // it itself once its (possibly still in-flight) work actually finishes. Every other return
         // path below already calls `publishJobs()` for its own reason, so the defer does not need to.
@@ -3712,8 +3714,13 @@ final class QueueViewModel: ObservableObject {
             // row still OWNS that path, and that an allocation must be kept off it by the record
             // rather than by the file happening to exist. Dropping the slot frees a name the row
             // still owns; the card the popover keeps listing simply re-reports this same message.
-            noteKept(job.id, "That version is no longer available — recompress at "
-                                     + "\(parked.preset.title) to get it back.")
+            // Offered only where it can be done: not at the quality in use, which has nothing to redo,
+            // and not for a copy of the original, which no quality makes.
+            let canRemake = parked.preset != row.rowPreset && parked.variant != .original
+                && !isFutileAttempt(job.id, at: parked.preset)
+                && FileStamp(job.url) != nil && !Self.isFromAnotherOriginal(parked, now: FileStamp(job.url))
+            noteKept(job.id, "That version is no longer available"
+                     + (canRemake ? " — recompress at \(parked.preset.title) to get it back." : "."))
             publishJobs()
             return false
         }
@@ -3844,9 +3851,13 @@ final class QueueViewModel: ObservableObject {
     /// leave the previous attempt's failure note.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
         forgetRefusedRead(id)
-        guard var note = recompressErrors[id] else { return }
-        if let kept = keptVersionNotes[id] { note = note.replacingOccurrences(of: kept, with: "") }
-        note = note.trimmingCharacters(in: .whitespaces)
+        clearKeptNote(id)
+    }
+
+    /// Drops what was said about a version that was kept, and leaves where a new file went.
+    private func clearKeptNote(_ id: ToolJob.ID) {
+        guard var note = recompressErrors[id], let kept = keptVersionNotes.removeValue(forKey: id) else { return }
+        note = note.replacingOccurrences(of: kept, with: "").trimmingCharacters(in: .whitespaces)
         recompressErrors[id] = note.isEmpty ? nil : note
     }
 

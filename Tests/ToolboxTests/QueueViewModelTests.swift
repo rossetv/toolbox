@@ -2619,6 +2619,39 @@ final class QueueViewModelTests: XCTestCase {
                        "a message beside the row, never a failure that hides a good result")
     }
 
+    /// A row back on its untouched original, with the Balanced result parked and then lost.
+    private func lostVersionAtTheQualityInUse() async throws -> (env: HeavyEnv, job: ToolJob) {
+        let env = try HeavyEnv()
+        env.model.preset = .balanced
+        let job = try await env.runToDone()
+        await env.model.useCard(.originalReference, for: job)
+        try FileManager.default.removeItem(at: try XCTUnwrap(env.model.versions(for: job)?.previous?.url))
+        await env.model.useVersion(.previous, for: job)
+        return (env, job)
+    }
+
+    func testALostVersionAtTheQualityInUseIsNotOfferedAgain() async throws {
+        let (env, job) = try await lostVersionAtTheQualityInUse()
+
+        XCTAssertEqual(env.model.recompressErrors[job.id], "That version is no longer available.")
+    }
+
+    func testAnEarlierNoteDoesNotComeBackWhenARebuildIsCancelled() async throws {
+        let (env, job) = try await lostVersionAtTheQualityInUse()
+        let model = env.model
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertNil(model.recompressErrors[job.id])
+    }
+
     /// The mirror image of the test above, and the one that matters most: the swap FAILS while the
     /// previous version is still perfectly present on disk. The swap's first step renames the
     /// SHIPPED file inside the output folder and never touches the parked file, so a read-only
