@@ -407,6 +407,8 @@ final class QueueViewModel: ObservableObject {
     /// The queue's own jobs, unmodified — `jobs` above is derived from this plus the local
     /// estimate/analysing state below.
     private var rawJobs: [ToolJob] = []
+    /// Rows are leaving the queue one by one: their state is swept once, after the last.
+    private var isClearing = false
     /// Per-job analysis — every preset's prediction plus the classification behind them, computed
     /// once, so changing preset is a lookup and the recompress prediction (R16) can tell whether
     /// the engine path repeats.
@@ -465,14 +467,18 @@ final class QueueViewModel: ObservableObject {
         // `pruneStaleEstimateState()` wrongly cancelled brand-new estimation tasks. Subscribing
         // synchronously means `rawJobs` is never behind what `queue.jobs` already reflects.
         cancellable = queue.$jobs.sink { [weak self] jobs in
-            guard let self else { return }
-            self.rawJobs = jobs
-            self.ingestCompletedJobs()
-            self.recordTerminalRunRows()
-            self.recordRowDurations()
-            self.pruneStaleEstimateState()
-            self.publishJobs()
+            guard let self, !self.isClearing else { return }
+            self.queueChanged(jobs)
         }
+    }
+
+    private func queueChanged(_ jobs: [ToolJob]) {
+        rawJobs = jobs
+        ingestCompletedJobs()
+        recordTerminalRunRows()
+        recordRowDurations()
+        pruneStaleEstimateState()
+        publishJobs()
     }
 
     /// Hold off idle sleep for as long as a run or a version rebuild is going on.
@@ -1283,6 +1289,7 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
+        publishJobs()
     }
 
     /// The Problems screen's Skip: the row stays in the list, untouched, but is excluded from the
@@ -1411,8 +1418,11 @@ final class QueueViewModel: ObservableObject {
         // reservations (spec §6.5), so re-adding a same-named file is not pushed onto a suffix by
         // a ledger entry nothing owns any more.
         let skipped = skippedRows
+        isClearing = true
         queue.removeCompleted()
         for id in skipped { queue.remove(id) }
+        isClearing = false
+        queueChanged(queue.jobs)
     }
 
     private func isFinished(_ job: ToolJob) -> Bool {
@@ -1541,12 +1551,15 @@ final class QueueViewModel: ObservableObject {
             // Only once every leg has unwound: a row that delivered keeps both its files, however
             // late its second one is recorded.
             if runCancelled {
-                for job in queue.jobs {
-                    if case .done = job.state { continue }
-                    guard let url = alternates[job.id],
-                          // A row that failed gave the name back; another may own the file now.
-                          !reservedKeys(excluding: [job.id])
-                              .contains(FileNaming.reservationKey(for: url)) else { continue }
+                let unfinished = Set(queue.jobs.filter {
+                    if case .done = $0.state { return false }
+                    return true
+                }.map(\.id))
+                // A row that failed gave the name back; a finished one may own the file now. Worked
+                // out once: it looks at every name in the queue, on the main thread.
+                let owned = reservedKeys(excluding: unfinished)
+                for (id, url) in alternates where unfinished.contains(id)
+                    && !owned.contains(FileNaming.reservationKey(for: url)) {
                     store.discard(url)
                 }
             }
@@ -2394,10 +2407,10 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: per-file estimate
 
+    /// The caller publishes, once for however many rows it schedules.
     private func scheduleEstimate(for job: ToolJob) {
         estimationTasks[job.id]?.cancel()
         analysingIDs.insert(job.id)
-        publishJobs()
         // The estimator prices every preset in one pass, so the preset half of the rebuild rule
         // is its own; what only this side knows is the row's opt-out (spec §6.7 honesty — a row
         // that will not be rebuilt must not be priced from the rebuild's reduction).

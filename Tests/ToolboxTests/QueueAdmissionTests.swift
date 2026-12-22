@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import Combine
 import XCTest
 @testable import Toolbox
 
@@ -87,6 +88,60 @@ final class QueueAdmissionTests: XCTestCase {
         env.model.add([env.input])
 
         XCTAssertEqual(env.model.jobs.count, 2)
+    }
+
+    /// Rows that list a file without having to read one.
+    private func absentFiles(_ count: Int) -> [URL] {
+        (0..<count).map { URL(fileURLWithPath: "/absent-\(UUID().uuidString)/\($0).pdf") }
+    }
+
+    /// How often the list is rebuilt, each time from every row, while `work` runs.
+    private func rebuilds(of model: QueueViewModel, during work: () -> Void) -> Int {
+        var count = 0
+        let watching = model.$jobs.dropFirst().sink { _ in count += 1 }
+        defer { watching.cancel() }
+        work()
+        return count
+    }
+
+    func testAddingManyFilesDoesNotRebuildTheListForEachOne() throws {
+        let model = try HeavyEnv().model
+        XCTAssertLessThan(rebuilds(of: model) { model.add(absentFiles(40)) }, 5)
+        XCTAssertEqual(model.jobs.count, 40)
+    }
+
+    func testClearingManySkippedFilesDoesNotRebuildTheListForEachOne() throws {
+        let model = try HeavyEnv().model
+        model.add(absentFiles(40))
+        for job in model.jobs { model.setSkipped(true, for: job.id) }
+
+        XCTAssertLessThan(rebuilds(of: model) { model.clearFinished() }, 5)
+
+        XCTAssertTrue(model.jobs.isEmpty)
+        XCTAssertTrue(model.skippedRows.isEmpty)
+    }
+
+    /// Comparing every row's names with every other's takes many seconds at this size, all of it
+    /// on the main thread. The limit is far above what one look at each name needs.
+    func testCancellingALongListDoesNotHoldTheWindow() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        _ = try await addOne(env)
+        model.add(absentFiles(300))
+        try await waitUntil(timeout: 60) {
+            model.inspections.count == 301 && model.jobs.allSatisfy { $0.state != .analysing }
+        }
+        let gate = Gate()
+        env.stub.gate = gate
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount >= 1 }
+
+        model.cancel()
+        let start = Date()
+        await gate.open()
+        try await waitUntil(timeout: 120) { !model.isRunning }
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
     }
 
     // MARK: staying awake
@@ -204,6 +259,36 @@ final class QueueAdmissionTests: XCTestCase {
         await gate.open()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
 
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    /// Someone saves over the target while its text is being added.
+    private struct EditedDuringAppend: OCRing {
+        let base: StubOCREngine
+        let edit: Data
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            try await base.recognise(input, options: options, progress: progress)
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try base.append(recognised, to: target, output: output)
+            try edit.write(to: target, options: .atomic)
+        }
+    }
+
+    func testAFileEditedWhileItsTextIsBeingAddedKeepsTheEdit() async throws {
+        let (_, ocr) = try readingEnv()
+        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
+        env.model.ocrOn = true
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
         XCTAssertEqual(try Data(contentsOf: url), notes)
     }
 
