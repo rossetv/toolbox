@@ -95,6 +95,24 @@ final class LockedCompressTests: XCTestCase {
         XCTAssertLessThan(TestSupport.fileSize(result) * 4, TestSupport.fileSize(file), "the image is as large as before")
     }
 
+    /// Ghostscript would put an attached file in the portfolio's place, and count the pages anew.
+    func testAFileThatWouldLoseAPartIsRefusedBeforeGhostscriptRuns() async throws {
+        let undercounted = try LockedFixtures.adding([(2, "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 1 >>")],
+                                                     to: LockedFixtures.pdf())
+        XCTAssertEqual(try LockedPDF(opening: undercounted, password: password).document.pageCount, 1, "precondition")
+        try await assertRefused(undercounted) { $0 is DamagedPagesError }
+        try await assertRefused(LockedFixtures.attaching("kept", to: LockedFixtures.pdf(), portfolio: true)) {
+            $0 is AttachedFilesError
+        }
+    }
+
+    /// Ghostscript takes a colon for the end of a path.
+    func testOnlyACopyWithItsFixedNameIsTaken() async throws {
+        let named = folder.appendingPathComponent("a:b.pdf")
+        try FileManager.default.copyItem(at: LockedFixtures.pdf(), to: named)
+        try await assertRefused(named) { $0 is CompressError }
+    }
+
     // MARK: - The password stays inside
 
     func testOthersOnThisMacCannotSeeThePassword() async throws {
@@ -212,6 +230,18 @@ final class LockedCompressTests: XCTestCase {
             self.result = result
             return result
         }
+    }
+
+    private func assertRefused(_ file: URL, line: UInt = #line, as expected: (Error) -> Bool) async throws {
+        let runner = try AlteringRunner()
+        do {
+            _ = try await CompressEngine(runner: runner).compress(
+                LockedPDF(opening: file, password: password), preset: .balanced, in: folder) { _ in }
+            XCTFail("not refused", line: line)
+        } catch {
+            XCTAssertTrue(expected(error), "\(error)", line: line)
+        }
+        XCTAssertEqual(runner.arguments, [], "Ghostscript ran", line: line)
     }
 
     private func compressed(_ source: LockedPDF) async throws -> URL {

@@ -161,14 +161,7 @@ struct CompressEngine {
         case .encrypted: throw CompressError.encrypted
         case .corrupt: throw CompressError.corrupt
         }
-        // Ghostscript turns a portfolio into one of its attached files, without the cover.
-        let source = PDFDocument(url: input)
-        if let source, source.isPortfolio, source.attachedFileCount > 0 {
-            throw AttachedFilesError()
-        }
-        if source?.holdsUncountedPages == true {
-            throw DamagedPagesError()
-        }
+        if let source = PDFDocument(url: input) { try Self.refuseWhatWouldBeLost(of: source) }
 
         let inputSize = Self.fileSize(input)
 
@@ -418,6 +411,13 @@ struct CompressEngine {
                           shippedVariant: .plain, runnerUp: parkedHybrid)
     }
 
+    /// Throws for a document that Ghostscript would lose a part of and still report success.
+    private static func refuseWhatWouldBeLost(of source: PDFDocument) throws {
+        // Ghostscript turns a portfolio into one of its attached files, without the cover.
+        if source.isPortfolio, source.attachedFileCount > 0 { throw AttachedFilesError() }
+        if source.holdsUncountedPages { throw DamagedPagesError() }
+    }
+
     /// Compresses a protected file into a new one in `folder`, locked the way the source is, and
     /// returns it once the lock and the page count are proven. Its size and its content are not
     /// compared with the source's. When this throws, it leaves no file.
@@ -426,12 +426,18 @@ struct CompressEngine {
     /// rebuilds of scans, which write plain files, are not tried.
     ///
     /// - Parameters:
-    ///   - source: opened from a private copy, as gs cannot be given a path in the user's folders.
+    ///   - source: opened from a private copy, as gs cannot be given a path in the user's folders. The
+    ///     copy must be named `LockedPDF.copyName`: gs reads some characters of a path as its own.
     ///   - folder: private to the app.
     func compress(_ source: LockedPDF,
                   preset: CompressPreset,
                   in folder: URL,
                   progress: @escaping (Double) -> Void) async throws -> URL {
+        guard source.url.lastPathComponent == LockedPDF.copyName else {
+            throw CompressError.ghostscriptFailed("the copy is not named \(LockedPDF.copyName)",
+                                                  summary: CompressError.validationFailed.errorDescription)
+        }
+        try await offloadBlocking { try Self.refuseWhatWouldBeLost(of: source.document) }
         let script = try source.script()
         let folder = folder.canonical
         let output = folder.appendingPathComponent("\(UUID().uuidString).pdf")

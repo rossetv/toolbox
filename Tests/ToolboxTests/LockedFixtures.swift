@@ -65,6 +65,31 @@ enum LockedFixtures {
         ], lock: FixtureLock(dictionary: encryption) { body, _ in body }, crossReferenceStream: crossReferenceStream)
     }
 
+    /// `file` with an update that adds these objects, or puts them in the place of others. They are
+    /// written as they are, so what is in their streams reads as noise.
+    static func adding(_ objects: [(Int, String)], to file: URL) throws -> URL {
+        let data = try Data(contentsOf: file)
+        let text = String(decoding: data, as: Unicode.ASCII.self)
+        guard let lock = text.range(of: #"/Encrypt \d+ 0 R /ID \[[^\]]*\]"#, options: .regularExpression) else {
+            throw Fixtures.FixtureError.missingResource
+        }
+        var pdf = try RevisedPDF(continuing: data)
+        try pdf.add(objects, root: 1, trailer: String(text[lock]), size: 100)
+        let url = try Fixtures.uniqueURL(LockedPDF.copyName)
+        try pdf.data.write(to: url)
+        return url
+    }
+
+    /// `file` with one file attached to the document as a whole, as a portfolio when `portfolio`.
+    static func attaching(_ contents: String, to file: URL, portfolio: Bool = false) throws -> URL {
+        try adding([
+            (1, "<< /Type /Catalog /Pages 2 0 R \(portfolio ? "/Collection << /View /D >> " : "")"
+                + "/Names << /EmbeddedFiles << /Names [(a.txt) 50 0 R] >> >> >>"),
+            (50, "<< /Type /Filespec /F (a.txt) /EF << /F 51 0 R >> >>"),
+            (51, "<< /Type /EmbeddedFile /Length \(contents.utf8.count) >>\nstream\n\(contents)\nendstream"),
+        ], to: file)
+    }
+
     private enum Object {
         /// The strings in it must not matter, as they are not encrypted.
         case plain(String)
@@ -106,7 +131,7 @@ enum LockedFixtures {
             out += Data("trailer\n<< /Size \(offsets.count + 1) \(trailer) >>\n".utf8)
         }
         out += Data("startxref\n\(table)\n%%EOF\n".utf8)
-        let url = try Fixtures.uniqueURL("locked.pdf")
+        let url = try Fixtures.uniqueURL(LockedPDF.copyName)
         try out.write(to: url)
         return url
     }
