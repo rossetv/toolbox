@@ -22,7 +22,7 @@ final class OpenedFiles {
 
     var sheetOpen = false {
         didSet {
-            // Deferred: this is set while SwiftUI is evaluating a view, when the queue must not change.
+            // Deferred: this is set while SwiftUI is updating the window, when the queue must not change.
             if oldValue, !sheetOpen, !waiting.isEmpty { later { [weak self] in self?.deliver() } }
         }
     }

@@ -27,7 +27,7 @@ final class AppMenuTests: XCTestCase {
     }
 
     private func menu(_ model: QueueViewModel, sheetOpen: Bool = false) -> FileMenu {
-        FileMenu(model: model, sheetOpen: sheetOpen, openedFiles: OpenedFiles(), showRecentBatches: {})
+        FileMenu(model: model, sheetOpen: sheetOpen)
     }
 
     private func addFile(to model: QueueViewModel) throws {
@@ -61,6 +61,41 @@ final class AppMenuTests: XCTestCase {
         XCTAssertFalse(file.canShowRecentBatches)
     }
 
+    func testASheetKeepsCancelFromStoppingTheRunBehindIt() async throws {
+        let gate = Gate()
+        let (model, _) = makeModel(gate: gate)
+        try addFile(to: model)
+        model.compress()
+        XCTAssertTrue(menu(model).canCancel)
+
+        XCTAssertFalse(menu(model, sheetOpen: true).canCancel)
+
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+    }
+
+    private final class ClosableWindow: NSWindow {
+        var closes = 0
+        override func performClose(_ sender: Any?) { closes += 1 }
+    }
+
+    func testCloseTakesTheSheetFirstAndTheWindowNext() {
+        let menu = AppMenu(openedFiles: OpenedFiles())
+        let window = ClosableWindow()
+        var sheetCloses = 0
+        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+
+        menu.close(window: window)
+        XCTAssertEqual(sheetCloses, 1)
+        XCTAssertEqual(window.closes, 0, "closing the window quits the app and loses the list")
+
+        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.close(window: window)
+        XCTAssertEqual(sheetCloses, 1)
+        XCTAssertEqual(window.closes, 1)
+    }
+
     /// The quit question against a real run: it counts the files, and the quit waits for the run
     /// to be over.
     func testStopAndQuitQuitsOnlyOnceTheRunIsOver() async throws {
@@ -74,6 +109,7 @@ final class AppMenuTests: XCTestCase {
         guardian.watch(model)
         var asked = ""
         var runningAtQuit: Bool?
+        guardian.comeForward = {}
         guardian.confirmStop = { asked = $0; return true }
         guardian.finishQuit = { _ in runningAtQuit = model.isRunning }
 

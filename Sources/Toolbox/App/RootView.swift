@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import AppKit
+import Combine
 import SwiftUI
 
 /// The window's single pane (handoff: "the window is one thing"): the update banner, when a
@@ -22,6 +23,7 @@ struct RootView: View {
     @StateObject private var updateChecker = UpdateChecker()
     @AppStorage(UpdateBannerView.dismissKey) private var dismissedVersion = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var wiring: Set<AnyCancellable> = []
 
     /// Weak boxes carry the forward reference without a strong retain cycle: `model`'s
     /// `isUpdating` closure reads `updaterBox.value` and `updater`'s `isBusy` closure reads
@@ -102,28 +104,16 @@ struct RootView: View {
         .animation(slide, value: isShown)
         // A message taking or leaving its own line moves the content too.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: message)
-        .onChange(of: model.isBusyForUpdate) { _, isBusy in
-            if !isBusy { updater.workFinished() }
-        }
-        .onChange(of: updateChecker.available) { updater.releaseChanged() }
         // The content hint alone cannot hold the window open at this size — `.frame` constrains
         // the CONTENT, so a window restored smaller simply clips. `applyMinimumSize` below is
         // the binding constraint: it is the only code that assigns `NSWindow.minSize`.
         .frame(minWidth: 900, minHeight: 640)
         .onAppear {
             WindowSetup.applyMinimumSize(NSSize(width: 900, height: 640))
-            QuitGuard.shared.watch(model)
-            QuitGuard.shared.watch(updater)
-            OpenedFiles.shared.connect { [weak model] in model?.add($0) }
+            wiring = AppWiring.connect(model: model, updater: updater, updateChecker: updateChecker)
         }
-        .focusedSceneValue(\.updateChecker, updateChecker)
         .task { await updateChecker.check() }
     }
-}
-
-private extension QueueViewModel {
-    /// A run, or a version being rebuilt: both need the bundled `gs` the swap would replace.
-    var isBusyForUpdate: Bool { isRunning || !switchesInFlight.isEmpty }
 }
 
 /// A weak, single-slot holder used to pass a not-yet-constructed sibling's eventual reference
