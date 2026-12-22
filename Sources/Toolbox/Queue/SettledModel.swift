@@ -42,10 +42,17 @@ extension QueueViewModel {
 
     func locate(_ id: ToolJob.ID, at url: URL) {
         guard !isRunning, jobs.contains(where: { $0.id == id }) else { return }
+        // In a list that has not run yet, the run is the person's to start.
+        let hasRun = jobs.contains {
+            switch $0.state {
+            case .done, .failed: true
+            case .queued, .analysing, .running: false
+            }
+        }
         QueueByteFormat.forgetSize(of: id)
         rebind(id, to: url)
-        // Start runs every waiting row, so it is pressed here only when this is the sole one.
-        if healthyQueuedCount == 1, armedCount == 0, !jobs.contains(where: { standing(of: $0) == .notRead }) {
+        // Start runs everything that waits, so it is pressed here only when this is all there is.
+        if hasRun, healthyQueuedCount == 1, armedCount == 0, !jobs.contains(where: isUnread) {
             compress()
         }
     }

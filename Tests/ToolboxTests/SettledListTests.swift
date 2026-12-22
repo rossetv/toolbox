@@ -584,7 +584,7 @@ final class SettledListTests: XCTestCase {
         compresses(env)
         let moved = try await addMovedFile(env)
 
-        QueueRowsView.locate(moved, at: env.input, model: env.model)
+        env.model.locate(moved.id, at: env.input)
 
         XCTAssertFalse(env.model.isRunning, "the person has not pressed Start")
         XCTAssertEqual(env.model.jobs.first?.url, env.input)
@@ -600,7 +600,7 @@ final class SettledListTests: XCTestCase {
         try await finished(env)
         let moved = try await addMovedFile(env)
 
-        QueueRowsView.locate(moved, at: env.input, model: env.model)
+        env.model.locate(moved.id, at: env.input)
         try await waitUntil(timeout: 15) { env.stub.callCount == 2 && !env.model.isRunning }
 
         XCTAssertEqual(env.model.jobs.map { env.model.standing(of: $0) }, [.done, .done])

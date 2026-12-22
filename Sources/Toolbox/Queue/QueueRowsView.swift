@@ -691,7 +691,7 @@ struct QueueRowsView: View {
                 meta: "Compressed. This scan could look sharper or be smaller: which do you want?",
                 emphasis: .question,
                 trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
-                canOpen: true, controls: .none)
+                canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
         }
         switch job.state {
         case .queued, .analysing:
@@ -906,13 +906,9 @@ struct QueueRowsView: View {
         idleAction("Skip", model: model) { model.setSkipped(true, for: job.id) }
     }
 
-    /// The queue lets go only of files that have not run; asking it to drop another would lose the
-    /// file's versions and leave the row.
+    /// Any row may go, unless something is at work on its files.
     private static func isRemovable(_ job: ToolJob, model: QueueViewModel) -> Bool {
-        switch job.state {
-        case .queued, .analysing: return !model.isRunning
-        case .running, .done, .failed: return false
-        }
+        !model.isRunning && !model.switchesInFlight.contains(job.id)
     }
 
     /// Everything that changes the queue refuses mid-run (`setSkipped`/`remove`/`rebind`'s own
@@ -927,24 +923,7 @@ struct QueueRowsView: View {
     /// "Locate…": an NSOpenPanel restricted to PDFs, pointing the row at whatever the user picks.
     private static func locateViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
-        locate(job, at: url, model: model)
-    }
-
-    /// In a list that has not run yet, finding a file only points its row at it: the run is the
-    /// person's to start.
-    static func locate(_ job: ToolJob, at url: URL, model: QueueViewModel) {
-        let hasRun = model.jobs.contains {
-            switch $0.state {
-            case .done, .failed: true
-            case .queued, .analysing, .running: false
-            }
-        }
-        if hasRun {
-            model.locate(job.id, at: url)
-        } else {
-            QueueByteFormat.forgetSize(of: job.id)
-            model.rebind(job.id, to: url)
-        }
+        model.locate(job.id, at: url)
     }
 
     // MARK: running

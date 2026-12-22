@@ -1145,15 +1145,20 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertNil(lost.metaLineLimit, "where the file is must never be cut")
     }
 
-    func testOnlyAFileThatHasNotRunCanBeRemoved() async throws {
+    func testAnyRowCanBeRemovedUnlessItIsAtWork() async throws {
         let env = try HeavyEnv()
         let done = try await env.runToDone()
         let waiting = try await env.addRow()
         let job = try XCTUnwrap(env.model.jobs.first { $0.id == waiting })
 
         XCTAssertTrue(QueueRowsView.describe(job: job, model: env.model, state: .ready).canRemove)
-        XCTAssertFalse(QueueRowsView.describe(job: done, model: env.model, state: .ready).canRemove,
-                       "the queue would keep the row and lose its versions")
+        XCTAssertTrue(QueueRowsView.describe(job: done, model: env.model, state: .ready).canRemove)
+        let gate = Gate()
+        env.stub.gate = gate
+        env.model.compress()
+        XCTAssertFalse(QueueRowsView.describe(job: done, model: env.model, state: .working).canRemove)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
     }
 
     func testAScanAsksItsQuestionOnlyWhenTheRowCanAnswerIt() async throws {
