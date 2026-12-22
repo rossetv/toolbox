@@ -537,6 +537,16 @@ final class QueueSavingTests: XCTestCase {
         }
     }
 
+    func testAQualityIsMadeRatherThanAnsweredWithTheCopyOfTheOriginal() async throws {
+        let desk = try await finished()
+        await desk.model.useCard(.originalReference, for: desk.job)
+        try await desk.change(to: .smallestSize)
+
+        desk.model.preset = .balanced
+
+        XCTAssertEqual(desk.model.recompressState(for: desk.job), .armed(.balanced))
+    }
+
     // MARK: making a version again
 
     /// A finished row whose second version has gone, being made again and held in the engine or,
