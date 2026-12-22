@@ -87,6 +87,9 @@ struct LockedPDF {
         }
     }
 
+    /// The name of the private copy that Ghostscript is given.
+    static let copyName = "in.pdf"
+
     let url: URL
     /// The unlocked document, with every page at its own index.
     let document: PDFDocument
@@ -172,7 +175,9 @@ struct LockedPDF {
               case .found(let lock) = Self.lock(of: result),
               lock == Lock(cipher: .rc4(bits: 128), limits: limits),
               let opened = try? Self.open(result, password: password),
-              opened.permissionsStatus == (isOpenedByOwner ? .owner : .user) else { throw Failure.cannotLock }
+              opened.permissionsStatus == (isOpenedByOwner ? .owner : .user),
+              // Whatever the bytes seemed to say, the source has these limits.
+              opened.accessPermissions.rawValue & ~document.accessPermissions.rawValue == 0 else { throw Failure.cannotLock }
         guard opened.pageCount > 0, opened.pageCount == document.pageCount else { throw CompressError.validationFailed }
     }
 
@@ -226,7 +231,7 @@ extension LockedPDF {
                     return .found(lock(at: value.lowerBound, bytes) ?? Lock())
                 }
                 // An older version of the object, or bytes that only look like it, may say otherwise.
-                let locks = locks(inObject: reference, of: data, bytes)
+                let locks = locks(inObject: reference, bytes)
                 guard let first = locks.first, locks.allSatisfy({ $0 == first }) else { return .found(Lock()) }
                 return .found(first)
             }
@@ -244,8 +249,14 @@ extension LockedPDF {
         guard let table = try? PDFWriter.lastStartxref(bytes), bytes.indices.contains(table) else { return nil }
         let start = PDFSyntax.skipSpace(bytes, from: table)
         if PDFSyntax.isKeyword(bytes, at: start, Array("xref".utf8)) {
-            guard let trailer = data.range(of: Data("trailer".utf8), in: start..<data.count) else { return nil }
-            return dictionary(after: trailer.upperBound, bytes)
+            var from = start
+            while let trailer = data.range(of: Data("trailer".utf8), in: from..<data.count) {
+                guard let end = endOfComment(holding: trailer.lowerBound, bytes) else {
+                    return dictionary(after: trailer.upperBound, bytes)
+                }
+                from = end
+            }
+            return nil
         }
         guard let number = PDFSyntax.readToken(bytes, from: start), PDFSyntax.isInteger(number.bytes),
               let generation = PDFSyntax.readToken(bytes, from: number.end),
@@ -257,26 +268,54 @@ extension LockedPDF {
         return stream
     }
 
+    /// The end of the line when a `%` earlier on it makes a comment of what is at `index`, or nil.
+    private static func endOfComment(holding index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {
+        func endsLine(_ byte: UInt8) -> Bool { byte == 0x0A || byte == 0x0D }
+        let line = bytes[..<index].lastIndex(where: endsLine).map { $0 + 1 } ?? 0
+        guard bytes[line..<index].contains(0x25) else { return nil }
+        return bytes[index...].firstIndex(where: endsLine) ?? bytes.count
+    }
+
     /// The lock in each version of the object with this number, or none when there are too many. The
     /// encryption dictionary may not be packed in an object stream (PDF 32000-1 §7.5.7).
-    private static func locks(inObject reference: (num: Int, gen: Int), of data: Data,
-                              _ bytes: UnsafeRawBufferPointer) -> [Lock] {
-        let header = Data("\(reference.num) \(reference.gen) obj".utf8)
+    private static func locks(inObject reference: (num: Int, gen: Int), _ bytes: UnsafeRawBufferPointer) -> [Lock] {
+        let number = Array(String(reference.num).utf8)
         var locks: [Lock] = []
         var versions = 0
         var from = 0
-        while let match = data.range(of: header, in: from..<data.count) {
-            from = match.upperBound
-            guard PDFSyntax.isKeyword(bytes, at: match.lowerBound, Array(header)) else { continue }
+        while from < bytes.count, let base = bytes.baseAddress,
+              let match = memmem(base + from, bytes.count - from, number, number.count) {
+            let start = UnsafeRawPointer(match) - base
+            from = start + number.count
+            guard let body = body(of: reference, numberAt: start..<from, bytes) else { continue }
             versions += 1
             guard versions <= maxVersions else { return [] }
-            if let lock = lock(at: match.upperBound, bytes) { locks.append(lock) }
+            if let lock = lock(at: body, bytes) { locks.append(lock) }
         }
         return locks
     }
 
+    /// Where the object starts whose header has its number at `number`, or nil when that is no such
+    /// header. Any white space may part a header, and so may a comment.
+    private static func body(of reference: (num: Int, gen: Int), numberAt number: Range<Int>,
+                             _ bytes: UnsafeRawBufferPointer) -> Int? {
+        var first = number.lowerBound
+        while first > 0, bytes[first - 1] == 0x30 { first -= 1 }
+        guard first == 0 || !PDFSyntax.isDigit(bytes[first - 1]) else { return nil }
+        let end = min(number.upperBound + maxHeaderBytes, bytes.count)
+        let rest = UnsafeRawBufferPointer(rebasing: bytes[number.upperBound..<end])
+        let generation = PDFSyntax.skipSpace(rest, from: 0)
+        guard generation > 0 else { return nil }
+        let digits = rest[generation...].prefix(while: PDFSyntax.isDigit)
+        guard PDFSyntax.parseInt(Array(digits)) == reference.gen else { return nil }
+        let keyword = PDFSyntax.skipSpace(rest, from: digits.endIndex)
+        guard PDFSyntax.matches(rest, at: keyword, Array("obj".utf8)) else { return nil }
+        return number.upperBound + keyword + 3
+    }
+
     /// Bounds on a file that repeats the object, or never ends it: each version is read apart.
     private static let maxVersions = 16
+    private static let maxHeaderBytes = 256
     private static let maxDictionaryBytes = 16_384
 
     private static func dictionary(after index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {

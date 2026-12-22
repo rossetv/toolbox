@@ -128,6 +128,40 @@ final class LockedPDFTests: XCTestCase {
         XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(LockedPDF.Lock()))
     }
 
+    /// A comment that looks like the lock names fewer limits than the lock itself.
+    func testALockIsFoundHoweverItsHeaderIsWritten() throws {
+        let file = try LockedFixtures.pdf(flags: -3904)
+        let number = try encryptionObject(of: file)
+        let lock = LockedPDF.Lock(cipher: .rc4(bits: 128), limits: -3904)
+        for header in ["\(number) 0\tobj", "\(number)\r\n0\u{0}obj", "\(number)\u{C}0 obj", "\(number) 0%-\nobj"] {
+            let what = header.debugDescription
+            // As long as before, so that the table still leads to it.
+            let written = try altered(file) { data in
+                let old = Data("\(number) 0 obj\n<< /Filter /Standard /V".utf8)
+                var new = Data("\(header)<</Filter/Standard/V".utf8)
+                new += Data(repeating: 0x20, count: old.count - new.count)
+                var data = data
+                data.replaceSubrange(try XCTUnwrap(data.range(of: old)), with: new)
+                return data
+            }
+            XCTAssertEqual(LockedPDF.protection(of: written), .needsPassword(lock), what)
+
+            let disguised = try appending("%\(number) 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>", to: written)
+            let source = try LockedPDF(opening: disguised, password: password)
+            XCTAssertThrowsError(try source.script(), what)
+        }
+    }
+
+    func testATrailerInACommentIsNotTheTrailer() throws {
+        let file = try altered(LockedFixtures.pdf(flags: -3904)) { data in
+            let trailer = try XCTUnwrap(data.range(of: Data("trailer".utf8)))
+            return data[..<trailer.lowerBound] + Data("%trailer << /Encrypt 90 0 R >>\n".utf8) + data[trailer.lowerBound...]
+                + Data("%90 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>\n".utf8)
+        }
+        XCTAssertEqual(LockedPDF.protection(of: file),
+                       .needsPassword(.init(cipher: .rc4(bits: 128), limits: -3904)))
+    }
+
     /// Read to its end from every repeat, a file of this size would take many minutes.
     func testAFileThatRepeatsItsLockIsAnsweredAtOnce() throws {
         let file = try LockedFixtures.pdf()
@@ -237,6 +271,31 @@ final class LockedPDFTests: XCTestCase {
     }
 
     /// PDFKit opens each of them, and says it has no limits.
+    /// The header of its lock is too long to be found, and an older one names fewer limits.
+    func testAResultWithARightThatMacOSDeniesOnTheSourceIsRefused() throws {
+        let whole = try LockedFixtures.pdf(flags: -3904)
+        let number = try encryptionObject(of: whole)
+        let source = try altered(whole) { data in
+            let object = try XCTUnwrap(data.range(of: Data("\(number) 0 obj\n".utf8)))
+            let end = try XCTUnwrap(data.range(of: Data("xref".utf8), in: object.upperBound..<data.count))
+            let table = end.lowerBound
+            let body = data[object.upperBound..<table]
+            let entry = try XCTUnwrap(data.range(of: Data(String(format: "%010d 00000 n", object.lowerBound).utf8)))
+            let limits = try XCTUnwrap(data.range(of: Data("/P -3904".utf8), in: object.upperBound..<table))
+            var data = data
+            let moved = Data("\(number) %\(String(repeating: "-", count: 1000))\n0 obj\n".utf8) + body
+            data.replaceSubrange(entry, with: Data(String(format: "%010d 00000 n", data.count).utf8))
+            data.replaceSubrange(limits, with: Data("/P -4   ".utf8))
+            return data + moved + Data("startxref\n\(table)\n%%EOF\n".utf8)
+        }
+        let opened = try LockedPDF(opening: source, password: password)
+        XCTAssertFalse(opened.document.allowsCopying, "precondition")
+        XCTAssertNoThrow(try opened.script(), "precondition")
+        XCTAssertThrowsError(try opened.check(LockedFixtures.pdf(flags: -4))) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock)
+        }
+    }
+
     func testLimitsThatCannotBeReadAreNotDropped() throws {
         for user in ["", password] {
             let whole = try LockedFixtures.pdf(user: user, flags: -12)
