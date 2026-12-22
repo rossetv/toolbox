@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 /// One recognised text run and where Vision saw it. `boundingBox` is **Vision-normalised**:
@@ -112,10 +113,13 @@ struct PDFWriter {
     /// and the grown output buffer. With `OCRViewModel`'s two concurrent jobs that is six times
     /// the file size resident, which on a large scan is a jetsam kill that takes every other
     /// queued job with it.
+    ///
+    /// Returns what was added, for `AddedTextGuard` to hold the result to.
+    @discardableResult
     func appendTextLayer(to input: URL,
                          output: URL,
                          pageText: [Int: [PositionedText]],
-                         geometry: [Int: PageGeometry]) throws {
+                         geometry: [Int: PageGeometry]) throws -> AddedText {
         // Belt to the engines' own §3.1 guard: `stream` deletes `output` before writing, so
         // writer-level identity here is the last stop before an overwrite of the user's input.
         // Same recipe as the engines' guard — canonical, Unicode-normalised, case-folded — so
@@ -134,19 +138,92 @@ struct PDFWriter {
         guard !targets.isEmpty else {
             // Nothing to add — emit the original bytes verbatim (a valid no-op output).
             try Self.stream(data, to: output)
-            return
+            return AddedText(font: "", digests: [:])
         }
 
         // Parse inside the mapping. `UnsafeRawBufferPointer` is always zero-based, which keeps
         // every offset in the parser unambiguous.
-        let appended = try data.withUnsafeBytes { raw in
+        let update = try data.withUnsafeBytes { raw in
             try Self.buildIncrementalSection(raw.bindMemory(to: UInt8.self),
                                              baseLength: data.count,
                                              targets: targets,
                                              pageText: pageText,
                                              geometry: geometry)
         }
-        try Self.stream(data, to: output, appending: appended)
+        try Self.stream(data, to: output, appending: update.bytes)
+        guard Self.updateIsSound(in: output, from: data.count, base: update.base) else {
+            try? FileManager.default.removeItem(at: output)
+            throw PDFWriterError.malformedPDF
+        }
+        return update.added
+    }
+
+    /// Whether, in the bytes written after the first `length`, `startxref` leads to the table and
+    /// each of its offsets to the object it names. A reader that finds one wrong may show other
+    /// content than macOS does.
+    static func updateIsSound(in output: URL, from length: Int, base: Int) -> Bool {
+        guard let file = try? FileHandle(forReadingFrom: output) else { return false }
+        defer { try? file.close() }
+        guard (try? file.seek(toOffset: UInt64(length))) != nil,
+              let data = try? file.readToEnd() else { return false }
+        let tail = [UInt8](data)
+        func position(_ offset: Int) -> Int { offset + base - length }
+        func numbers(from start: Int, count: Int) -> (values: [Int], end: Int)? {
+            var values: [Int] = [], end = start
+            for _ in 0..<count {
+                guard let token = PDFSyntax.readToken(tail, from: end),
+                      let value = PDFSyntax.parseInt(token.bytes) else { return nil }
+                values.append(value)
+                end = token.end
+            }
+            return (values, end)
+        }
+        func holds(_ num: Int, _ gen: Int, at offset: Int) -> Bool {
+            PDFSyntax.matches(tail, at: position(offset), latin1("\(num) \(gen) obj\n"))
+        }
+
+        guard let table = (try? lastStartxref(tail)).map(position), table > 0, table < tail.count else {
+            return false
+        }
+        if PDFSyntax.isKeyword(tail, at: table, xrefKW) {
+            var i = table + xrefKW.count
+            while let (section, end) = numbers(from: i, count: 2) {
+                i = end
+                for num in section[0]..<(section[0] + section[1]) {
+                    guard let (entry, end) = numbers(from: i, count: 2),
+                          let inUse = PDFSyntax.readToken(tail, from: end), inUse.bytes == [0x6E],
+                          holds(num, entry[1], at: entry[0]) else { return false }
+                    i = inUse.end
+                }
+            }
+            return PDFSyntax.isKeyword(tail, at: PDFSyntax.skipSpace(tail, from: i), trailerKW)
+        }
+
+        guard let (header, end) = numbers(from: table, count: 2),
+              holds(header[0], header[1], at: table + length - base) else { return false }
+        let dictAt = PDFSyntax.skipSpace(tail, from: end + objKW.count + 1)
+        func array(_ key: String) -> [Int]? {
+            guard let range = PDFSyntax.dictValue(of: key, in: tail, dictAt: dictAt) else { return nil }
+            return String(decoding: tail[range].dropFirst().dropLast(), as: UTF8.self)
+                .split(separator: " ").compactMap { Int($0) }
+        }
+        guard let widths = array("W"), widths.count == 3, let index = array("Index"),
+              let dictEnd = PDFSyntax.endOfDictionary(tail, from: dictAt) else { return false }
+        var i = dictEnd + "\nstream\n".utf8.count
+        for section in stride(from: 0, to: index.count - 1, by: 2) {
+            for num in index[section]..<(index[section] + index[section + 1]) {
+                var fields = [0, 0, 0]
+                for (field, width) in widths.enumerated() {
+                    for _ in 0..<width {
+                        guard i < tail.count else { return false }
+                        fields[field] = fields[field] << 8 | Int(tail[i])
+                        i += 1
+                    }
+                }
+                guard fields[0] == 1, holds(num, fields[2], at: fields[1]) else { return false }
+            }
+        }
+        return PDFSyntax.isKeyword(tail, at: PDFSyntax.skipSpace(tail, from: i), endstreamKW)
     }
 
     /// Write the mapped original to `output` in bounded chunks, then `extra`.
@@ -185,18 +262,19 @@ struct PDFWriter {
         baseLength: Int,
         targets: [Int],
         pageText: [Int: [PositionedText]],
-        geometry: [Int: PageGeometry]) throws -> Data
+        geometry: [Int: PageGeometry]) throws -> (bytes: Data, base: Int, added: AddedText)
     where C.Element == UInt8, C.Index == Int {
 
         let index = try indexObjects(bytes)
-        let root = try findRoot(bytes, objects: index)
+        let revision = try newestRevision(bytes, objects: index)
+        let root = revision.root
         let pageObjs = try orderedPageObjects(bytes, objects: index, root: root)
 
         // Allocate above every object number the file could already be using — including any
         // the scan failed to reach, which the trailer's `/Size` still accounts for. Allocating
         // into a number that already exists would make the appended xref silently replace a
         // live object.
-        var maxObj = max(index.highestObjectNumber, (trailerSize(bytes, objects: index) ?? 1) - 1)
+        var maxObj = max(index.highestObjectNumber, (revision.size ?? 1) - 1)
         // Every object number reaching this point came through `PDFSyntax.parseInt`, which
         // refuses anything above `maxPlausibleInteger`; the check makes the invariant explicit
         // so `allocate()` can never trap on overflow.
@@ -207,15 +285,18 @@ struct PDFWriter {
 
         // One shared Helvetica font object for every appended layer.
         let fontObj = allocate()
-        let fontName = "PDFTBox"   // resource key; unlikely to collide with a scan's resources
+        // A page that names a font its resources do not define would show it in ours, were the name the
+        // same. Names can be in packed parts of the file that are not read, so this one is drawn anew.
+        let fontName = "PDFTBox" + UUID().uuidString.suffix(12)
 
         // Accumulate appended objects; record each object's byte offset in the output.
         var appended = Data()
         appended.append(0x0A)   // separate from the original's trailing %%EOF
         var offsets: [Int: (offset: Int, gen: Int)] = [:]
+        var digests: [Int: SHA256.Digest] = [:]
 
         func emit(objNum: Int, gen: Int, body: [UInt8]) {
-            offsets[objNum] = (baseLength + appended.count, gen)
+            offsets[objNum] = (baseLength + appended.count - revision.base, gen)
             appended.append(contentsOf: latin1("\(objNum) \(gen) obj\n"))
             appended.append(contentsOf: body)
             appended.append(contentsOf: latin1("\nendobj\n"))
@@ -243,6 +324,7 @@ struct PDFWriter {
             let contentObj = allocate()
             let content = contentStream(for: boxes, geometry: geo, fontResource: fontName)
             let contentBody = latin1(content)
+            digests[pageIndex] = SHA256.hash(data: contentBody)
             emit(objNum: contentObj, gen: 0,
                  body: latin1("<< /Length \(contentBody.count) >>\nstream\n") + contentBody
                      + latin1("\nendstream"))
@@ -262,24 +344,24 @@ struct PDFWriter {
         // classic table appended to a cross-reference-stream document is not readable: PDFKit
         // refuses the result outright (verified against an object-stream fixture), so such a
         // document gets a cross-reference stream back.
-        let prev = try lastStartxref(bytes)
-        let xrefOffset = baseLength + appended.count
+        let trailing = "\(revision.carried) /Prev \(revision.prev)"
+        let xrefOffset = baseLength + appended.count - revision.base
 
-        if usesCrossReferenceStream(bytes, lastXref: prev) {
+        if usesCrossReferenceStream(bytes, lastXref: revision.prev + revision.base) {
             // The stream is itself an indirect object, so it appears in its own table.
             let xrefObj = allocate()
             offsets[xrefObj] = (xrefOffset, 0)
             appended.append(contentsOf: crossReferenceStream(objNum: xrefObj, offsets: offsets,
-                                                             root: root, prev: prev,
+                                                             root: root, trailing: trailing,
                                                              size: max(xrefObj, maxObj) + 1))
         } else {
             appended.append(contentsOf: latin1(xrefSection(offsets: offsets)))
             let size = (offsets.keys.max() ?? maxObj) + 1
             appended.append(contentsOf: latin1(
-                "trailer\n<< /Size \(size) /Root \(root.num) \(root.gen) R /Prev \(prev) >>\n"))
+                "trailer\n<< /Size \(size) /Root \(root.num) \(root.gen) R\(trailing) >>\n"))
         }
         appended.append(contentsOf: latin1("startxref\n\(xrefOffset)\n%%EOF\n"))
-        return appended
+        return (appended, revision.base, AddedText(font: fontName, digests: digests))
     }
 
     /// Whether the file's most recent cross-reference section is a stream rather than a classic
@@ -302,7 +384,7 @@ struct PDFWriter {
     private static func crossReferenceStream(objNum: Int,
                                              offsets: [Int: (offset: Int, gen: Int)],
                                              root: (num: Int, gen: Int),
-                                             prev: Int,
+                                             trailing: String,
                                              size: Int) -> [UInt8] {
         let nums = offsets.keys.sorted()
 
@@ -331,7 +413,7 @@ struct PDFWriter {
         }
 
         var out = latin1("\(objNum) 0 obj\n")
-        out += latin1("<< /Type /XRef /Size \(size) /Root \(root.num) \(root.gen) R /Prev \(prev)"
+        out += latin1("<< /Type /XRef /Size \(size) /Root \(root.num) \(root.gen) R\(trailing)"
                     + " /W [ 1 \(offsetWidth) 2 ] /Index [ \(index.trimmingCharacters(in: .whitespaces)) ]"
                     + " /Length \(table.count) >>\nstream\n")
         out += table
@@ -386,6 +468,13 @@ struct PDFWriter {
     }
 
     // MARK: - Content stream
+
+    /// The name our font has in the resources of the pages given text, and the digest of the text
+    /// drawn on each.
+    struct AddedText {
+        let font: String
+        let digests: [Int: SHA256.Digest]
+    }
 
     /// The base-14 Helvetica/WinAnsi font dictionary the invisible text layer is drawn with. A
     /// literal shared by the incremental-update path (OCR) and the fresh-document path (Rung 2's
@@ -724,6 +813,8 @@ struct PDFWriter {
     }
 
     private static let objKW = Array("obj".utf8)
+    private static let xrefKW = Array("xref".utf8)
+    private static let trailerKW = Array("trailer".utf8)
     private static let endobjKW = Array("endobj".utf8)
     private static let streamKW = Array("stream".utf8)
     private static let endstreamKW = Array("endstream".utf8)
@@ -739,21 +830,28 @@ struct PDFWriter {
             ObjectIndex(topLevel: topLevel, packed: indexObjectStreams(b, topLevel: topLevel))
         }
         let first = index(try indexTopLevelObjects(b))
-
-        var integers: [Int: Int] = [:]
-        for (num, info) in first.topLevel {
-            if let token = PDFSyntax.readToken(b, from: info.bodyStart), token.end <= info.bodyEnd {
-                integers[num] = PDFSyntax.parseInt(token.bytes)
-            }
-        }
-        for (num, object) in first.packed
-        where object.containerStart > first.topLevel[num]?.headerStart ?? -1 {
-            integers[num] = PDFSyntax.parseInt(object.bytes)
-        }
+        let integers = integerObjects(b, in: first)
         guard !integers.isEmpty else { return first }
 
         let topLevel = try indexTopLevelObjects(b, integers: integers)
         return topLevel == first.topLevel ? first : index(topLevel)
+    }
+
+    /// The objects that are whole numbers, as a `/Length` given by reference is.
+    private static func integerObjects<C: RandomAccessCollection>(
+        _ b: C, in index: ObjectIndex) -> [Int: Int]
+    where C.Element == UInt8, C.Index == Int {
+        var integers: [Int: Int] = [:]
+        for (num, info) in index.topLevel {
+            if let token = PDFSyntax.readToken(b, from: info.bodyStart), token.end <= info.bodyEnd {
+                integers[num] = PDFSyntax.parseInt(token.bytes)
+            }
+        }
+        for (num, object) in index.packed
+        where object.containerStart > index.topLevel[num]?.headerStart ?? -1 {
+            integers[num] = PDFSyntax.parseInt(object.bytes)
+        }
+        return integers
     }
 
     /// Index every top-level `N G obj … endobj`, in one forward pass that honours PDF's lexical
@@ -778,6 +876,7 @@ struct PDFWriter {
         var depth = 0
         var i = b.startIndex
         let n = b.endIndex
+        var searchEnd = n
 
         while i < n {
             switch b[i] {
@@ -799,8 +898,8 @@ struct PDFWriter {
                 if depth == 0, let s = dictStart { lastDict = s..<i; dictStart = nil }
             case 0x73 where PDFSyntax.isKeyword(b, at: i, streamKW):
                 if let d = lastDict, PDFSyntax.skipSpace(b, from: d.upperBound) == i,
-                   let end = streamExtentEnd(b, dictAt: d.lowerBound, keywordEnd: i + streamKW.count,
-                                             integers: integers) {
+                   let end = streamExtentEnd(b, dict: b[d], keywordEnd: i + streamKW.count,
+                                             integers: integers, searchEnd: &searchEnd) {
                     i = end
                 } else {
                     i += streamKW.count
@@ -829,14 +928,16 @@ struct PDFWriter {
         return result
     }
 
-    /// The index just past `endstream` for the stream whose dictionary starts at `dictAt` and
+    /// The index just past `endstream` for the stream whose dictionary is `dict` and
     /// whose `stream` keyword ends at `keywordEnd`, or nil when this is not a stream at all.
     ///
     /// `/Length` is preferred and verified — if `endstream` really is where `/Length` says the
     /// body ends, the extent is trustworthy even for binary payloads. Files with a wrong or
     /// unresolvable `/Length` do exist, so the fallback is a search: see `isSearchedEndstream`.
+    /// `searchEnd` is where such a search stops. One that finds nothing brings it down, as every
+    /// later one would read the rest of the file again for nothing.
     private static func streamExtentEnd<C: RandomAccessCollection>(
-        _ b: C, dictAt: Int, keywordEnd: Int, integers: [Int: Int]) -> Int?
+        _ b: C, dict: C.SubSequence, keywordEnd: Int, integers: [Int: Int], searchEnd: inout Int) -> Int?
     where C.Element == UInt8, C.Index == Int {
         // PDF 32000-1 §7.3.8.1: the keyword is followed by CRLF or LF (a lone CR is tolerated).
         var bodyStart = keywordEnd
@@ -844,18 +945,19 @@ struct PDFWriter {
         if b[bodyStart] == 0x0D { bodyStart += 1 }
         if bodyStart < b.endIndex, b[bodyStart] == 0x0A { bodyStart += 1 }
 
-        let length = PDFSyntax.dictInt(of: "Length", in: b, dictAt: dictAt)
-            ?? PDFSyntax.dictRef(of: "Length", in: b, dictAt: dictAt).flatMap { integers[$0.num] }
+        let length = PDFSyntax.dictInt(of: "Length", in: dict, dictAt: dict.startIndex)
+            ?? PDFSyntax.dictRef(of: "Length", in: dict, dictAt: dict.startIndex).flatMap { integers[$0.num] }
         if let length,
            let bodyEnd = addingWithinBounds(bodyStart, length, limit: b.endIndex) {
             let after = PDFSyntax.skipSpace(b, from: bodyEnd)
             if endsWithEndstream(b, at: after) { return after + endstreamKW.count }
         }
         var j = bodyStart
-        while j < b.endIndex {
+        while j < searchEnd {
             if b[j] == 0x65, isSearchedEndstream(b, at: j) { return j + endstreamKW.count }
             j += 1
         }
+        searchEnd = min(searchEnd, bodyStart)
         return nil
     }
 
@@ -946,12 +1048,11 @@ struct PDFWriter {
             if let packed, packed.containerStart > info.headerStart {
                 return packedDict(packed).map { ($0, info.gen) }
             }
-            let start = PDFSyntax.skipSpace(b, from: info.bodyStart)
-            guard start + 1 < info.bodyEnd, b[start] == 0x3C, b[start + 1] == 0x3C,
-                  let end = PDFSyntax.endOfDictionary(b, from: start), end <= info.bodyEnd else {
-                return nil
-            }
-            return (Array(b[start..<end]), info.gen)
+            // Cut to the object: one that never closes would otherwise be read to the file's end.
+            let object = b[info.bodyStart..<info.bodyEnd]
+            let start = PDFSyntax.skipSpace(object, from: object.startIndex)
+            guard let end = PDFSyntax.endOfDictionary(object, from: start) else { return nil }
+            return (Array(object[start..<end]), info.gen)
         }
         return packed.flatMap(packedDict).map { ($0, 0) }
     }
@@ -1028,12 +1129,14 @@ struct PDFWriter {
             entries.sort { $0.offset < $1.offset }
             for (i, entry) in entries.enumerated() {
                 let end = i + 1 < entries.count ? entries[i + 1].offset : inflated.count
-                let start = PDFSyntax.skipSpace(inflated, from: entry.offset)
+                // One byte more than the object, so that a number running past its end shows.
+                let object = inflated[entry.offset..<min(end + 1, inflated.count)]
+                let start = PDFSyntax.skipSpace(object, from: entry.offset)
                 let objectEnd: Int
                 if start + 1 < end, inflated[start] == 0x3C, inflated[start + 1] == 0x3C,
-                   let dictEnd = PDFSyntax.endOfDictionary(inflated, from: start) {
+                   let dictEnd = PDFSyntax.endOfDictionary(object, from: start) {
                     objectEnd = dictEnd
-                } else if let token = PDFSyntax.readToken(inflated, from: start),
+                } else if let token = PDFSyntax.readToken(object, from: start),
                           PDFSyntax.parseInt(token.bytes) != nil {
                     objectEnd = token.end
                 } else {
@@ -1067,9 +1170,9 @@ struct PDFWriter {
         _ b: C, topLevel: [Int: IndexedObject], objNum: Int) -> Range<Int>?
     where C.Element == UInt8, C.Index == Int {
         guard let info = topLevel[objNum] else { return nil }
-        let dictStart = PDFSyntax.skipSpace(b, from: info.bodyStart)
-        guard dictStart + 1 < info.bodyEnd, b[dictStart] == 0x3C, b[dictStart + 1] == 0x3C,
-              let dictEnd = PDFSyntax.endOfDictionary(b, from: dictStart) else { return nil }
+        let object = b[info.bodyStart..<info.bodyEnd]
+        let dictStart = PDFSyntax.skipSpace(object, from: object.startIndex)
+        guard let dictEnd = PDFSyntax.endOfDictionary(object, from: dictStart) else { return nil }
         let keyword = PDFSyntax.skipSpace(b, from: dictEnd)
         guard PDFSyntax.isKeyword(b, at: keyword, streamKW) else { return nil }
 
@@ -1078,7 +1181,7 @@ struct PDFWriter {
         if b[start] == 0x0D { start += 1 }
         if start < b.endIndex, b[start] == 0x0A { start += 1 }
 
-        if let length = resolveLength(b, topLevel: topLevel, dictAt: dictStart),
+        if let length = resolveLength(b, topLevel: topLevel, dict: object[dictStart..<dictEnd]),
            let end = addingWithinBounds(start, length, limit: b.endIndex),
            endsWithEndstream(b, at: PDFSyntax.skipSpace(b, from: end)) {
             return start..<end
@@ -1086,7 +1189,7 @@ struct PDFWriter {
         // A wrong or indirect-and-unresolvable `/Length` happens in the wild; recover by finding
         // the keyword, and drop the EOL the producer put before it.
         var j = start
-        while j < b.endIndex {
+        while j < info.bodyEnd {
             if b[j] == 0x65, isSearchedEndstream(b, at: j) {
                 var end = j
                 if end > start, b[end - 1] == 0x0A { end -= 1 }
@@ -1100,10 +1203,10 @@ struct PDFWriter {
 
     /// `/Length`, following one level of indirect reference.
     private static func resolveLength<C: RandomAccessCollection>(
-        _ b: C, topLevel: [Int: IndexedObject], dictAt: Int) -> Int?
+        _ b: C, topLevel: [Int: IndexedObject], dict: C.SubSequence) -> Int?
     where C.Element == UInt8, C.Index == Int {
-        if let direct = PDFSyntax.dictInt(of: "Length", in: b, dictAt: dictAt) { return direct }
-        guard let ref = PDFSyntax.dictRef(of: "Length", in: b, dictAt: dictAt),
+        if let direct = PDFSyntax.dictInt(of: "Length", in: dict, dictAt: dict.startIndex) { return direct }
+        guard let ref = PDFSyntax.dictRef(of: "Length", in: dict, dictAt: dict.startIndex),
               let info = topLevel[ref.num],
               let token = PDFSyntax.readToken(b, from: info.bodyStart),
               token.end <= info.bodyEnd else { return nil }
@@ -1111,6 +1214,63 @@ struct PDFWriter {
     }
 
     // MARK: - Document structure
+
+    /// The newest revision's own words, and how an update points back at it.
+    struct Revision {
+        let root: (num: Int, gen: Int)
+        let size: Int?
+        /// `/Info` and `/ID` as its trailer writes them, for ours: readers take the title and
+        /// author from the newest trailer alone.
+        let carried: String
+        /// The offset its `startxref` states.
+        let prev: Int
+        /// The position the file counts its offsets from: not 0 with bytes before `%PDF`.
+        let base: Int
+    }
+
+    /// Found as a reader finds it, from the final `startxref`. Where that does not lead to a trailer
+    /// naming a catalog, the file is damaged: a likely catalog is looked for, and `/Prev` stays as
+    /// wrong as the file has it, so that readers go on repairing the file themselves.
+    static func newestRevision<C: RandomAccessCollection>(
+        _ b: C, objects: ObjectIndex) throws -> Revision
+    where C.Element == UInt8, C.Index == Int {
+        let prev = try lastStartxref(b)
+        for base in [0, headerStart(b)] {
+            if let dictAt = trailer(b, ofSectionAt: prev + base),
+               let root = PDFSyntax.dictRef(of: "Root", in: b, dictAt: dictAt),
+               objectDict(b, objects: objects, objNum: root.num) != nil {
+                return Revision(root: root, size: PDFSyntax.dictInt(of: "Size", in: b, dictAt: dictAt),
+                                carried: carriedEntries(b, dictAt: dictAt), prev: prev, base: base)
+            }
+        }
+        // One that names no catalog may leave out the title too, and an older trailer still has it.
+        let last = lastTrailerDict(b)
+        let older = last.flatMap {
+            PDFSyntax.dictRef(of: "Root", in: b, dictAt: $0) == nil ? lastTrailerDict(b, holding: "Info") : nil
+        }
+        let carried = last.map {
+            carriedEntries(b, dictAt: older ?? $0, ["Info"]) + carriedEntries(b, dictAt: $0, ["ID"])
+        } ?? latestObject(b, objects: objects, ofType: "XRef").map { carriedEntries($0.dict, dictAt: 0) }
+        return Revision(root: try findRoot(b, objects: objects),
+                        size: trailerSize(b, objects: objects),
+                        carried: carried ?? "", prev: prev, base: 0)
+    }
+
+    private static func carriedEntries<C: RandomAccessCollection>(
+        _ b: C, dictAt: Int, _ keys: [String] = ["Info", "ID"]) -> String
+    where C.Element == UInt8, C.Index == Int {
+        guard let end = PDFSyntax.endOfDictionary(b, from: dictAt) else { return "" }
+        let dict = b[dictAt..<end]
+        return keys.map { key -> String in
+            guard let range = PDFSyntax.dictValue(of: key, in: dict, dictAt: dictAt) else { return "" }
+            let value = Array(dict[range])
+            // An array that never closes takes the rest of the trailer with it.
+            guard PDFSyntax.parseRef(value) != nil
+                    || PDFSyntax.endOfDictionary(value, from: 0) == value.count
+                    || (value.first == 0x5B && value.last == 0x5D) else { return "" }
+            return " /\(key) " + (String(bytes: value, encoding: .isoLatin1) ?? "")
+        }.joined()
+    }
 
     /// The `/Root` reference: from the last classic `trailer`, else the latest `/Type /XRef`
     /// stream dict, else a scan for `/Type /Catalog`.
@@ -1152,16 +1312,22 @@ struct PDFWriter {
         return PDFSyntax.dictInt(of: "Size", in: xref.dict, dictAt: 0)
     }
 
-    /// Byte offset of the `<<` opening the file's last `trailer` dictionary.
-    private static func lastTrailerDict<C: RandomAccessCollection>(_ b: C) -> Int?
+    /// Byte offset of the `<<` opening the file's last `trailer` dictionary, or the last of them that
+    /// has the entry `key`.
+    private static func lastTrailerDict<C: RandomAccessCollection>(_ b: C, holding key: String? = nil) -> Int?
     where C.Element == UInt8, C.Index == Int {
         let kw = Array("trailer".utf8)
         var i = b.endIndex - kw.count
+        var next = b.endIndex
         while i >= b.startIndex {
             if b[i] == 0x74, PDFSyntax.isKeyword(b, at: i, kw) {
-                let d = PDFSyntax.skipSpace(b, from: i + kw.count)
-                if d + 1 < b.endIndex, b[d] == 0x3C, b[d + 1] == 0x3C { return d }
-                return nil
+                // Up to the next trailer only, or many that never close would each be read to the end.
+                let words = b[i..<(key == nil ? b.endIndex : next)]
+                let d = PDFSyntax.skipSpace(words, from: i + kw.count)
+                let isDict = d + 1 < words.endIndex && words[d] == 0x3C && words[d + 1] == 0x3C
+                guard let key else { return isDict ? d : nil }
+                if isDict, PDFSyntax.dictValue(of: key, in: words, dictAt: d) != nil { return d }
+                next = i
             }
             i -= 1
         }
@@ -1181,6 +1347,48 @@ struct PDFWriter {
             bestOffset = info.headerStart
         }
         return best
+    }
+
+    /// Where `%PDF` starts. Readers allow some bytes before it.
+    private static func headerStart<C: RandomAccessCollection>(_ b: C) -> Int
+    where C.Element == UInt8, C.Index == Int {
+        let header = Array("%PDF".utf8)
+        return (b.startIndex..<Swift.min(b.endIndex, 1024)).first {
+            PDFSyntax.matches(b, at: $0, header)
+        } ?? b.startIndex
+    }
+
+    /// The trailer of the section at `offset`, or nil when there is no section there. It follows an
+    /// `xref` table (a hybrid file's too), or is the cross-reference stream's own dictionary.
+    private static func trailer<C: RandomAccessCollection>(_ b: C, ofSectionAt offset: Int) -> Int?
+    where C.Element == UInt8, C.Index == Int {
+        guard offset >= b.startIndex, offset < b.endIndex else { return nil }
+        var i = PDFSyntax.skipSpace(b, from: offset)
+        let isTable = PDFSyntax.isKeyword(b, at: i, xrefKW)
+        if isTable {
+            i += xrefKW.count
+            // Nothing but numbers and the letters n and f comes before the word `trailer`.
+            while true {
+                guard let token = PDFSyntax.readToken(b, from: i) else { return nil }
+                i = token.end
+                if token.bytes == trailerKW { break }
+                guard PDFSyntax.parseInt(token.bytes) != nil || token.bytes == [0x6E]
+                        || token.bytes == [0x66] else { return nil }
+            }
+        } else {
+            guard let num = PDFSyntax.readToken(b, from: i), PDFSyntax.parseInt(num.bytes) != nil,
+                  let gen = PDFSyntax.readToken(b, from: num.end), PDFSyntax.parseInt(gen.bytes) != nil,
+                  let keyword = PDFSyntax.readToken(b, from: gen.end), keyword.bytes == objKW else {
+                return nil
+            }
+            i = keyword.end
+        }
+        let dictAt = PDFSyntax.skipSpace(b, from: i)
+        guard dictAt + 1 < b.endIndex, b[dictAt] == 0x3C, b[dictAt + 1] == 0x3C,
+              isTable || PDFSyntax.dictName(of: "Type", in: b, dictAt: dictAt) == "XRef" else {
+            return nil
+        }
+        return dictAt
     }
 
     /// Ordered leaf page object numbers, walking `/Root → /Pages → /Kids`.

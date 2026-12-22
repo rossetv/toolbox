@@ -276,8 +276,8 @@ extension OCREngineTests {
                        "precondition: a re-serialised copy is not a verbatim append")
 
         do {
-            try engine.validateOCROutput(input: input, output: output,
-                                         textPages: [], pageCount: doc.pageCount)
+            try engine.validateOCROutput(XCTUnwrap(PDFDocument(url: output)), input: input,
+                                         output: output, textPages: [])
             XCTFail("an output that is not the input's verbatim prefix must be rejected")
         } catch OCRError.validationFailed {
             // expected
@@ -468,12 +468,139 @@ extension OCREngineTests {
         XCTAssertEqual(recognised.outcome, .tooFaint)
     }
 
+    /// Adding text only appends, so the attached files need no comparing, whatever their size.
+    func testTextIsAddedToAFileWithAnAttachmentTooLargeToCompare() throws {
+        let file = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles "
+                               + "<< /Names [(a.txt) 4 0 R] >> >> >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>"),
+            Fixtures.rawObject(4, "<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>"),
+            Fixtures.rawStream(5, body: Data("small".utf8), extraKeys: "/Params << /Size 900000000 >>"),
+        ], root: 1, name: "huge.pdf")
+        let output = file.deletingLastPathComponent().appendingPathComponent("searchable-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: output) }
+        let run = PositionedText(text: "Invoice", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1))
+        let recognised = RecognisedDocument(pageText: [0: [run]], geometry: [:], pagesRecognised: 1,
+                                            pagesSkipped: 0, pageCount: 1)
+
+        try OCREngine().append(recognised, to: file, output: output)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    // MARK: files updated after they were written
+
+    /// An attached PDF, stored uncompressed, holds words that look like the file's own structure.
+    func testTextAddedToAnUpdatedFileKeepsItsNewestCatalogAndAttachment() throws {
+        var pdf = RevisedPDF()
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1, asStream: 4)
+        let attached = "%PDF-1.4\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
+        try pdf.add([(6, "<< /Type /Catalog /Pages 7 0 R /Names << /EmbeddedFiles "
+                  + "<< /Names [(a.pdf) 9 0 R] >> >> >>"),
+                 (7, "<< /Type /Pages /Kids [8 0 R] /Count 1 >>"),
+                 (8, "<< /Type /Page /Parent 7 0 R /MediaBox [0 0 400 400] >>"),
+                 (9, "<< /Type /Filespec /F (a.pdf) /EF << /F 10 0 R >> >>"),
+                 (10, "<< /Length \(attached.utf8.count) >>\nstream\n\(attached)\nendstream")],
+                root: 6, asStream: 11)
+
+        let output = try addText(to: pdf.data)
+
+        let document = try XCTUnwrap(PDFDocument(url: output))
+        let page = try XCTUnwrap(document.page(at: 0))
+        XCTAssertEqual(page.bounds(for: .mediaBox).width, 400)
+        XCTAssertTrue(page.string?.contains("Invoice") == true)
+        XCTAssertEqual(document.attachedFileCount, 1)
+    }
+
+    /// The page's later, unlisted copy has no note. A reader follows the table to the one that does.
+    func testAResultThatLosesAnAttachmentNoteIsRefused() throws {
+        var pdf = RevisedPDF()
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>"),
+                 (4, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS 5 0 R >>"),
+                 (5, "<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>"),
+                 (6, "<< /Length 4 >>\nstream\nkept\nendstream")], root: 1,
+                unlisted: "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>\nendobj\n")
+
+        XCTAssertThrowsError(try addText(to: pdf.data)) {
+            XCTAssertEqual($0.localizedDescription, OCRError.validationFailed.localizedDescription)
+        }
+    }
+
+    private func addText(to data: Data) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("updated.pdf")
+        let output = folder.appendingPathComponent("searchable.pdf")
+        try data.write(to: file)
+        let run = PositionedText(text: "Invoice", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1))
+        let recognised = RecognisedDocument(pageText: [0: [run]], geometry: [:], pagesRecognised: 1,
+                                            pagesSkipped: 0, pageCount: 1)
+        try OCREngine().append(recognised, to: file, output: output)
+        return output
+    }
+
+    // MARK: a text layer the font cannot hold
+
+    func testALayerThatWouldBeMostlyQuestionMarksIsLostThoughOneRunSurvives() {
+        let runs = Array(repeating: "Договор", count: 20) + ["- 3 -"]
+        XCTAssertTrue(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    func testAHeavilyAccentedLatinPageKeepsItsLayer() {
+        let runs = ["Şişli'deki ışıklı çarşıda yağışlı bir akşam",
+                    "şoför şaşkınlığını gizleyemedi; yığılmış",
+                    "kışlık eşyaları taşıyışı ağır aksak, sığınağın",
+                    "ışığı yanıp sönüyordu. Ağaçların aşağısında",
+                    "yaşlı bir aşçı şişleri hazırlayışını anlattı."]
+        XCTAssertFalse(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    /// Figures survive the font, so they must not count in the layer's favour.
+    func testAPageOfMostlyFiguresWithLostWordsIsLost() {
+        let runs = ["Счёт 2041 от 12.03.2025", "Итого: 14 500,00", "1  10 x 450,00 = 4 500,00",
+                    "2  20 x 500,00 = 10 000,00", "БИК 044525225  40702810900000012345"]
+        XCTAssertTrue(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    func testAPageWithNoLettersKeepsItsLayer() {
+        XCTAssertFalse(Self.recognised(["€ 1 200 —", "2024–2025"]).textLayerWouldBeLost)
+    }
+
+    func testOnlyThePagesThatCanHoldTheirTextGetALayer() throws {
+        let input = try Fixtures.blankPDF(pages: 2)
+        let output = input.deletingLastPathComponent().appendingPathComponent("searchable.pdf")
+        let box = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1)
+        let recognised = RecognisedDocument(pageText: [0: [PositionedText(text: "Invoice", boundingBox: box)],
+                                                       1: [PositionedText(text: "Договор", boundingBox: box)]],
+                                            geometry: [:], pagesRecognised: 2, pagesSkipped: 0, pageCount: 2)
+        XCTAssertFalse(recognised.textLayerWouldBeLost)
+
+        try OCREngine().append(recognised, to: input, output: output)
+
+        let result = try XCTUnwrap(PDFDocument(url: output))
+        XCTAssertEqual(result.page(at: 0)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), "Invoice")
+        XCTAssertEqual(result.page(at: 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", "")
+    }
+
+    private static func recognised(_ runs: [String]) -> RecognisedDocument {
+        let boxes = runs.map { PositionedText(text: $0, boundingBox: .zero) }
+        return RecognisedDocument(pageText: [0: boxes], geometry: [:], pagesRecognised: 1,
+                                  pagesSkipped: 0, pageCount: 1)
+    }
+
     // MARK: fixture
 
     private static func workDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ocr-split-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical
     }
 
@@ -508,8 +635,7 @@ extension OCREngineTests {
         }
         let image = try XCTUnwrap(bmp.makeImage())
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("rotated-word-scan-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("rotated-word-scan.pdf")
         var media = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &media, nil))
         pdf.beginPDFPage(nil)

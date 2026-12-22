@@ -299,6 +299,7 @@ final class QueueViewModelTests: XCTestCase {
         // `~/Library/Application Support/Toolbox/history.json`.
         let historyRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("history-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(historyRoot)
         let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()),
                                    history: HistoryStore(directory: historyRoot))
         XCTAssertNil(model.loadError, "Ghostscript should resolve from the test host bundle")
@@ -851,7 +852,7 @@ final class QueueViewModelTests: XCTestCase {
         // The failed switch is an explicit button press that must not fail silently (R12) — the
         // row keeps a note explaining it, exactly like the instant-swap path's own failure message.
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your Rebuilt version. Try again.")
+                       "Switch failed. \u{201C}Rebuilt\u{201D} is still the version in use. Try again.")
     }
 
     /// A re-run switch that DOES land must clear any stale failure note left by a previous
@@ -1295,6 +1296,7 @@ final class QueueViewModelTests: XCTestCase {
         // The row opts out. That re-prices the analysis onto the gs-only path (spec §6.7), so the
         // raw figure the prediction must now equal is a NEW number — read it after the re-price
         // lands, or this compares against the rebuild's own estimate.
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
@@ -1653,8 +1655,7 @@ final class QueueViewModelTests: XCTestCase {
         // for the run's duration, R9) — the load-bearing check here is `recompressErrors` itself,
         // not the derived arming state.
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your Photographs version. "
-                       + "Try again.",
+                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
                        "the failed switch's note must survive the SAME press's compress() call")
 
         // Let the armed row's own recompress (which the same press just started) actually land,
@@ -1662,8 +1663,7 @@ final class QueueViewModelTests: XCTestCase {
         try Fixtures.denyingNewEntries(false, at: outputFolder)
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your Photographs version. "
-                       + "Try again.",
+                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
                        "and survive to the run's end too")
     }
 
@@ -2324,16 +2324,20 @@ final class QueueViewModelTests: XCTestCase {
     /// moment the batch ends.
     func testAFailedQueuedRowStillCountsTowardTheProgressBar() async throws {
         let env = try HeavyEnv()
-        let model = env.model
         let gate = Gate()
+        // By name: the bar weighs files by size, and which one reaches the engine first varies.
+        let engine = FailingOn(name: env.input.lastPathComponent, base: env.stub)
         env.stub.gate = gate
-        env.stub.throwOnCall = 1
+        let root = env.storeRoot.deletingLastPathComponent()
+        let model = QueueViewModel(engine: engine, ocrEngine: nil,
+                                   store: RunnerUpStore(rootOverride: env.storeRoot),
+                                   history: HistoryStore(directory: root.appendingPathComponent("history-2")))
+        model.outputFolder = env.model.outputFolder
         model.add([env.input, try Fixtures.bornDigitalPDF()])
         try await waitUntil(timeout: 5) { model.jobs.count == 2 }
         model.compress()
 
-        // The gate holds only the SECOND call: the stub throws before it reaches `gate.wait()`, so
-        // the failing row is the only one that can reach a terminal state here.
+        // The gate holds the other file, so the failing row is the only one that can end here.
         try await waitUntil(timeout: 10) { model.runFinishedCount == 1 }
         XCTAssertNotNil(model.jobs.first { if case .failed = $0.state { return true } else { return false } },
                         "the row the counter moved for is the failed one")
@@ -2615,6 +2619,65 @@ final class QueueViewModelTests: XCTestCase {
                        "a message beside the row, never a failure that hides a good result")
     }
 
+    /// A row back on its untouched original, with the Balanced result parked and then lost.
+    private func lostVersionAtTheQualityInUse() async throws -> (env: HeavyEnv, job: ToolJob) {
+        let env = try HeavyEnv()
+        env.model.preset = .balanced
+        let job = try await env.runToDone()
+        await env.model.useCard(.originalReference, for: job)
+        try FileManager.default.removeItem(at: try XCTUnwrap(env.model.versions(for: job)?.previous?.url))
+        await env.model.useVersion(.previous, for: job)
+        return (env, job)
+    }
+
+    func testALostVersionAtTheQualityInUseIsNotOfferedAgain() async throws {
+        let (env, job) = try await lostVersionAtTheQualityInUse()
+
+        XCTAssertEqual(env.model.recompressErrors[job.id], "That version is no longer available.")
+    }
+
+    func testAnEarlierNoteDoesNotComeBackWhenARebuildIsCancelled() async throws {
+        let (env, job) = try await lostVersionAtTheQualityInUse()
+        let model = env.model
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertNil(model.recompressErrors[job.id])
+    }
+
+    func testARebuildCanBeCancelledAndLeavesTheDeliveredFileAsItWas() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let job = try await env.runToDone()
+        let delivered = try XCTUnwrap(model.versions(for: job)?.shipped?.url)
+        let before = try Data(contentsOf: delivered)
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        XCTAssertTrue(model.isRebuildingVersion)
+        XCTAssertTrue(FileMenu(model: model, sheetOpen: false).canCancel)
+        model.cancel()
+        XCTAssertTrue(model.isStopping)
+        await gate.open()
+        try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertFalse(model.isStopping)
+
+        XCTAssertFalse(model.isRebuildingVersion)
+        XCTAssertFalse(FileMenu(model: model, sheetOpen: false).canCancel)
+        XCTAssertEqual(try Data(contentsOf: delivered), before)
+    }
+
     /// The mirror image of the test above, and the one that matters most: the swap FAILS while the
     /// previous version is still perfectly present on disk. The swap's first step renames the
     /// SHIPPED file inside the output folder and never touches the parked file, so a read-only
@@ -2654,8 +2717,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.shipped?.bytes, 700, "nothing moved: the row still ships the Smallest result")
         XCTAssertEqual(try fileSize(deliveredURL), 700)
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your Photographs version. "
-                       + "Try again.",
+                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
 
         // Retry once the folder takes new entries again. It must go through — which is also the
@@ -2692,7 +2754,7 @@ final class QueueViewModelTests: XCTestCase {
         await model.useVersion(.previous, for: job)
 
         let kept = VersionsPopoverContent.cardTitle(bytes: 2_000, variant: .plain)
-        XCTAssertEqual(model.recompressErrors[job.id], "Switch failed — kept your \(kept) version. Try again.")
+        XCTAssertEqual(model.recompressErrors[job.id], "Can’t save to “out”: no permission. “\(kept)” is still the version in use.")
     }
 
     func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
@@ -2742,7 +2804,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.versions(for: job)?.runnerUp?.url, runnerUpURL,
                        "the record must survive too, or the version is unreachable and then swept")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your Rebuilt version. Try again.",
+                       "Can’t save to “out”: no permission. \u{201C}Rebuilt\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
     }
 
@@ -2804,6 +2866,21 @@ final class QueueViewModelTests: XCTestCase {
     }
 
 
+}
+
+/// Fails the file of one name and hands every other to `base`.
+private struct FailingOn: Compressing {
+    let name: String
+    let base: StubCompressEngine
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        guard input.lastPathComponent != name else { throw CompressError.validationFailed }
+        return try await base.compress(input, preset: preset, to: output, alternateOutput: alternateOutput,
+                                       rebuildScan: rebuildScan, mrcReport: mrcReport, progress: progress)
+    }
 }
 
 /// Halves what it is asked to measure, and never finishes anything else.

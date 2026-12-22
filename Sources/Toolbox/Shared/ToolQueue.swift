@@ -48,6 +48,12 @@ final class ToolQueue: ObservableObject {
     /// Wakes the live batch's launch loop: `true` when a job ends, `false` when rows are added.
     private var wake: AsyncStream<Bool>.Continuation?
 
+    /// Places of the run's width taken by work outside the queue, which the run goes without until
+    /// they are given back.
+    var lanesHeld = 0 {
+        didSet { wake?.yield(false) }
+    }
+
     /// Accepted at any time, a live batch included (spec §6.5). `execute`'s launch loop re-polls
     /// the queue on every add and as each job finishes rather than working from a snapshot taken
     /// at `run`'s start, so a row added mid-batch fills a free slot at once. The one window this cannot
@@ -144,7 +150,7 @@ final class ToolQueue: ObservableObject {
             // slot while other jobs are still running. Cancellation ends the stream.
             var iterator = events.makeAsyncIterator()
             while true {
-                while running < maxConcurrent, !Task.isCancelled,
+                while running < max(1, maxConcurrent - self.lanesHeld), !Task.isCancelled,
                       let id = self.nextQueuedID(excluding: launched) {
                     launched.insert(id)
                     running += 1

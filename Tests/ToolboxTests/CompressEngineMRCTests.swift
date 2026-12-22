@@ -31,6 +31,7 @@ final class CompressEngineMRCTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-driver-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical
     }
 
@@ -211,6 +212,7 @@ final class CompressEngineRoutingTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-routing-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return (dir.canonical.appendingPathComponent("out.pdf"),
                 dir.canonical.appendingPathComponent("runner-up.pdf"))
     }
@@ -219,6 +221,7 @@ final class CompressEngineRoutingTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-routing-work-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical
     }
 

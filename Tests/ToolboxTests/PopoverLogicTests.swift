@@ -131,6 +131,25 @@ final class PopoverLogicTests: XCTestCase {
             .contains(QueueByteFormat.string(1_000_000)))
     }
 
+    func testAQualityNotPricedYetShowsNoFigureRatherThanTheFilesOwnSize() {
+        let row = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.balanced: SizeEstimate(predictedBytes: 200_000, isFallback: false)],
+            inputBytes: 1_000_000)
+
+        XCTAssertEqual(QualityPopover.totalText(rows: [row], candidate: .smallestSize), "—")
+    }
+
+    func testQualityPopoverSizesTheFileALinkPointsAt() async throws {
+        let env = try HeavyEnv()
+        let link = try Fixtures.uniqueURL("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: env.input)
+
+        try await env.addRow(link)
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).map(\.inputBytes), [TestSupport.fileSize(env.input)])
+    }
+
     /// A total too wide for its row wraps the text beside it, and the row jumps in height when
     /// the shorter estimate replaces it.
     func testQualityPopoverKeepsItsHeightWhileEstimatesAreUnknown() {
@@ -271,6 +290,74 @@ final class PopoverLogicTests: XCTestCase {
         // Disabled: only one file on this row at all.
         XCTAssertNil(VersionsPopoverContent.compareVersionsPair(
             cards: [(.shipped, shipped)], highlighted: nil))
+    }
+
+    func testAVersionMadeFromAnOlderOriginalSaysSoWhateverItIs() throws {
+        let original = try Fixtures.uniqueURL("lease.pdf")
+        try Data("first".utf8).write(to: original)
+        let source = FileStamp(original)
+        var row = RowVersions(originalBytes: 5, lastAttemptPreset: .balanced)
+        row.originalURL = original
+        let versions = [EngineVariant.mrc, .plain, .original].map {
+            FileVersion(url: original, bytes: 1, preset: .balanced, variant: $0, source: source)
+        }
+        XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, versions[2], of: row),
+                       "Never modified, still in its folder.")
+
+        try Data("edited since".utf8).write(to: original)
+
+        for version in versions {
+            XCTAssertEqual(VersionsPopoverContent.cardSubtitle(.runnerUp, version, of: row),
+                           "Made from the original before it changed.", "\(version.variant)")
+        }
+    }
+
+    // MARK: VersionPreview
+
+    func testAParkedVersionOpensAsAReadOnlyCopy() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let slot = folder.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data("parked".utf8).write(to: slot)
+        let version = FileVersion(url: slot, bytes: 6, preset: .balanced, variant: .mrc)
+        let original = folder.appendingPathComponent("lease.pdf")
+
+        for key in [VersionCardKey.runnerUp, .previous] {
+            let opened = try await VersionPreview.url(for: key, version: version, of: original)
+            defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
+
+            XCTAssertNotEqual(opened.path, slot.path)
+            XCTAssertEqual(opened.lastPathComponent, "lease (Rebuilt).pdf")
+            XCTAssertEqual(try Data(contentsOf: opened), Data("parked".utf8))
+            XCTAssertFalse(FileManager.default.isWritableFile(atPath: opened.path))
+        }
+    }
+
+    func testAParkedVersionOfALockedFileStillOpens() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let slot = folder.appendingPathComponent("slot.pdf")
+        try Data("parked".utf8).write(to: slot)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: slot.path)
+        defer {
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: slot.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let version = FileVersion(url: slot, bytes: 6, preset: .balanced, variant: .original)
+
+        let opened = try await VersionPreview.url(for: .previous, version: version, of: slot)
+        defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
+
+        XCTAssertFalse(FileManager.default.isLocked(opened), "a locked copy could never be removed")
+    }
+
+    func testTheDeliveredFileAndTheOriginalOpenAsTheyAre() async throws {
+        for key in [VersionCardKey.shipped, .originalReference] {
+            let version = fileVersion(100)
+            let opened = try await VersionPreview.url(for: key, version: version, of: version.url)
+            XCTAssertEqual(opened, version.url)
+        }
     }
 
     // MARK: model-level wiring

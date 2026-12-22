@@ -420,8 +420,10 @@ right-aligned predicted total:
   screen." — predicted total
 - **High quality** — "Safe to print at full size." — predicted total
 
-Totals recompute from the estimator against the actual queue. The queue behind dims to
-40% while open.
+Totals recompute from the estimator against the actual queue. Beyond the first 60 waiting
+files only the chosen quality is priced, the others once the choice changes, so a long list
+shows a dash for the other two until then. A file that cannot be priced at all counts at its
+own size, and the figure is marked "total". No figure is worked out while a run is on. The queue behind dims to 40% while open.
 
 ### 04b — OCR popover
 
@@ -459,7 +461,8 @@ reads "Stopping…" from the press until the run has stopped. Below: a full-widt
 {n} of {m}", "{time} left") or **queued** (meta "Waiting its turn", the file's size).
 Footer: "{total} saved so far" (`bodyStrong`) / "Toolbox works several files at once on
 your Mac's fastest cores." (`textTertiary` — see §11); a `SecondaryButton` "Cancel".
-Finished files are banked at once, not held to the end of the run.
+Finished files are banked at once, not held to the end of the run. Text still owed to
+finished files is read from the start of the run, beside the new files.
 
 ### 06 — Finished
 
@@ -484,14 +487,19 @@ semibold `text`). "Clear" empties the whole list, on a ready list too; no file i
 A scan's question, or a change the person asked for that failed, turns a green check into
 amber "!". The detail line is made of what applies: "{before} → {after}", "{n} made
 searchable", "{n} already small enough", "{n} has a note", "took {time}"; after a stop, "{saved}
-lighter so far" and "the other {n} haven't been touched". A run stopped with only reading
+lighter so far", "the other {n} haven't been touched" and, where files are still to be
+read, "{n} still to be read" (the ready header with files not started says it too). A stop that
+kept finished files from being redone at a new quality says "{n} not redone", on the ready header
+too, and does not count them in "Stopped after {n}". A run stopped with only reading
 left has the grey pause and "Stopped before the text of {n} files was read". Stopped with
 nothing finished is the ready header again, with "Stopped. Nothing
 was changed."
 
 **Groups**, in this order, named only when there are two or more, the name pinned while its
 rows scroll: "{n} need a look" (questions first; "Skip All" when two or more failed), "{n}
-ready to start", "{n} finished" (notes first), "{n} not started", "{n} skipped".
+ready to start", "{n} finished" (notes first), "{n} not redone", "{n} not started", "{n} skipped".
+A row not redone adds "Not redone at {quality}." with a note mark, while it still waits for that;
+choosing another quality forgets the stop. A scan with a question stays here and still asks it.
 
 **Rows.** "Compressed · 78% smaller", "Rebuilt and searchable", "Original version",
 "Already as small as it can be", "Already searchable", "Made searchable". A file whose
@@ -499,12 +507,21 @@ version in use lacks the text that was wanted is never a tick: "Compressed, but 
 searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped
 before reading" or "Text couldn't be read. {why}", the last with "Try Again" when another
 read can help. A file asked to be read again that waits for the others says "Will be read
-when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A versions
+when you press {button}", naming the footer's button. A page whose letters the text layer
+cannot hold gets no text; where other pages do, the row says "Some pages aren't searchable.
+Toolbox can't add this alphabet yet." with a note mark, and no version of it is labelled
+searchable or not. The reason stays with the row when its version is switched. A new
+file that lost the original's form fields says so on a second line, as a note: "This copy’s
+form fields can’t be filled in any more." Fields drawn on the pages count even where the file
+lists no form. A versions
 `CapsuleBadge` sits beside the sizes while there is another version to choose.
 
 **Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
 with a line saying whether that is beside the originals — and the next step, the one
-filled button:
+filled button. The line says "with “-compressed” added to the name", adding ", and a number where
+that name was taken" where any has one. With files added, it says that the files already done stay
+as they are, or, where Start will read some, "Text will also be added to {n} of the {m} files you
+already did."
 
 | Waiting | Next step | Beside it |
 |---|---|---|
@@ -526,8 +543,11 @@ the capsule. Header: thumbnail + filename + "Switch any time before you quit" + 
 `RadioRow`s (`showsUnselectedIndicator: true` — the one place a hollow ring shows on
 unselected rows): **Rebuilt · {size}** (selected, accent subtitle "In use. Text sharp,
 paper texture smoothed."), **Photographs · {size}** ("Pages untouched, only lighter."),
-**Original · {size}** ("Never modified, still in its folder."). Selecting swaps the file
-on disk instantly. Footer: full-width `SecondaryButton` "Compare versions…" (opens both in
+**Original · {size}** ("Never modified, still in its folder."). A version or a copy of the
+original made before the original changed says only "Made from the original before it
+changed.", whichever of the three it is. Selecting swaps the file
+on disk instantly. A version made from an original that has since changed is saved beside the
+file in use, never over it, and the Original row then offers the file as it is now. Footer: full-width `SecondaryButton` "Compare versions…" (opens both in
 Preview). Searchability suffixes on each subtitle are a recorded divergence — see §11.
 
 ### 08 — Change quality
@@ -651,10 +671,15 @@ stands for.
 | Finished — other buttons | "Change Quality…" / "Open" / "Skip All" / "Choose…" / "Try Again" |
 | Finished — file gone since | "The new file has been moved or deleted since." |
 | Finished — kept an edited file | "The new version is {name}. You changed {name}, so it was left as it is." |
+| Finished — kept the result of an older original | "The new version is {name}. The original has changed, so {name} was kept." |
+| Finished — old version not kept | "Your previous {quality} version could not be kept." |
+| Finished — form fields lost | "This copy’s form fields can’t be filled in any more." |
 | Versions popover — header | "Switch any time before you quit" |
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |
 | Versions popover — original subtitle | "Never modified, still in its folder." |
+| Versions popover — made from an earlier original | "Made from the original before it changed." |
+| Finished — some pages in letters the text cannot hold | "Some pages aren't searchable. Toolbox can't add this alphabet yet." |
 | Versions popover — compare | "Compare versions…" |
 | Change quality — title | "Different quality for these {n} files" |
 | Change quality — scope link | "Applies to all {n} files · Choose which files…" |
@@ -716,11 +741,18 @@ A divergence is recorded here or it does not exist (`CODE_GUIDELINES.md` §8.4).
 - **Compress-failure rescue copy** (spec §6.5) — the handoff has no state for a
   compress-specific engine failure: "Now searchable, but couldn't be made smaller",
   "Already searchable, but couldn't be made smaller", "Couldn't be made smaller, and too
-  faint to read", and, with OCR off, "Couldn't be compressed — … Your file is unchanged."
-- **The switch re-run's no-such-version line**: "That version is no longer available —
-  kept your {name} version." {name} is what the versions menu calls the version in use
+  faint to read", and, with OCR off, "Couldn’t compress this PDF safely. Your file is unchanged."
+- **The switch re-run's no-such-version line**: "That version is no longer available.
+  “{name}” is still the version in use." {name} is what the versions menu calls the version in use
   ("Rebuilt", "Photographs" or "Original"), with its size where another version has the same
-  name. A failed switch says "Switch failed — kept your {name} version. Try again."
+  name. A failed switch says why, such as "The file is locked in Finder, so nothing was changed.",
+  then "“{name}” is still the version in use." Only with no reason to give does it say "Switch failed.
+  “{name}” is still the version in use. Try again." A lost previous version says "That version is
+  no longer available", and adds "— recompress at {quality} to get it back." only where that can be
+  done. A new press on a version clears what the last one said. While a lost version is being made
+  again the footer's buttons give way to "Cancel", and File > Cancel is on; cancelling leaves the
+  delivered file as it was. Once the file in use has gone, none of these claims it:
+  the note ends at its reason, or at "Switch failed. Try again."
 
 - **A row's way out vanishes for the duration of a run.** "Locate…", "Try Again", Skip and
   Undo are absent while `model.isRunning`, rather than disabled: a button that silently does

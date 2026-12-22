@@ -107,6 +107,8 @@ struct CompressEngine {
     /// Bytes free on the volume holding a folder, nil when it cannot be read. Passed in so that
     /// a test needs no full disk.
     let freeSpace: @Sendable (URL) -> Int?
+    /// Copies a version into its slot. Passed in so that a test can make a short copy.
+    let copyVersion: @Sendable (URL, URL) throws -> Void
 
     init(runner: any GhostscriptRunning,
          service: PDFService = PDFService(),
@@ -115,8 +117,12 @@ struct CompressEngine {
          verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
          freeSpace: @escaping @Sendable (URL) -> Int? = { folder in
              (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+         },
+         copyVersion: @escaping @Sendable (URL, URL) throws -> Void = {
+             try FileManager.default.copyItem(at: $0, to: $1)
          }) {
         self.freeSpace = freeSpace
+        self.copyVersion = copyVersion
         self.runner = runner
         self.service = service
         self.validator = validator
@@ -212,6 +218,8 @@ struct CompressEngine {
                 try PDFDocument.dataWithoutHints(input).write(to: workIn)
             } else {
                 try fm.copyItem(at: input, to: workIn)
+                // A locked file's lock comes with the copy, and would keep the folder from removal.
+                fm.unlockCopy(at: workIn)
             }
         }
 
@@ -336,19 +344,20 @@ struct CompressEngine {
                         // reads to label that card "Original"; it is not a compress artefact, so the
                         // withhold rule does not reach it — spec §6.4, DECISIONS 2026-07-24).
                         // Best-effort — the user's output has already shipped, so a cache-write
-                        // failure must never fail the job; `RunnerUpStore` tolerates an absent file.
+                        // failure must never fail the job: the version is then not offered.
                         reportProgress(1.0)
                         mrcReport?(report)
-                        if let alternateOutput {
-                            try? fm.copyItem(at: gsIsLegitimate ? workOut : workIn, to: alternateOutput)
-                        }
                         // The descriptor names the PARKED loser, never the winner: `.mrc` shipped, so
                         // the retained variant is the gs output, or the untouched original when gs
                         // bloated. Its presence — not which variant won — is what the UI keys the
                         // switch on.
-                        let parked = RetainedVariant(kind: gsIsLegitimate ? .plain : .original,
-                                                     bytes: gsIsLegitimate ? outputSize : inputSize,
-                                                     searchable: false)
+                        var parked: RetainedVariant? = RetainedVariant(
+                            kind: gsIsLegitimate ? .plain : .original,
+                            bytes: gsIsLegitimate ? outputSize : inputSize, searchable: false)
+                        if let alternateOutput,
+                           !park(gsIsLegitimate ? workOut : workIn, at: alternateOutput) {
+                            parked = nil
+                        }
                         return RowOutcome(originalBytes: inputSize, finalBytes: mrcBytes,
                                           compress: .compressed(before: inputSize, after: mrcBytes),
                                           shippedVariant: .mrc, runnerUp: parked)
@@ -406,14 +415,25 @@ struct CompressEngine {
         // for the same reason the winner's is: nothing is left behind by a job that failed.
         var parkedHybrid: RetainedVariant?
         if let retainedHybrid {
-            if let alternateOutput {
-                try? fm.copyItem(at: retainedHybrid.url, to: alternateOutput)
+            if alternateOutput.map({ park(retainedHybrid.url, at: $0) }) ?? true {
+                parkedHybrid = RetainedVariant(kind: .mrc, bytes: retainedHybrid.bytes,
+                                               searchable: false)
             }
-            parkedHybrid = RetainedVariant(kind: .mrc, bytes: retainedHybrid.bytes, searchable: false)
         }
         return RowOutcome(originalBytes: inputSize, finalBytes: outputSize,
                           compress: .compressed(before: inputSize, after: outputSize),
                           shippedVariant: .plain, runnerUp: parkedHybrid)
+    }
+
+    /// Copies a version to switch to into its slot. False, leaving nothing there, when the copy is
+    /// not as long as its source.
+    private func park(_ version: URL, at slot: URL) -> Bool {
+        try? copyVersion(version, slot)
+        // A locked original's lock comes with the copy, and a slot must stay removable.
+        FileManager.default.unlockCopy(at: slot)
+        if Self.fileSize(slot) == Self.fileSize(version) { return true }
+        try? FileManager.default.removeItem(at: slot)
+        return false
     }
 
     /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
