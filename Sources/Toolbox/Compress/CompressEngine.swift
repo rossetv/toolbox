@@ -12,16 +12,19 @@ enum CompressError: Error, LocalizedError {
     case encrypted
     case corrupt
     case sameInputOutput
-    case ghostscriptFailed(String)
+    /// The first value is gs's own diagnosis; `summary`, when given, is shown in its place.
+    case ghostscriptFailed(String, summary: String? = nil)
     case validationFailed
+
+    private static let unsafeMessage = "Couldn’t compress this PDF safely. Your file is unchanged."
 
     var errorDescription: String? {
         switch self {
         case .encrypted: return RowProblem.lockedMessage
         case .corrupt: return RowProblem.unreadableMessage
         case .sameInputOutput: return "The output path must differ from the input."
-        case .ghostscriptFailed(let message): return "Compression failed: \(message)"
-        case .validationFailed: return "The compressed PDF failed validation."
+        case .ghostscriptFailed(let message, let summary): return summary ?? "Compression failed: \(message)"
+        case .validationFailed: return Self.unsafeMessage
         }
     }
 }
@@ -73,6 +76,11 @@ struct CompressEngine {
     /// composes progress against, rather than an independently-chosen number that could drift.
     static let rungProgressCeiling = 0.45
 
+    private static func timedOut(after seconds: TimeInterval) -> CompressError {
+        .ghostscriptFailed("timed out after \(Int(seconds)) seconds",
+                           summary: "Took too long to compress. Left unchanged.")
+    }
+
     let runner: any GhostscriptRunning
     let service: PDFService
     let validator: OutputValidator
@@ -84,12 +92,19 @@ struct CompressEngine {
     /// the seam every caller shares and must not grow test arguments.
     let forceEligible: Bool
     let verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)?
+    /// Bytes free on the volume holding a folder, nil when it cannot be read. Passed in so that
+    /// a test needs no full disk.
+    let freeSpace: @Sendable (URL) -> Int?
 
     init(runner: any GhostscriptRunning,
          service: PDFService = PDFService(),
          validator: OutputValidator = OutputValidator(),
          forceEligible: Bool = false,
-         verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)? = nil) {
+         verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
+         freeSpace: @escaping @Sendable (URL) -> Int? = { folder in
+             (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+         }) {
+        self.freeSpace = freeSpace
         self.runner = runner
         self.service = service
         self.validator = validator
@@ -130,7 +145,6 @@ struct CompressEngine {
         }
 
         let inputSize = Self.fileSize(input)
-        let outputDir = output.deletingLastPathComponent().canonical
 
         // Content routing decided once, up front, and reused below (never classify twice). A
         // `.scanColour` document at any preset but maximumQuality (D3) is a Rung-3 (MRC hybrid)
@@ -167,12 +181,14 @@ struct CompressEngine {
         //    grant) copies the input in and, on success, the result back out. Always removed.
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
-        try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
-        try fm.copyItem(at: input, to: workIn)
+        try Self.namingAFullStartupDisk {
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try fm.copyItem(at: input, to: workIn)
+        }
 
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
         //    document this is the baseline Rung 2 is raced against (step 4b) rather than the sole
@@ -182,26 +198,35 @@ struct CompressEngine {
         //    downsampling can beat CCITT, and racing the two is what keeps the smaller of them.
         let arguments = preset.gsArguments()
             + ["-sOutputFile=\(workOut.path)", "-c", preset.gsDistillerParams(), "-f", workIn.path]
-        let result = try await runner.run(
-            arguments: arguments,
-            readPaths: [workIn],
-            writePaths: [work],
-            onProgress: { page in
-                if pageCount > 0 {
-                    reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
-                }
-            })
+        let result: ProcessResult
+        do {
+            result = try await runner.allowing(pages: pageCount).run(
+                arguments: arguments,
+                readPaths: [workIn],
+                writePaths: [work],
+                onProgress: { page in
+                    if pageCount > 0 {
+                        reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
+                    }
+                })
+        } catch GhostscriptError.timedOut(let seconds) {
+            throw Self.timedOut(after: seconds)
+        } catch GhostscriptError.launchFailed(let reason) {
+            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
+        }
         // A cancel that landed while gs was running (or just as it finished) must produce nothing:
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
         try Task.checkCancellation()
         guard result.exitCode == 0 else {
-            throw CompressError.ghostscriptFailed(Self.failureMessage(result))
+            throw namingAFullDisk(.ghostscriptFailed(Self.failureMessage(result)), in: work,
+                                  inputSize: inputSize, stderr: result.stderr)
         }
 
         // 4. A gs exit 0 that produced no output is a SILENT FAILURE, never "already optimised".
         let outputSize = Self.fileSize(workOut)
         guard outputSize > 0 else {
-            throw CompressError.ghostscriptFailed("Ghostscript exited successfully but produced no output.")
+            throw namingAFullDisk(.ghostscriptFailed("Ghostscript exited successfully but produced no output."),
+                                  in: work, inputSize: inputSize, stderr: result.stderr)
         }
 
         // 4b. Rung 2 (CCITT G4) for a bilevel scan, raced against the gs output above exactly as
@@ -224,17 +249,7 @@ struct CompressEngine {
             let staged = work.appendingPathComponent("bilevel.pdf")
             if let bytes = bilevelBytes, bytes < outputSize, bytes < inputSize,
                await validatesOffPool(input: workIn, output: staged) {
-                try Task.checkCancellation()
-                let destTemp = outputDir.appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-                var placed = false
-                defer { if !placed { try? fm.removeItem(at: destTemp) } }
-                try fm.copyItem(at: staged, to: destTemp)
-                // Immediately before the rename, matching the Rung-1 path below: the copy of a large
-                // scan is the slow part, so checking only before it leaves a window where a cancel is
-                // never observed and the file still ships.
-                try Task.checkCancellation()
-                try fm.moveItem(at: destTemp, to: output)
-                placed = true
+                try Self.deliver(staged, to: output)
                 reportProgress(1.0)
                 // The CCITT rebuild is this row's ordinary compressed variant — Rung 2 never races
                 // a hybrid and never parks a runner-up, so `.plain` is the whole of its version
@@ -280,16 +295,8 @@ struct CompressEngine {
                 // gate is deliberate: hoisted, it would add a page-render pass to EVERY MRC document.
                 if mrcBytes < inputSize, await validatesOffPool(input: workIn, output: mrcURL) {
                     if mrcBytes < outputSize {
-                        // The hybrid wins — deliver it via the same atomic idiom as every other winner.
-                        try Task.checkCancellation()
-                        let destTemp = outputDir
-                            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-                        var placed = false
-                        defer { if !placed { try? fm.removeItem(at: destTemp) } }
-                        try fm.copyItem(at: mrcURL, to: destTemp)
-                        try Task.checkCancellation()
-                        try fm.moveItem(at: destTemp, to: output)
-                        placed = true
+                        // The hybrid wins.
+                        try Self.deliver(mrcURL, to: output)
                         // The losing version becomes the runner-up: a plain copy into the caller's
                         // cache slot, so an MRC-shipped document ALWAYS offers the switch (R7).
                         // Normally that is the gs output; when gs itself bloated (≥ input) it is a
@@ -338,7 +345,8 @@ struct CompressEngine {
         //    the gs output is itself smaller than the input and the guard below passes.
         guard outputSize < inputSize else {
             guard let outDoc = PDFDocument(url: workOut), outDoc.pageCount == pageCount else {
-                throw CompressError.ghostscriptFailed("Ghostscript produced an invalid output.")
+                throw namingAFullDisk(.ghostscriptFailed("Ghostscript produced an invalid output."),
+                                      in: work, inputSize: inputSize, stderr: result.stderr)
             }
             return RowOutcome(originalBytes: inputSize, finalBytes: inputSize,
                               compress: .noGain(bytes: inputSize))
@@ -349,20 +357,11 @@ struct CompressEngine {
         guard try await offloadBlocking({ [validator] in
             try validator.validate(input: workIn, output: workOut, samplePages: 3)
         }) else {
-            throw CompressError.validationFailed
+            throw namingAFullDisk(.validationFailed, in: work, inputSize: inputSize, stderr: result.stderr)
         }
 
-        // 7. Copy the result onto the DESTINATION volume, then atomically rename into place
-        //    (same volume → rename can't cross-device-fail; unique name → never overwrites).
-        let destTemp = outputDir.appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-        var placed = false
-        defer { if !placed { try? fm.removeItem(at: destTemp) } }
-        try fm.copyItem(at: workOut, to: destTemp)
-        // Last gate before the file becomes visible: a cancel that lands during validation still
-        // leaves no delivered output (`placed` stays false, so the `defer` removes the temp).
-        try Task.checkCancellation()
-        try fm.moveItem(at: destTemp, to: output)
-        placed = true
+        // 7. Deliver.
+        try Self.deliver(workOut, to: output)
 
         reportProgress(1.0)
         // The gs output has shipped; only now is the retained hybrid copied into the caller's cache
@@ -378,6 +377,55 @@ struct CompressEngine {
         return RowOutcome(originalBytes: inputSize, finalBytes: outputSize,
                           compress: .compressed(before: inputSize, after: outputSize),
                           shippedVariant: .plain, runnerUp: parkedHybrid)
+    }
+
+    /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
+    /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
+    private static func deliver(_ staged: URL, to output: URL) throws {
+        let fm = FileManager.default
+        let destTemp = output.deletingLastPathComponent().canonical
+            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
+        var placed = false
+        defer { if !placed { try? fm.removeItem(at: destTemp) } }
+        // Checked on both sides of the copy, the slow part: a cancel during it must ship nothing.
+        try Task.checkCancellation()
+        do {
+            try fm.copyItem(at: staged, to: destTemp)
+            try Task.checkCancellation()
+            try fm.moveItemExclusively(at: destTemp, to: output)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            throw SaveFailure(error, saving: output)
+        }
+        placed = true
+    }
+
+    /// Staging happens in the temporary folder, so only a full disk is worth rewording: its own
+    /// error would name a file the user has never seen.
+    static func namingAFullStartupDisk(_ work: () throws -> Void) throws {
+        do {
+            try work()
+        } catch {
+            guard SaveFailure.isOutOfSpace(error) else { throw error }
+            throw SaveFailure.startupDiskFull
+        }
+    }
+
+    /// Ghostscript reports a full disk as any other failure, or as success with an empty or
+    /// cut-off file, and then says it could not close its output. Its working files and that output
+    /// can take several times the input. With almost nothing free it can fail without a word.
+    static func isDiskFull(free: Int, inputSize: Int, stderr: String) -> Bool {
+        free < 50_000_000
+            || (free < inputSize * 4 && stderr.contains("on closing pdfwrite device"))
+    }
+
+    private func namingAFullDisk(_ failure: CompressError, in work: URL, inputSize: Int,
+                                 stderr: String) -> any Error {
+        if let free = freeSpace(work), Self.isDiskFull(free: free, inputSize: inputSize, stderr: stderr) {
+            return SaveFailure.startupDiskFull
+        }
+        return failure
     }
 
     /// What the user is shown — and what the job list retains — when gs fails.
@@ -402,6 +450,35 @@ struct CompressEngine {
         return combined.count > 300 ? String(combined.prefix(300)) + "…" : combined
     }
 
+    /// Whether nothing about the document as a whole rules out rebuilding it as a black-and-white
+    /// scan. A page can still decline once it is rendered.
+    static func canRebuildBilevel(_ document: PDFDocument) throws -> Bool {
+        // The rebuild is a fresh document of bitmaps: bookmarks, annotations and form fields
+        // cannot be carried over.
+        guard (1...maxBilevelPages).contains(document.pageCount), document.outlineRoot == nil else {
+            return false
+        }
+        return try (0..<document.pageCount).allSatisfy {
+            try Task.checkCancellation()
+            return document.page(at: $0)?.annotations.isEmpty == true
+        }
+    }
+
+    /// The same question for the MRC hybrid rebuild of a colour scan.
+    static func canRebuildMRC(_ document: PDFDocument) throws -> Bool {
+        // A fresh document again, so bookmarks would be lost.
+        guard (1...maxMRCPages).contains(document.pageCount), document.outlineRoot == nil else {
+            return false
+        }
+        // One complex page rules out the whole document before any rasterising, because the
+        // fallback path rasterises and rasterising text is destruction.
+        return try (0..<document.pageCount).allSatisfy {
+            try Task.checkCancellation()
+            guard let page = document.page(at: $0) else { return false }
+            return MRCClassifier.structure(of: page) == .simpleSingleImage
+        }
+    }
+
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil
     /// when the document is not a good fit — in which case the caller falls back to Rung 1.
     ///
@@ -423,18 +500,11 @@ struct CompressEngine {
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
-              document.pageCount <= Self.maxBilevelPages else { return nil }
+        guard let document = PDFDocument(url: input), try Self.canRebuildBilevel(document) else { return nil }
 
-        // Rung 2 repaints each page as a bitmap, so everything that is not painted pixels is gone
-        // unless deliberately carried over: annotations, form fields and bookmarks cannot be, so a
-        // document holding any of them declines to gs. A searchable OCR text layer, by contrast, IS
-        // carried — extracted per page and re-embedded on the rebuilt page (below) — because the
-        // common way a scan reaches Rung 2 with text is this app's own OCR having added it, and
-        // silently stripping that would be a regression. Bookmarks: a fresh document cannot hold an
-        // outline, so a bookmarked scan takes gs.
-        guard document.outlineRoot == nil else { return nil }
-
+        // A searchable OCR text layer is carried over — extracted per page and re-embedded on the
+        // rebuilt page (below) — because the common way a scan reaches Rung 2 with text is this
+        // app's own OCR having added it, and silently stripping that would be a regression.
         var pages: [BilevelPDFComposer.Page] = []
         pages.reserveCapacity(document.pageCount)
         var textPageIndices: [Int] = []
@@ -442,7 +512,6 @@ struct CompressEngine {
         for index in 0..<document.pageCount {
             try Task.checkCancellation()
             guard let page = document.page(at: index) else { return nil }
-            guard page.annotations.isEmpty else { return nil }
             let box = page.bounds(for: .mediaBox)
             guard box.width > 0, box.height > 0 else { return nil }
 
@@ -552,20 +621,7 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
-              document.pageCount <= Self.maxMRCPages,
-              // The composed output is a fresh document: bookmarks cannot be carried, so a
-              // bookmarked scan must take the gs path or it silently loses its outline — the same
-              // guard, for the same reason, as `bilevelCompress`.
-              document.outlineRoot == nil else { return nil }
-
-        // R2 structural sweep first — cheap, and one complex page kills the whole attempt before
-        // any rasterising, because the fallback path rasterises and rasterising text is destruction.
-        for index in 0..<document.pageCount {
-            try Task.checkCancellation()
-            guard let page = document.page(at: index),
-                  MRCClassifier.structure(of: page) == .simpleSingleImage else { return nil }
-        }
+        guard let document = PDFDocument(url: input), try Self.canRebuildMRC(document) else { return nil }
 
         var pages: [MRCComposer.Page] = []
         var verdicts: [MRCPageVerdict] = []

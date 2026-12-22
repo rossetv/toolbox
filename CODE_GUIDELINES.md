@@ -289,7 +289,7 @@ than attaching a second copy of the capability elsewhere.
 **§8.3 — Window behaviour is enforced on the `NSWindow`, in one place.** SwiftUI's
 `.frame(minWidth:minHeight:)` constrains the *content*, not the window, and
 `.defaultSize` is a hint that loses to content — a window restored too small simply
-clips, and the sidebar is the casualty. All `NSWindow`-level sizing, titling and focus
+clips its content. All `NSWindow`-level sizing, titling and focus
 enforcement lives in `Sources/Toolbox/App/WindowConfigurator.swift`
 (`WindowSetup.applyMinimumSize`) with each workaround's why documented beside it — the
 SwiftUI `.frame` and `.defaultSize` declarations at the view layer constrain content and
@@ -297,18 +297,16 @@ hint at a size; they do not enforce anything, and are not a second home for thes
 
 **§8.4 — The visual language is `DESIGN.md`'s; divergence is recorded, never silent.**
 Reuse `Theme` tokens and existing components; a colour literal beside an existing token
-is a defect (that exact fix: `Theme.Colors.documentBadge`). A deliberate divergence —
-per-tool sidebar tints against the single-accent rule — exists only because it is
-recorded in `.claude/DECISIONS.md` (2026-07-23) on the owner's instruction. Match that
-bar or don't diverge.
+is a defect (that exact fix: `Theme.Colors.documentBadge`). A deliberate divergence
+exists only when it is recorded in `.claude/DECISIONS.md` on the owner's instruction.
+Match that bar or don't diverge.
 
 **§8.5 — A declared identifier is checked against what the system actually vends.** A
 `UTType`, pasteboard type, `NSItemProvider` identifier, Info.plist key or environment key
 that does not match is not an error — it is silence: the code is never called, and the
-feature looks present while doing nothing. Both drop zones matched `.pdf` while a drag
+feature looks present while doing nothing. Two old drop zones matched `.pdf` while a drag
 from Finder advertises `public.file-url`, so every drop was rejected before the handler
-could run (`Compress/CompressView.swift`, `OCR/OCRView.swift`, the
-`.onDrop(of: [.fileURL])` comment). Confirm the identifier by observing what the system
+could run. Confirm the identifier by observing what the system
 actually sends — log the offered types, drive the real interaction — never by reading the
 API's name and assuming. This is §8.1's failure mode in its quietest form: nothing is red,
 and only driving the app finds it.

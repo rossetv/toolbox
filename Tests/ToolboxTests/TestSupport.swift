@@ -323,6 +323,25 @@ final class StubOCREngine: OCRing, @unchecked Sendable {
     }
 }
 
+/// Stands in for the estimator's sample compression: a fixed ratio per preset, at once. Turning
+/// the rebuild off makes every result a little larger, as it does for a scan.
+struct RatioEngine: Compressing {
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        let before = TestSupport.fileSize(input)
+        var percent: Int
+        switch preset {
+        case .smallestSize: percent = 30
+        case .balanced: percent = 50
+        case .maximumQuality: percent = 80
+        }
+        if rebuildScan == false { percent += 10 }
+        return .compressed(before: before, after: before * percent / 100)
+    }
+}
+
 struct TimedOut: Error, CustomStringConvertible {
     let seconds: TimeInterval
     var description: String { "condition not met within \(seconds)s" }
@@ -358,7 +377,8 @@ struct HeavyEnv {
     /// own suite: a bundle that ever wrote one of these keys into `.standard` would leak the state
     /// into the next run and make a later test order-dependent.
     init(before: Int = 9000, contentType: PDFContentType? = nil,
-         timeBudget: TimeInterval = 0.5,
+         timeBudget: TimeInterval = 5,
+         sampleEngine: any Compressing = RatioEngine(),
          ocrEngine: (any OCRing)? = nil,
          defaults: UserDefaults = .standard,
          isUpdating: @escaping () -> Bool = { false }) throws {
@@ -382,12 +402,12 @@ struct HeavyEnv {
                           runnerUpBytes: HeavyEnv.normalBytes)
         // The estimator is injected when a caller pins the classification, and is the default
         // otherwise, so every existing `HeavyEnv()` call site behaves exactly as before.
-        // `timeBudget` is raised only by tests that ASSERT on a non-fallback analysis: the
-        // production 0.5 s box legitimately overruns under the gate's 8 parallel workers, and a
-        // fallback estimate arrives exactly once, so no amount of waiting can recover it.
+        // The limit is generous because a loaded machine can overrun a short one, and an overrun
+        // analysis gives no estimate, so no amount of waiting would recover it.
         let estimator = contentType.map {
-            CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget)
-        } ?? CompressEstimator(timeBudget: timeBudget)
+            CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget,
+                              engine: sampleEngine)
+        } ?? CompressEstimator(timeBudget: timeBudget, engine: sampleEngine)
         model = QueueViewModel(engine: stub, ocrEngine: ocrEngine ?? OCREngine(),
                                estimator: estimator,
                                store: RunnerUpStore(rootOverride: storeRoot),
@@ -403,6 +423,15 @@ struct HeavyEnv {
         let contentType: PDFContentType
         func pageCount(_ url: URL) throws -> Int { 1 }
         func classify(_ url: URL) throws -> PDFContentType { contentType }
+    }
+
+    /// Waits until every quality of the first row has been measured, so that what a test reads
+    /// does not depend on which was measured first.
+    func waitForEveryEstimate() async throws {
+        try await waitUntil(timeout: 5) {
+            self.model.jobs.first.flatMap { self.model.analysis(for: $0) }?.estimates.count
+                == CompressPreset.allCases.count
+        }
     }
 
     /// Add one file and wait for its row to appear — `nil` adds the env's own input.
