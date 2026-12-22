@@ -249,6 +249,11 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(list.nextStep, .addFiles, "trying again would discard what the row points to")
     }
 
+    func testOnlyAFileThatCouldNotBeDoneGetsTheRedMark() {
+        XCTAssertEqual(SettledList(files: [row("a", .same), row("b", .skipped)]).mark, .note)
+        XCTAssertEqual(SettledList(files: [row("a", .same), blocked("b", .locked)]).mark, .blocked)
+    }
+
     func testAFileThatGotNoNewFileAndANoteIsNotCalledNothingToDo() {
         let list = SettledList(files: [row("faint", .note)])
 
@@ -325,6 +330,9 @@ final class SettledListTests: XCTestCase {
 
         XCTAssertEqual(list.headline, "32.6 MB lighter")
         XCTAssertEqual(list.nextStep, .start(title: "Recompress 5 PDFs"))
+        XCTAssertTrue(list.offersChangeQuality, "the quality can be changed back")
+        XCTAssertFalse(SettledList(files: five() + [ready("Garden", 6_200, guess: 2_100)], armed: 5)
+            .offersChangeQuality, "the header offers it beside files that are ready")
     }
 
     func testAListNeverRunCountsItsFilesAndOnlyEstimatesWhatItCan() {

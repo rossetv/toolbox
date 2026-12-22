@@ -91,8 +91,10 @@ struct SettledList: Equatable {
         (place, placeDetail) = Self.place(rows, folders: folders, armed: armed, readyNote: readyNote)
         nextStep = Self.nextStep(rows, canStart: canStart, armed: armed, startTitle: startTitle)
         offersFinder = !made.isEmpty
-        offersChangeQuality = nextStep == .showInFinder && made.contains(where: \.compressed)
-            && !files.contains { $0.standing == .switching }
+        // Also while a changed quality waits to be applied, or it could not be changed back. With
+        // files ready the header's own choice of quality is there instead.
+        offersChangeQuality = (nextStep == .showInFinder || (armed > 0 && rows.ready.isEmpty))
+            && made.contains(where: \.compressed) && !files.contains { $0.standing == .switching }
         offersAdd = nextStep != .addFiles && nextStep != .rowHasIt
     }
 
@@ -188,7 +190,7 @@ struct SettledList: Equatable {
         var line: [Detail]
 
         if made.isEmpty, missed > 0 || !fruitless.isEmpty {
-            mark = rows.blocked.isEmpty && !fruitless.isEmpty ? .note : .blocked
+            mark = rows.blocked.isEmpty ? .note : .blocked
             headline = total == 1 ? "This file couldn't be done"
                 : !rows.same.isEmpty ? (look?.text ?? "Finished")
                 : "None of the \(total) files could be done"
