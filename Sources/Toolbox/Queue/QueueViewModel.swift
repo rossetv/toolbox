@@ -289,7 +289,6 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var stoppedRows: Set<ToolJob.ID> = []
     /// Rows asked to be read again, waiting for Start: nothing stopped them.
     @Published private(set) var queuedReads: Set<ToolJob.ID> = []
-    /// How long the last run took; nil when it was stopped.
     private var lastRun: (seconds: Double, ids: Set<ToolJob.ID>)?
     /// How long the last run took, while it covered every finished file in the list.
     var lastRunSeconds: Double? {
