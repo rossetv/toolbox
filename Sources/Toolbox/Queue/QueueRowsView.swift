@@ -125,12 +125,25 @@ enum QueueListItem: Identifiable {
     }
 
     /// Whether the new list takes the old one's place in a fade instead of its rows travelling:
-    /// always with Reduce Motion, and otherwise only when it is shown from the top and the old one
-    /// was not.
+    /// with Reduce Motion when rows change places during a run or at rest, and otherwise only when
+    /// it is shown from the top and the old one was not.
     static func fades(from old: Shown, to new: Shown, isAtTop: Bool, reduceMotion: Bool) -> Bool {
-        guard !new.ids.isEmpty else { return false }
-        if reduceMotion, (old.top == nil) != (new.top == nil) || reorders(old.ids, new.ids) { return true }
+        guard !new.ids.isEmpty, !changesAtOnce(from: old, to: new, reduceMotion: reduceMotion) else { return false }
+        if reduceMotion, reorders(old.ids, new.ids) { return true }
         return !isAtTop && returnsToTop(from: old.top, to: new.top)
+    }
+
+    /// Whether group names come or go. A list at its top is then scrolled back to it, or it would
+    /// keep its first row in place and leave that row under the pinned name.
+    static func staysAtTop(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
+        func headings(_ ids: [ID]) -> [ID] { ids.filter { if case .heading = $0 { true } else { false } } }
+        return isAtTop && headings(old.ids) != headings(new.ids)
+    }
+
+    /// Whether the list changes at once, with no travel and no fade: with Reduce Motion as a run
+    /// starts or ends, or the old rows and the new would show through each other.
+    static func changesAtOnce(from old: Shown, to new: Shown, reduceMotion: Bool) -> Bool {
+        reduceMotion && !new.ids.isEmpty && (old.top == nil) != (new.top == nil)
     }
 
     /// Whether a scrolled list takes its new lines at once, held where it is, as a run starts or
@@ -206,6 +219,8 @@ private final class ListHistory {
     private(set) var isHeld = false
     /// The row to keep in place, in a new list or a held one; nil for the top.
     private(set) var place: QueueListItem.Place?
+    /// Counts the changes after which the list is scrolled to its top.
+    private(set) var tops = 0
     private var shown: QueueListItem.Shown?
 
     func items(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
@@ -217,7 +232,15 @@ private final class ListHistory {
         defer { shown = new }
         guard let old = shown, old != new else { return }
         isHeld = false
-        if QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
+        if QueueListItem.changesAtOnce(from: old, to: new, reduceMotion: reduceMotion) {
+            isHeld = true
+            if edge.isAtTop || QueueListItem.returnsToTop(from: old.top, to: new.top) {
+                tops += 1
+            } else {
+                place = edge.place(in: new.ids)
+                holds += 1
+            }
+        } else if QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
             let startsAtTop = edge.isAtTop || QueueListItem.returnsToTop(from: old.top, to: new.top)
             place = startsAtTop ? nil : edge.place(in: new.ids)
             edge = TopEdge()
@@ -226,6 +249,8 @@ private final class ListHistory {
             place = edge.place(in: new.ids)
             isHeld = true
             holds += 1
+        } else if QueueListItem.staysAtTop(from: old, to: new, isAtTop: edge.isAtTop) {
+            tops += 1
         }
     }
 }
@@ -338,6 +363,7 @@ struct QueueRowsView: View {
                 .padding(.horizontal, Theme.Spacing.large)
                 .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
                 .padding(.bottom, Theme.Spacing.medium)
+                .id(Self.topID)
                 .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
                     edge.isAtTop = $0
                     onAtTop($0)
@@ -349,6 +375,7 @@ struct QueueRowsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
             .onAppear { keep(place, in: height, with: scroller) }
             .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
+            .onChange(of: history.tops) { scroller.scrollTo(Self.topID, anchor: .top) }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
@@ -363,6 +390,9 @@ struct QueueRowsView: View {
                                 : Theme.Motion.standard,
                    value: ids)
     }
+
+    /// The whole content, so that scrolling to it shows the space above the first row too.
+    private static let topID = "top"
 
     private func keep(_ place: QueueListItem.Place?, in height: CGFloat, with scroller: ScrollViewProxy) {
         guard let place else { return }

@@ -1326,10 +1326,31 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertFalse(fades(working, ended), "in view, the rows travel")
         XCTAssertTrue(fades(working, ended, atTop: false), "scrolled down, the list goes to the top")
         XCTAssertFalse(fades(working, fine, atTop: false), "nothing to show at the top")
-        XCTAssertTrue(fades(working, fine, reduceMotion: true))
-        XCTAssertTrue(fades(working, ended, reduceMotion: true))
+        XCTAssertFalse(fades(working, fine, reduceMotion: true), "changed at once")
+        XCTAssertFalse(fades(working, ended, reduceMotion: true), "changed at once")
+        XCTAssertTrue(fades(fine, .init(ids: [b, a], top: .finished), reduceMotion: true))
         XCTAssertFalse(fades(fine, fewer, reduceMotion: true), "one row removed fades alone")
         XCTAssertFalse(fades(working, .init(ids: [], top: nil), reduceMotion: true), "the empty screen takes over")
+    }
+
+    func testReduceMotionChangesTheListAtOnceAsARunStartsAndEnds() {
+        let a = QueueListItem.ID.row(UUID())
+        let working = QueueListItem.Shown(ids: [a], top: nil)
+        let resting = QueueListItem.Shown(ids: [a], top: .finished)
+
+        XCTAssertTrue(QueueListItem.changesAtOnce(from: working, to: resting, reduceMotion: true))
+        XCTAssertTrue(QueueListItem.changesAtOnce(from: resting, to: working, reduceMotion: true))
+        XCTAssertFalse(QueueListItem.changesAtOnce(from: working, to: resting, reduceMotion: false))
+    }
+
+    func testAListAtItsTopStaysThereWhenGroupNamesComeOrGo() {
+        let a = QueueListItem.ID.row(UUID()), b = QueueListItem.ID.row(UUID())
+        let working = QueueListItem.Shown(ids: [a, b], top: nil)
+        let stopped = QueueListItem.Shown(ids: [.heading(.finished), a, .heading(.notStarted), b], top: .finished)
+
+        XCTAssertTrue(QueueListItem.staysAtTop(from: working, to: stopped, isAtTop: true))
+        XCTAssertTrue(QueueListItem.staysAtTop(from: stopped, to: working, isAtTop: true))
+        XCTAssertFalse(QueueListItem.staysAtTop(from: working, to: stopped, isAtTop: false))
     }
 
     func testTheListReturnsToTheTopOnlyToShowWhatNeedsSomeone() {
