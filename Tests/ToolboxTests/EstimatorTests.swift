@@ -176,6 +176,18 @@ final class EstimatorTests: XCTestCase {
 
     // MARK: time limits
 
+    func testWorkThatNeverEndsIsGivenUpOnByTheRealTimer() async throws {
+        let gate = ThreadGate()
+        defer { gate.open() }
+        let estimator = CompressEstimator(analyser: StuckAnalyser(gate: gate), timeBudget: 0.05,
+                                          engine: RatioEngine())
+
+        let stuck = estimator.follow(try Fixtures.bornDigitalPDF(pages: 1))
+
+        try await waitUntil(timeout: patience) { stuck.isOver }
+        XCTAssertNil(stuck.latest.contentType)
+    }
+
     func testAFileThatHangsWhileItIsReadStillEndsAtTheTimeLimit() async throws {
         let gate = ThreadGate(), time = ManualTimer()
         defer { gate.open() }
