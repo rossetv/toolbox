@@ -1855,6 +1855,7 @@ final class QueueViewModel: ObservableObject {
         holdEstimates()
         // Each read takes a place of the run's width, so that no more runs at once than without them.
         // With a single place, one read and one file still run side by side.
+        runHasFiles = !queuedIDs.isEmpty || !plans.isEmpty
         holdLanes(forReads: unread.count)
         // From the start, or a row would read as given up on until its read begins.
         for id in unread {
@@ -2590,8 +2591,13 @@ final class QueueViewModel: ObservableObject {
 
     private var freeLanes: Int { max(1, lanes - queue.lanesHeld) }
 
+    /// Whether the run has new files or redos beside the reads still owed.
+    private var runHasFiles = false
+
     /// How many of the reads still owed run at once: one place is left for a file where there is one.
-    private var readsAtOnce: Int { min(Self.ocrConcurrency, max(1, lanes - 1)) }
+    private var readsAtOnce: Int {
+        runHasFiles ? min(Self.ocrConcurrency, max(1, lanes - 1)) : Self.ocrConcurrency
+    }
 
     private func holdLanes(forReads count: Int) {
         queue.lanesHeld = min(count, readsAtOnce)

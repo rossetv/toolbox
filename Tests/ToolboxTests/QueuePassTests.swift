@@ -2017,6 +2017,21 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 20) { !model.isRunning }
     }
 
+    func testReadsStillOwedOnTheirOwnRunTwoAtATime() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount >= 1 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(ocr.heldCount, 2)
+
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+    }
+
     func testCancelLeavesTheReadsNotYetBegunStillOwed() async throws {
         let ocr = ResumedReads(base: StubOCREngine(document: added))
         let env = try await owingReads(ocr, lanes: 2)
@@ -2024,7 +2039,7 @@ final class QueuePassTests: XCTestCase {
         ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
 
         model.compress()
-        try await waitUntil(timeout: 20) { ocr.heldCount == 1 }
+        try await waitUntil(timeout: 20) { ocr.heldCount == 2 }
         model.cancel()
         await ocr.gate.open()
         try await waitUntil(timeout: 20) { !model.isRunning }
