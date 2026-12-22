@@ -92,6 +92,23 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
+    /// PDFKit opens the file and says nothing of the lock, which takes a certificate.
+    func testAnUnreadableTrailerBesideALockIsNotCalledOpen() throws {
+        let whole = try LockedFixtures.shell(encryption: "<< /Filter /Adobe.PubSec /V 2 /R 3 /Length 128 >>")
+        let file = try altered(whole) { data in
+            let end = try XCTUnwrap(data.range(of: Data("startxref".utf8), options: .backwards)).lowerBound
+            return data.prefix(end) + Data("startxref\n7\n%%EOF\n".utf8)
+        }
+        XCTAssertEqual(LockedPDF.protection(of: file), .unknown)
+    }
+
+    func testVersionsOfALockThatDisagreeMakeItUnknown() throws {
+        let whole = try LockedFixtures.pdf()
+        let object = try encryptionObject(of: whole)
+        let file = try appending("%\(object) 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>", to: whole)
+        XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(LockedPDF.Lock()))
+    }
+
     /// Read to its end from every repeat, a file of this size would take many minutes.
     func testAFileThatRepeatsItsLockIsAnsweredAtOnce() throws {
         let file = try LockedFixtures.pdf()
@@ -387,6 +404,49 @@ final class LockedPDFTests: XCTestCase {
         XCTAssertThrowsError(try LockedPDF(opening: file).seal(file, in: folder)) {
             XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock)
         }
+    }
+
+    // MARK: - Comparing
+
+    /// Each pair differs in one thing, on a page that is not drawn unless that is the point.
+    func testACopyThatDiffersInOneThingIsNotTheSame() throws {
+        let text = "BT /F 24 Tf 10 60 Td (one) Tj ET"
+        let link = "/Annots [<< /Type /Annot /Subtype /Link /Rect [10 10 60 60] >>]"
+        let form = "/AcroForm << /Fields [] /XFA (made up) >>"
+        let pairs: [(what: String, original: URL, copy: URL)] = [
+            ("text", try document(inner: text), try document(inner: text.replacingOccurrences(of: "one", with: "two"))),
+            ("drawing", try document(), try document(content: "10 10 90 30 re f")),
+            ("image", try document(), try document(imageRows: 3)),
+            ("rotation", try document(), try document(page: "/Rotate 90")),
+            ("crop", try document(), try document(page: "/CropBox [0 0 100 100]")),
+            ("a link", try document(page: link), try document()),
+            ("a form", try document(catalog: form), try document()),
+            ("an attached file", try Fixtures.attaching("kept", to: Fixtures.blankPDF()),
+             try Fixtures.attaching("lost", to: Fixtures.blankPDF())),
+            ("page count", try Fixtures.blankPDF(pages: 5), try Fixtures.blankPDF(pages: 6)),
+        ]
+        for pair in pairs {
+            let original = try XCTUnwrap(PDFDocument(url: pair.original))
+            let copy = try XCTUnwrap(PDFDocument(url: pair.copy))
+            let again = try XCTUnwrap(PDFDocument(url: pair.original))
+            XCTAssertTrue(LockedPDF.isSame(again, as: original), pair.what)
+            XCTAssertFalse(LockedPDF.isSame(copy, as: original), pair.what)
+        }
+    }
+
+    /// The pages name the same things and are drawn by the same instructions; only what is drawn
+    /// inside them differs.
+    func testAPageThatLooksDifferentIsNotTheSame() throws {
+        let original = try XCTUnwrap(PDFDocument(url: document()))
+        let copy = try XCTUnwrap(PDFDocument(url: document(inner: "10 60 150 90 re f")))
+        XCTAssertFalse(LockedPDF.isSame(copy, as: original))
+    }
+
+    func testPagesThatPDFKitMisplacesAreNotTheSame() throws {
+        let misplaced = try XCTUnwrap(PDFDocument(url: Fixtures.wrongPageOrderPDF()))
+        XCTAssertFalse(LockedPDF.isSame(misplaced, as: misplaced))
+        let short = try XCTUnwrap(PDFDocument(url: Fixtures.miscountedGroupPDF()))
+        XCTAssertFalse(LockedPDF.isSame(short, as: short))
     }
 
     // MARK: - The password stays inside

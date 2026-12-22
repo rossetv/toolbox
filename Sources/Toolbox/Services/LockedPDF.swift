@@ -278,7 +278,7 @@ struct LockedPDF {
     ///
     /// - Parameter redrawn: the copy was made page by page, for which PDFKit writes the drawing
     ///   instructions anew, so those cannot be compared.
-    private static func isSame(_ copy: PDFDocument, as original: PDFDocument, redrawn: Bool = false) -> Bool {
+    static func isSame(_ copy: PDFDocument, as original: PDFDocument, redrawn: Bool = false) -> Bool {
         let count = original.pageCount
         guard count > 0, copy.pageCount == count, !original.holdsUncountedPages,
               !copy.hasMisplacedPages(), copy.keepsAttachedFiles(of: original),
