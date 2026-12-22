@@ -111,7 +111,7 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var loadError: String?
     /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run
     /// and every plain instant swap), a read added later, a re-run's commit. Membership is
-    /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearFinished`); only
+    /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearList`); only
     /// `rerunProgress` drives the busy overlay.
     @Published private(set) var switchesInFlight: Set<ToolJob.ID> = []
     /// Work waiting its turn at a row's files, oldest first.
