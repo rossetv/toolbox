@@ -113,7 +113,7 @@ struct CompressEstimator {
 
     private func inspect(_ input: URL) async -> (pages: Int, type: PDFContentType)? {
         let analyser = self.analyser
-        return await Self.offPool {
+        return await Self.offPool { () -> (pages: Int, type: PDFContentType)? in
             guard Self.fileSize(input) > 0, let pages = try? analyser.pageCount(input),
                   let type = try? analyser.classify(input) else { return nil }
             return (pages, type)

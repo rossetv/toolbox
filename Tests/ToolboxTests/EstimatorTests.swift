@@ -230,7 +230,7 @@ final class EstimatorTests: XCTestCase {
         defer { gate.open() }
         let input = try Fixtures.bornDigitalPDF(pages: 1)
         let stuckEngine = ScriptedEngine { _, _ in
-            await withCheckedContinuation { done in
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                 DispatchQueue.global().async { gate.wait(); done.resume() }
             }
             return .compressed(before: 1000, after: 500)
@@ -451,7 +451,7 @@ final class EstimatorTests: XCTestCase {
         let model = try queue(engine: ScriptedEngine { _, _ in
             let run = runs.next()
             if run == 1 {
-                await withCheckedContinuation { done in
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global().async { gate.wait(); done.resume() }
                 }
             } else {

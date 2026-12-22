@@ -46,7 +46,7 @@ struct QualityPopover: View {
     /// is directly testable. That leaves out a locked, damaged or skipped file, and counts a
     /// finished one at each quality that would arm it to run again, whichever is chosen.
     static func rows(for model: QueueViewModel) -> [RowInput] {
-        model.jobs.compactMap { job in
+        model.jobs.compactMap { job -> RowInput? in
             let isWaiting = QueueRowPartition.classify(job: job, inspections: model.inspections,
                                                        skipped: model.skippedRows) == .cleanPending
             let runsAt = CompressPreset.allCases.filter {
