@@ -71,10 +71,13 @@ struct QueueView: View {
                 }
                 // The window becoming (or ceasing to be) a queue is the biggest change it makes:
                 // the new side settles a few points rather than cutting.
-                .transition(.swapping(.opacity.combined(with: .offset(y: 10)), reduceMotion: reduceMotion))
+                .transition(.emptyScreen(reduceMotion: reduceMotion))
             } else {
+                // No exit once the list is empty: a leaving queue screen would redraw with no files.
                 queueScreen
-                    .transition(.swapping(.opacity.combined(with: .offset(y: -10)), reduceMotion: reduceMotion))
+                    .transition(.asymmetric(
+                        insertion: .swapping(.opacity.combined(with: .offset(y: -10)), reduceMotion: reduceMotion),
+                        removal: .identity))
             }
         }
         // A string that changes in place cuts; the default cross-fade draws old and new together.
@@ -85,7 +88,9 @@ struct QueueView: View {
         // rebuilding it, throwing away every `@State` behind it — each row's rendered thumbnail,
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
         // way from ready to working.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: screenState)
+        // Nothing animates on the way to empty; the empty screen's transition carries its own fade.
+        .animation(screenState == .empty ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+                   value: screenState)
         .background(Theme.Colors.surface)
         .overlay {
             ZStack {
@@ -316,6 +321,15 @@ struct QueueView: View {
 }
 
 extension AnyTransition {
+    /// The empty screen's: with Reduce Motion a short fade in, so it is no hard cut.
+    static func emptyScreen(reduceMotion: Bool) -> AnyTransition {
+        guard reduceMotion else {
+            return .swapping(.opacity.combined(with: .offset(y: 10)), reduceMotion: false)
+        }
+        return .asymmetric(insertion: .opacity.animation(.easeOut(duration: Theme.Motion.hover)),
+                           removal: .identity)
+    }
+
     /// For content that replaces other content in the same place: the outgoing side fades out
     /// before the incoming one starts, so two texts are never readable on top of each other.
     static func swapping(_ entrance: AnyTransition = .opacity, reduceMotion: Bool) -> AnyTransition {
