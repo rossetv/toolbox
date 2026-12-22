@@ -232,6 +232,9 @@ final class QueueViewModel: ObservableObject {
     /// versions and carries the message beside them. Distinct from `switchFailures`, which puts the
     /// row into `.failed` precisely because that row can no longer back what it was claiming.
     @Published private(set) var recompressErrors: [ToolJob.ID: String] = [:]
+    /// The notes above that report a failed switch, as they were written. A switch that lands
+    /// clears these and leaves every other note to be read.
+    private var failedSwitchNotes: [ToolJob.ID: String] = [:]
 
     /// One armed row's fully-allocated recompress: where it reads from, what it writes into, and
     /// the two cache slots its result may claim. Every path here comes from the up-front serial
@@ -2410,7 +2413,7 @@ final class QueueViewModel: ObservableObject {
         if let report { rerunReports[plan.id] = report }
         // The queue's outcome is the first pass's, so a re-run reports its own reading here.
         if case .failed(let reason) = outcome.ocr {
-            recompressErrors[plan.id] = "Not searchable — \(reason)"
+            recompressErrors[plan.id] = Self.notSearchablePrefix + reason
         } else if outcome.ocr != nil, outcome.ocr != .cancelled,
                   case .done(var first)? = queue.jobs.first(where: { $0.id == plan.id })?.state,
                   first.ocr == .cancelled {
@@ -2489,6 +2492,7 @@ final class QueueViewModel: ObservableObject {
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
+        failedSwitchNotes = failedSwitchNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
@@ -2871,7 +2875,7 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSearchable(row.searchableByCard[.originalReference] ?? false,
                                        card: .shipped, for: job.id)
         }
-        recompressErrors[job.id] = nil
+        clearNotesSettledBySwitch(job.id)
         publishJobs()
     }
 
@@ -2967,8 +2971,8 @@ final class QueueViewModel: ObservableObject {
             // row still OWNS that path, and that an allocation must be kept off it by the record
             // rather than by the file happening to exist. Dropping the slot frees a name the row
             // still owns; the card the popover keeps listing simply re-reports this same message.
-            recompressErrors[job.id] = "That version is no longer available — recompress at "
-                                     + "\(parked.preset.title) to get it back."
+            reportFailedSwitch(job.id, "That version is no longer available — recompress at "
+                                     + "\(parked.preset.title) to get it back.")
             publishJobs()
             return false
         }
@@ -3023,8 +3027,24 @@ final class QueueViewModel: ObservableObject {
             // `swapShipped` also permutes the searchability flags, which describe the bytes.
             versionStore.swapShipped(with: slot, for: job.id)
             versionStore.noteDelivered(shipped.url)
-            // A retry that succeeds must not leave the previous attempt's failure note.
-            recompressErrors[job.id] = nil
+            clearNotesSettledBySwitch(job.id)
+        }
+    }
+
+    private static let notSearchablePrefix = "Not searchable — "
+
+    private func reportFailedSwitch(_ id: ToolJob.ID, _ message: String) {
+        recompressErrors[id] = message
+        failedSwitchNotes[id] = message
+    }
+
+    /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
+    /// leave the previous attempt's failure note, nor a file that reads be called not searchable.
+    private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
+        guard let note = recompressErrors[id] else { return }
+        let nowReads = versionStore.versions(for: id)?.searchableByCard[.shipped] == true
+        if note == failedSwitchNotes[id] || (nowReads && note.hasPrefix(Self.notSearchablePrefix)) {
+            recompressErrors[id] = nil
         }
     }
 
@@ -3040,7 +3060,7 @@ final class QueueViewModel: ObservableObject {
     /// used to hand-repeat this two-line concatenation and, in three of them, the `publishJobs()`
     /// that must follow it.
     private func reportKeptVersion(_ id: ToolJob.ID, preset: CompressPreset) {
-        recompressErrors[id] = "Switch failed — kept your \(preset.title) version. Try again."
+        reportFailedSwitch(id, "Switch failed — kept your \(preset.title) version. Try again.")
         publishJobs()
     }
 
@@ -3146,7 +3166,7 @@ final class QueueViewModel: ObservableObject {
         // is the descriptor's answer alone (spec §5's R7 reversal), never "the hybrid must have".
         guard case .compressed = outcome.compress, let retained = outcome.runnerUp else {
             versionStore.setSlot(.runnerUp, to: nil, for: id)
-            recompressErrors[id] = unavailable
+            reportFailedSwitch(id, unavailable)
             return
         }
         let searchable = await rerunOCRLeg(for: id, original: job.url, winner: freshShipped,
@@ -3169,12 +3189,12 @@ final class QueueViewModel: ObservableObject {
             // the file and drop the record naming it.
             try? FileManager.default.removeItem(at: runnerUp)
             versionStore.setSlot(.runnerUp, to: nil, for: id)
-            recompressErrors[id] = unavailable
+            reportFailedSwitch(id, unavailable)
             return
         }
         versionStore.noteDelivered(landing)
         versionStore.setOriginalBytes(outcome.originalBytes, for: id)
-        recompressErrors[id] = landing == shipped ? nil : Self.keptNote(shipped, landing)
+        if landing != shipped { recompressErrors[id] = Self.keptNote(shipped, landing) }
         // The regenerated pair, described from the DESCRIPTOR on both sides: which variant won is
         // `shippedVariant`'s answer, what was parked is the runner-up kind's. The re-run reproduces
         // the row's pair without redefining it, but the BYTES are this run's own — the OCR append
@@ -3194,6 +3214,7 @@ final class QueueViewModel: ObservableObject {
         if let original = searchable[.originalReference] {
             versionStore.setSearchable(original, card: .originalReference, for: id)
         }
+        clearNotesSettledBySwitch(id)
         rerunReports[id] = capturedReport
 
         // The switch, mapped onto what actually came back rather than onto what the row used to
@@ -3205,13 +3226,14 @@ final class QueueViewModel: ObservableObject {
             // A regenerated pair that holds neither: the engine's classification moved under the
             // row (an opt-out, a different preset path), so the requested version genuinely cannot
             // be produced any more. The pair on disk is canonical and stays.
-            recompressErrors[id] = unavailable
+            reportFailedSwitch(id, unavailable)
             return
         }
         do {
             try await store.switchVersions(shipped: landing, runnerUp: runnerUp)
             versionStore.swapShipped(with: .runnerUp, for: id)
             versionStore.noteDelivered(landing)
+            clearNotesSettledBySwitch(id)
         } catch let stranded as RunnerUpStore.SwitchError {
             // The regenerated winner is parked under a hidden name that nothing else looks for —
             // the row must name it, not report a switch that silently cost the user their file.

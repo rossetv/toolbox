@@ -1130,6 +1130,61 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(exists(row.runnerUp?.url), "the capsule's offer is backed by a real file")
     }
 
+    /// A finished row in a queue that keeps rebuilt scans without asking.
+    private func rebuiltWithoutAsking(_ ocr: StubOCREngine? = nil) async throws
+        -> (env: HeavyEnv, id: ToolJob.ID) {
+        let suite = "toolbox.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let env = try HeavyEnv(ocrEngine: ocr, defaults: defaults)
+        env.model.rebuildWithoutAsking = true
+        env.model.ocrOn = ocr != nil
+        env.stub.script = { _, _ in Self.gsWonPair() }
+        let id = try await env.addRow()
+        try await runAndSettle(env.model)
+        return (env, id)
+    }
+
+    private func runAndSettle(_ model: QueueViewModel) async throws {
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning && model.switchesInFlight.isEmpty }
+    }
+
+    func testTheNoteAboutAChangedFileOutlivesTheSilentSwitch() async throws {
+        let (env, id) = try await rebuiltWithoutAsking()
+        let model = env.model
+        let edited = try XCTUnwrap(model.versions(for: try job(model, id))?.shipped?.url)
+        try Data("my own notes".utf8).write(to: edited, options: .atomic)
+
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+
+        let shipped = try XCTUnwrap(model.versions(for: try job(model, id))?.shipped)
+        XCTAssertEqual(shipped.variant, .mrc, "the silent switch has happened")
+        let note = try XCTUnwrap(model.recompressErrors[id])
+        XCTAssertTrue(note.contains(edited.lastPathComponent), note)
+        XCTAssertTrue(note.contains(shipped.url.lastPathComponent), note)
+    }
+
+    func testANotSearchableNoteOutlivesTheSilentSwitchOnlyWhileItIsTrue() async throws {
+        let ocr = StubOCREngine(document: added)
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+
+        ocr.appendShouldThrow = true
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+        XCTAssertEqual(model.recompressErrors[id]?.hasPrefix("Not searchable"), true)
+
+        // Now only the version that is switched away from fails to take the text.
+        ocr.appendShouldThrow = false
+        ocr.throwOnAppendCall = ocr.appendCallCount + 1
+        model.preset = .maximumQuality
+        try await runAndSettle(model)
+        XCTAssertEqual(model.versions(for: try job(model, id))?.searchableByCard[.shipped], true)
+        XCTAssertNil(model.recompressErrors[id])
+    }
+
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
     /// searchability flags with the bytes, because it goes through `swapShipped` rather than
     /// exchanging the two descriptions by hand. The runner-up's append fails here precisely so the
