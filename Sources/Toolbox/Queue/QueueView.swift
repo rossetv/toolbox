@@ -189,6 +189,9 @@ struct QueueView: View {
             AppMenu.shared.follow(sheetOpen: sheet != nil, closeSheet: { activeSheet = nil },
                                   showRecentBatches: { activeSheet = .recentBatches })
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.lookForReturnedFiles()
+        }
     }
 
     /// One presented sheet, plus the Escape path a system sheet used to give for free — including

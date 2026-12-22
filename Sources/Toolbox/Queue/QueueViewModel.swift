@@ -1496,6 +1496,56 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
+    // MARK: looking again
+
+    /// Nothing watches the disk, so files that were away are looked for again when the app comes
+    /// forward.
+    func lookForReturnedFiles() {
+        for job in queue.jobs where isStillQueued(job) && inspections[job.id]?.problem == .missing
+            && FileManager.default.fileExists(atPath: job.url.path) {
+            scheduleEstimate(for: job)
+            inspect(job)
+        }
+        // Start and the list's words are worked out from the disk only when something changes.
+        publishJobs()
+    }
+
+    /// Whether a finished file whose text could not be added or read can be given another try.
+    func canRetryRead(_ id: ToolJob.ID) -> Bool {
+        guard !isRunning, !switchesInFlight.contains(id), !isUpdating(),
+              let job = jobs.first(where: { $0.id == id }), case .done(let outcome) = job.state,
+              effectiveVerbs(for: id).ocr, let row = versions(for: job), let shipped = row.shipped,
+              shipped.variant != .original else { return false }
+        let searchable = row.searchableByCard[.shipped]
+        switch outcome.ocr {
+        // A second read would come to the same.
+        case .tooFaint, .cancelled, .failed(Self.unwritableAlphabet),
+             .failed(OriginalChangedError.message):
+            return false
+        case .failed:
+            guard searchable != true else { return false }
+        default:
+            guard searchable == false else { return false }
+        }
+        guard FileManager.default.fileExists(atPath: job.url.path),
+              versionStore.isAsDelivered(shipped.url) else { return false }
+        if case .armed = recompressState(for: job) { return false }
+        return true
+    }
+
+    /// Reads that file again: at once when nothing else is waiting, or else with the rest at Start.
+    func retryRead(_ id: ToolJob.ID) {
+        guard canRetryRead(id), var outcome = latestOutcome(for: id) else { return }
+        // Not read yet, which is what Start picks up.
+        outcome.ocr = .cancelled
+        readOutcomes[id] = outcome
+        versionStore.setSearchable(nil, card: .shipped, for: id)
+        refusedReads.remove(id)
+        publishJobs()
+        // Start runs everything that waits, so it is pressed here only when this is all there is.
+        if healthyQueuedCount == 0, armedCount == 0, unreadJobs.count == 1 { compress() }
+    }
+
     // MARK: add-time inspection (spec §6.6)
 
     /// Page count, a text-layer sample and open-failure detection, resolved off the main actor as
@@ -2048,7 +2098,7 @@ final class QueueViewModel: ObservableObject {
         // layer this writer emits — a page of `?` that passes every validation and misrepresents
         // the user's document.
         let layerIsUnwritable = Self.layerWouldBeLost(recognised)
-        if layerIsUnwritable { outcome.ocr = .failed("Toolbox can't add this alphabet yet.") }
+        if layerIsUnwritable { outcome.ocr = .failed(Self.unwritableAlphabet) }
         guard case .added = recognised.outcome, !layerIsUnwritable else {
             if delivers {
                 releaseOnFailure()
@@ -2179,6 +2229,7 @@ final class QueueViewModel: ObservableObject {
     /// The OCR leg's two slots (spec §6.8). Main-actor state throughout — every acquire and release
     /// happens on this actor — so the count needs no lock.
     private static let ocrConcurrency = 2
+    private static let unwritableAlphabet = "Toolbox can't add this alphabet yet."
     private var ocrLegsInFlight = 0
     private var ocrLegWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -2282,14 +2333,19 @@ final class QueueViewModel: ObservableObject {
             runRedoFailed.insert(id)
             finished = true
         }
-        guard FileManager.default.fileExists(atPath: job.url.path) else {
-            refuse("The original file is no longer where it was. Add it again from where it is now.")
-            return
+        func obstacle() -> String? {
+            guard FileManager.default.fileExists(atPath: job.url.path) else {
+                return "The original file is no longer where it was. Add it again from where it is now."
+            }
+            // A file that is not the one delivered is the user's now, and is not written to.
+            guard versionStore.isAsDelivered(shipped.url) else {
+                return "The compressed file has moved or changed, so no text was added. "
+                    + "Add the original again for a new one."
+            }
+            return nil
         }
-        // A file that is not the one delivered is the user's now, and is not written to.
-        guard versionStore.isAsDelivered(shipped.url) else {
-            refuse("The compressed file has moved or changed, so no text was added. "
-                   + "Add the original again for a new one.")
+        if let note = obstacle() {
+            refuse(note)
             return
         }
         // What is parked now, which a version switch may have changed since the pass.
@@ -2297,12 +2353,13 @@ final class QueueViewModel: ObservableObject {
             RetainedVariant(kind: $0.variant, bytes: $0.bytes, searchable: false)
         }
         // One made from another original does not get this one's text.
-        let parkedToo = row.runnerUp?.source == shipped.source
-        outcome.runnerUp = parkedToo ? parked : nil
+        // Nor is it added a second time to a version that has it.
+        let readsParked = row.runnerUp?.source == shipped.source && row.searchableByCard[.runnerUp] != true
+        outcome.runnerUp = readsParked ? parked : nil
         outcome.finalBytes = shipped.bytes
         let searchable = await rerunOCRLeg(
             for: id, original: job.url, compressedFrom: shipped.source,
-            winner: shipped.url, runnerUp: parkedToo ? row.runnerUp?.url : nil,
+            winner: shipped.url, runnerUp: readsParked ? row.runnerUp?.url : nil,
             from: 0, outcome: &outcome,
             started: { runRedoStarted.insert(id) },
             report: { [weak self] fraction in
@@ -2313,9 +2370,17 @@ final class QueueViewModel: ObservableObject {
                 }
             })
         guard outcome.ocr != .cancelled else { return }
+        // A file that went while it waited or was being read is offered again once it is back.
+        if case .failed = outcome.ocr,
+           !FileManager.default.fileExists(atPath: job.url.path)
+            || !FileManager.default.fileExists(atPath: shipped.url.path),
+           let note = obstacle() {
+            refuse(note)
+            return
+        }
         finished = true
         if outcome.isDegraded { runRedoDegraded.insert(id) }
-        if !parkedToo { outcome.runnerUp = parked }
+        if !readsParked { outcome.runnerUp = parked }
         readOutcomes[id] = outcome
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: outcome.finalBytes,
                                             preset: shipped.preset, variant: shipped.variant,

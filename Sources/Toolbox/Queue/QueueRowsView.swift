@@ -556,7 +556,7 @@ struct QueueRowsView: View {
     }
 
     private func actions(for descriptor: RowDescriptor) -> AnyView? {
-        let (button, link) = descriptor.trailing.actions
+        let (button, link) = descriptor.actions
         guard button != nil || link != nil else { return nil }
         return AnyView(HStack(spacing: 14) {
             if let button { SecondaryButton(title: button.title, action: button.action) }
@@ -633,6 +633,8 @@ struct QueueRowsView: View {
         var metaAccent: (text: String, colour: Color)? = nil
         var emphasis: QueueRow<AnyView>.Emphasis = .none
         var trailing: Trailing
+        /// Another try at the text of a finished file.
+        var retry: RowAction? = nil
         var canOpen = false
         var canConfigure = false
         var canRemove = false
@@ -647,13 +649,19 @@ struct QueueRowsView: View {
         /// Said in place of "Ready", for a row that has no status mark.
         var spokenState = "Ready"
 
+        /// The row's own buttons, which stay on screen.
+        var actions: (button: RowAction?, link: RowAction?) {
+            (trailing.actions.button ?? retry, trailing.actions.link)
+        }
+
         static func == (lhs: RowDescriptor, rhs: RowDescriptor) -> Bool {
             lhs.meta == rhs.meta
                 && lhs.metaLineLimit == rhs.metaLineLimit
                 && lhs.metaAccent?.text == rhs.metaAccent?.text
                 && lhs.metaAccent?.colour == rhs.metaAccent?.colour
                 && lhs.emphasis == rhs.emphasis
-                && lhs.trailing == rhs.trailing && lhs.canOpen == rhs.canOpen
+                && lhs.trailing == rhs.trailing && lhs.retry?.title == rhs.retry?.title
+                && lhs.canOpen == rhs.canOpen
                 && lhs.canConfigure == rhs.canConfigure && lhs.canRemove == rhs.canRemove
                 && lhs.controls == rhs.controls
                 && lhs.isOverridden == rhs.isOverridden
@@ -714,8 +722,8 @@ struct QueueRowsView: View {
         offer("Show in Finder", reveal)
         offer("Settings", settings)
         offer("Versions", versions)
-        offer(descriptor.trailing.actions.button)
-        offer(descriptor.trailing.actions.link)
+        offer(descriptor.actions.button)
+        offer(descriptor.actions.link)
         offer("Remove", remove)
         if let versions = descriptor.capsuleTitle { speech.value += ", \(versions)" }
         return speech
@@ -729,7 +737,7 @@ struct QueueRowsView: View {
         func item(_ title: String, detail: String? = nil, _ run: (() -> Void)?) -> PopUpMenu.Item? {
             run.map { .action(title: title, detail: detail, run: $0) }
         }
-        let (button, link) = descriptor.trailing.actions
+        let (button, link) = descriptor.actions
         let sections: [[PopUpMenu.Item]] = [
             [savedAs.map { .heading("Saved as \($0)") }].compactMap { $0 },
             [item("Open", open), item("Show in Finder", reveal)].compactMap { $0 },
@@ -975,12 +983,14 @@ struct QueueRowsView: View {
         } else {
             trailing = .status(text: after, kind: kind)
         }
+        let retry = !model.canRetryRead(job.id) ? nil
+            : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
             meta: words.meta, metaLineLimit: 3,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },
-            emphasis: isNote ? .degraded : .none, trailing: trailing, canOpen: true,
+            emphasis: isNote ? .degraded : .none, trailing: trailing, retry: retry, canOpen: true,
             canRemove: isRemovable(job, model: model), controls: state == .working ? .none : .settled,
             capsuleTitle: capsuleTitle(row),
             versionsOffReason: model.isRunning ? "You can change the version when this run has finished."

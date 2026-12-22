@@ -651,6 +651,77 @@ final class QueueAdmissionTests: XCTestCase {
         }
     }
 
+    func testTextThatCouldNotBeAddedIsTriedAgainWhenAsked() async throws {
+        let (env, ocr) = try readingEnv()
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        func row() throws -> QueueRowsView.RowDescriptor {
+            let now = try XCTUnwrap(env.model.jobs.first)
+            return QueueRowsView.describe(job: now, model: env.model, state: .finished)
+        }
+        XCTAssertEqual(try row().retry?.title, "Try Again")
+
+        try row().retry?.action()
+        try await waitUntil(timeout: 5) { !env.model.isRunning && env.model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(env.model.versions(for: job)?.searchableByCard[.shipped], true)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .done)
+        XCTAssertNil(try row().retry)
+        XCTAssertEqual(ocr.appendCallCount, 3, "not added twice to the version that had it")
+    }
+
+    func testAnotherTryBesideAWaitingFileIsLeftForStart() async throws {
+        let (env, ocr) = try readingEnv()
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        _ = try await addOne(env, try Fixtures.imagePDF())
+
+        env.model.retryRead(job.id)
+
+        XCTAssertFalse(env.model.isRunning, "the added file has not been started")
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .notRead)
+    }
+
+    func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
+        let (env, ocr, _) = try await deliveredUnread()
+        let gate = Gate()
+        ocr.gate = gate
+        ocr.recogniseError = OCRError.validationFailed
+        ocr.throwOnRecogniseCall = 2
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 2 }
+
+        let aside = env.input.appendingPathExtension("aside")
+        try FileManager.default.moveItem(at: env.input, to: aside)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        try FileManager.default.moveItem(at: aside, to: env.input)
+
+        XCTAssertTrue(env.model.canStart)
+    }
+
+    func testComingForwardSeesFilesThatHaveComeBack() async throws {
+        let (env, _, _) = try await deliveredUnread()
+        let aside = env.input.appendingPathExtension("aside")
+        try FileManager.default.moveItem(at: env.input, to: aside)
+        XCTAssertEqual(env.model.settled.nextStep, .showInFinder)
+        try FileManager.default.moveItem(at: aside, to: env.input)
+
+        env.model.lookForReturnedFiles()
+
+        XCTAssertEqual(env.model.settled.nextStep, .start(title: "Finish Reading"))
+        let gone = env.input.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).pdf")
+        let added = try await addOne(env, gone)
+        try await waitUntil(timeout: 5) { env.model.inspections[added]?.problem == .missing }
+        try FileManager.default.copyItem(at: try Fixtures.imagePDF(), to: gone)
+
+        env.model.lookForReturnedFiles()
+
+        try await waitUntil(timeout: 5) { env.model.inspections[added]?.problem == nil }
+    }
+
     func testAReadThatFindsAFileGoneIsOfferedAgainOnceItIsBack() async throws {
         for takesOriginal in [true, false] {
             let (env, _, job) = try await deliveredUnread()
