@@ -32,7 +32,7 @@ struct RecentBatchesSheet: View {
                                 VStack(spacing: 2) {
                                     ForEach(group.batches) { batch in
                                         BatchCard(
-                                            icon: batch.problem ? .warn : .finished,
+                                            icon: EmptyStateView.icon(for: batch),
                                             title: Self.title(for: batch),
                                             subtitle: Self.subtitle(for: batch),
                                             trailingValue: (text: Self.savedText(batch),
@@ -75,6 +75,7 @@ struct RecentBatchesSheet: View {
         } else if batch.ocrOn {
             parts.append("OCR only")
         }
+        if batch.cancelled { parts.append("stopped") }
         if let note = batch.failureNote {
             parts.append(note)
         } else if batch.problem {
