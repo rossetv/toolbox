@@ -2273,7 +2273,6 @@ final class QueueViewModel: ObservableObject {
             })
         guard outcome.ocr != .cancelled else { return }
         finished = true
-        if case .failed = outcome.ocr { runRedoFailed.insert(id) }
         if outcome.isDegraded { runRedoDegraded.insert(id) }
         if !parkedToo { outcome.runnerUp = parked }
         readOutcomes[id] = outcome

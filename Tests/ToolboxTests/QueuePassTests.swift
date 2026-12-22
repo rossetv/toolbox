@@ -1827,7 +1827,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(recorded.partial)
     }
 
-    func testAResumedReadThatFailsCountsAsFailed() async throws {
+    func testAResumedReadThatFailsMakesItsRunPartial() async throws {
         let (env, ocr) = try await unreadRow()
         _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
         ocr.recogniseError = OCRError.validationFailed
@@ -1837,8 +1837,9 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 1)
-        XCTAssertTrue(recorded.problem)
+        XCTAssertEqual(recorded.successCount, 2)
+        XCTAssertTrue(recorded.partial)
+        XCTAssertFalse(recorded.problem)
     }
 
     func testASkippedFileDroppedAgainDuringARunIsProcessedByIt() async throws {
