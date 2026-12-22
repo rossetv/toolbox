@@ -65,30 +65,43 @@ enum QueueByteFormat {
 enum QueueListItem: Identifiable {
     case heading(SettledList.Group)
     case row(ToolJob)
+    /// How many files a change of quality leaves alone, folded into one line while it works.
+    case rest(Int)
 
     enum ID: Hashable {
         case heading(SettledList.Kind)
         case row(ToolJob.ID)
+        case rest
     }
 
     var id: ID {
         switch self {
         case .heading(let group): return .heading(group.kind)
         case .row(let job): return .row(job.id)
+        case .rest: return .rest
         }
     }
 
     /// `groups` is nil while a run works. The files then keep `order`, the one they had when it
     /// started, so nothing changes places until the results are in; files added since follow.
-    static func list(jobs: [ToolJob], groups: [SettledList.Group]?, order: [ToolJob.ID] = []) -> [QueueListItem] {
+    /// `changing` are the files of a change of quality at work: only they are listed.
+    static func list(jobs: [ToolJob], groups: [SettledList.Group]?, order: [ToolJob.ID] = [],
+                     changing: Set<ToolJob.ID>? = nil) -> [QueueListItem] {
         let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
         guard let groups else {
             let known = Set(order)
-            return (order.compactMap { byID[$0] } + jobs.filter { !known.contains($0.id) }).map(QueueListItem.row)
+            let all = order.compactMap { byID[$0] } + jobs.filter { !known.contains($0.id) }
+            guard let changing else { return all.map(QueueListItem.row) }
+            let shown = all.filter { changing.contains($0.id) }
+            return shown.map(QueueListItem.row) + (shown.count < all.count ? [.rest(all.count - shown.count)] : [])
         }
         return groups.flatMap { group in
             (group.title == nil ? [] : [.heading(group)]) + group.ids.compactMap { byID[$0].map(QueueListItem.row) }
         }
+    }
+
+    static func restLine(_ count: Int) -> String {
+        count == 1 ? "1 other file stays as it is" : "\(count) other files stay as they are"
     }
 
     /// The space between two lines.
@@ -224,9 +237,10 @@ private final class ListHistory {
     private(set) var tops = 0
     private var shown: QueueListItem.Shown?
 
-    func items(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
+    func items(jobs: [ToolJob], groups: [SettledList.Group]?,
+               changing: Set<ToolJob.ID>?) -> [QueueListItem] {
         if let groups { order = groups.flatMap(\.ids) }
-        return QueueListItem.list(jobs: jobs, groups: groups, order: order)
+        return QueueListItem.list(jobs: jobs, groups: groups, order: order, changing: changing)
     }
 
     func show(_ new: QueueListItem.Shown, reduceMotion: Bool) {
@@ -325,7 +339,9 @@ struct QueueRowsView: View {
 
     var body: some View {
         let groups = state == .working ? nil : model.settled.groups
-        let items = history.items(jobs: model.jobs, groups: groups)
+        let changing = state == .working && model.isChangingQuality
+            ? model.qualityRun.map { Set($0.before.keys) } : nil
+        let items = history.items(jobs: model.jobs, groups: groups, changing: changing)
         let _ = history.show(.init(ids: items.map(\.id), top: groups?.first?.kind), reduceMotion: reduceMotion)
         let turn = history.turn, edge = history.edge
         let risen = Set(groups?.first { $0.kind == .needsLook }?.ids ?? [])
@@ -413,6 +429,7 @@ struct QueueRowsView: View {
     /// the other rows; of two names, the lower group's covers the one it takes the place of.
     private static func depth(of item: QueueListItem, risen: Set<ToolJob.ID>) -> Double {
         switch item {
+        case .rest: return 0
         case .row(let job): return risen.contains(job.id) ? 2 : 1
         case .heading(let group):
             switch group.kind {
@@ -445,6 +462,12 @@ struct QueueRowsView: View {
                     insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
                     removal: rowRemoval
                 ))
+        case .rest(let count):
+            Text(QueueListItem.restLine(count)).themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, Theme.Spacing.large)
+                .background(Theme.Colors.surface)
+                .transition(.opacity)
         }
     }
 
@@ -590,7 +613,12 @@ struct QueueRowsView: View {
                 status(secondsLeft.map { "\(DurationText.short($0)) left" }, .active(fraction))
             case .problem:
                 StatusIndicator(kind: .problem)
-            case .skipped, .question:
+            case .question(_, let current, let target):
+                HStack(spacing: 9) {
+                    QueueRowSizeColumn(current: current, target: target, sameSize: false)
+                    StatusIndicator(kind: .warn)
+                }
+            case .skipped:
                 Color.clear.frame(width: 18, height: 18)
             }
         }
@@ -619,7 +647,7 @@ struct QueueRowsView: View {
             case working(Double, secondsLeft: Int?)
             /// `button` puts the problem right; `link` leaves the file out.
             case problem(button: RowAction?, link: RowAction?)
-            case question(RowAction)
+            case question(RowAction, current: String, target: String)
             case skipped(onUndo: RowAction?)
 
             /// Which controls the slot holds: a change of these replaces the slot, while a change
@@ -637,7 +665,7 @@ struct QueueRowsView: View {
             var actions: (button: RowAction?, link: RowAction?) {
                 switch self {
                 case .problem(let button, let link): return (button, link)
-                case .question(let choose): return (choose, nil)
+                case .question(let compare, _, _): return (compare, nil)
                 case .skipped(let undo): return (nil, undo)
                 case .sizeColumn, .status, .working: return (nil, nil)
                 }
@@ -651,7 +679,9 @@ struct QueueRowsView: View {
                     return a == c && b == d
                 case (.working(let a, let b), .working(let c, let d)):
                     return a == c && b == d
-                case (.problem, .problem), (.question, .question), (.skipped, .skipped):
+                case (.question(let a, let b, let c), .question(let d, let e, let f)):
+                    return a.title == d.title && b == e && c == f
+                case (.problem, .problem), (.skipped, .skipped):
                     return lhs.actions.button?.title == rhs.actions.button?.title
                         && lhs.actions.link?.title == rhs.actions.link?.title
                 default:
@@ -675,7 +705,7 @@ struct QueueRowsView: View {
         var metaAccent: (text: String, colour: Color)? = nil
         var emphasis: QueueRow<AnyView>.Emphasis = .none
         var trailing: Trailing
-        /// Another try at the text of a finished file.
+        /// Another try at what failed on a finished file: its change of quality, or its text.
         var retry: RowAction? = nil
         var canOpen = false
         var canConfigure = false
@@ -729,22 +759,15 @@ struct QueueRowsView: View {
         let standing = model.standing(of: job)
         if standing == .skipped { return describeSkipped(job: job, model: model) }
         let asks = standing == .question
-            || standing == .notRedone && model.pendingConsents.contains(job.id)
-        if asks, state != .working, let onChoose {
-            let question = "Compressed. This scan could look sharper or be smaller: which do you want?"
-            return RowDescriptor(
-                meta: [question, notRedoneLine(job, model: model)].compactMap { $0 }.joined(separator: "\n"),
-                emphasis: .question,
-                trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
-                canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
-        }
+            || standing == .notRedone && model.isScanUnanswered(job.id)
         switch job.state {
         case .queued, .analysing:
             return describeQueued(job: job, model: model, state: state)
         case .running(let fraction):
             return describeRunning(job: job, model: model, state: state, fraction: fraction)
         case .done:
-            return describeDone(job: job, model: model, state: state)
+            let compare = asks && state != .working ? onChoose.map { choose in { choose(job.id) } } : nil
+            return describeDone(job: job, model: model, state: state, compare: compare)
         case .failed(let message):
             return describeFailed(job: job, model: model, message: message)
         }
@@ -808,8 +831,9 @@ struct QueueRowsView: View {
             if let secondsLeft { parts.append("\(DurationText.spoken(secondsLeft)) left") }
         case .problem:
             parts.append(StatusIndicator.spokenStatus(.problem))
-        case .question:
-            parts.append("Has a question")
+        case .question(_, let current, let target):
+            parts += spokenSizes(current: current, target: target, sameSize: false)
+            parts.append("Needs a choice")
         case .skipped:
             parts.append("Skipped")
         }
@@ -977,7 +1001,13 @@ struct QueueRowsView: View {
                                         fraction: Double) -> RowDescriptor {
         // Outside a run, the only work on a row is making the version it was asked to switch to.
         let isSwitching = state != .working && model.switchesInFlight.contains(job.id)
-        return RowDescriptor(meta: isSwitching ? "Switching version…" : model.legLabel(for: job.id) ?? "Working…",
+        var meta = isSwitching ? "Switching version…" : model.legLabel(for: job.id) ?? "Working…"
+        // Reading keeps its own words, which count the pages.
+        if let run = model.qualityRun, model.qualityStanding(of: job.id) == .remaking,
+           !meta.localizedCaseInsensitiveContains("read") {
+            meta = "Making it again in \(run.target.title)…"
+        }
+        return RowDescriptor(meta: meta,
                              emphasis: .active,
                              trailing: .working(fraction, secondsLeft: model.rowETASeconds(for: job.id)),
                              controls: .none)
@@ -991,14 +1021,21 @@ struct QueueRowsView: View {
     }
 
     /// The model's note rides beside a finished row's own line rather than replacing it: the row's
-    /// result stays on screen and openable, and a button press never fails silently.
-    private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
+    /// result stays on screen and openable, and a button press never fails silently. `compare` is
+    /// there while the row has a scan's question to answer.
+    private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState,
+                                     compare: (() -> Void)?) -> RowDescriptor {
         guard case .done(let outcome) = job.state else { fatalError("describeDone requires a .done job") }
         let row = model.versions(for: job)
         let hasNewFile = model.deliveredURL(for: job) != nil
         let sizes = model.displayedSizes(for: job) ?? (before: outcome.originalBytes, after: outcome.finalBytes)
-        let words = doneWords(job: job, model: model, outcome: outcome, hasNewFile: hasNewFile,
-                              sizes: sizes, isWorking: state == .working)
+        let words = compare != nil ? (meta: "Two good results. Keep one of them", isNote: true)
+            : doneWords(job: job, model: model, outcome: outcome, hasNewFile: hasNewFile,
+                        sizes: sizes, isWorking: state == .working)
+        var standing = compare == nil && model.hasQualityToChange(job) ? model.qualityStanding(of: job.id) : nil
+        // A row with no new file has nothing to have stayed at.
+        if !hasNewFile, standing == .noSmaller || standing == .stayed || standing == .notReached { standing = nil }
+        let change = standing.flatMap { changeWords(job, model: model, standing: $0) }
         let joined = model.recompressErrors[job.id]
         // Where a new file went is not a failure: it stays on the neutral line, apart from one.
         let moved = model.movedNotes[job.id].flatMap { moved in
@@ -1007,32 +1044,80 @@ struct QueueRowsView: View {
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
         let forms = row?.shipped?.lacksFormFields == true
             ? "This copy’s form fields can’t be filled in any more." : nil
-        let notRedone = notRedoneLine(job, model: model)
+        let notRedone = standing == .notReached ? nil : notRedoneLine(job, model: model)
         let isNote = words.isNote || note != nil || forms != nil || notRedone != nil
-        let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
+        let kind: StatusIndicator.Kind
+        switch standing {
+        case .failed: kind = .problem
+        case .waiting: kind = .queued
+        case .noSmaller, .notReached, .stayed: kind = isNote ? .warn : .unchanged
+        case .changed, .remaking, nil: kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
+        }
 
-        let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
+        // After a change, "before" is the file as the change found it, not the original.
+        let was = standing == .changed ? model.qualityRun?.before[job.id]?.bytes : nil
+        let before = QueueByteFormat.string(was ?? sizes.before), after = QueueByteFormat.string(sizes.after)
+        let showsBoth: Bool
+        switch standing {
+        case .changed: showsBoth = before != after
+        case nil, .remaking: showsBoth = hasNewFile && before != after && (isNote || smaller(sizes) != nil)
+        case .waiting, .noSmaller, .failed, .notReached, .stayed: showsBoth = false
+        }
         let trailing: RowDescriptor.Trailing
-        if !hasNewFile {
-            trailing = .status(text: before, kind: kind)
-        } else if before != after, isNote || smaller(sizes) != nil {
+        if let compare {
+            trailing = .question(.init(title: "Compare…", action: compare), current: before, target: after)
+        } else if showsBoth {
             trailing = .sizeColumn(current: before, target: after, kind: kind)
         } else {
-            trailing = .status(text: after, kind: kind)
+            trailing = .status(text: hasNewFile ? after : before, kind: kind)
         }
-        let retry = !model.canRetryRead(job.id) ? nil
-            : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
+
+        let retry: RowDescriptor.RowAction?
+        if model.canTryChangeAgain(job.id) {
+            retry = .init(title: "Try Again", action: { Task { await model.tryChangeAgain(job.id) } })
+        } else if model.canRetryRead(job.id) {
+            retry = .init(title: "Try Again", action: { model.retryRead(job.id) })
+        } else {
+            retry = nil
+        }
+
+        // A failed change says why in place of the row's usual words.
+        let isFailed = standing == .failed
+        let first = isFailed ? note ?? "This file couldn't be changed." : change ?? words.meta
+        // What the file lacks is still said beside what the change did.
+        let lacks = (change != nil || isFailed) && words.isNote ? words.meta : nil
+        let more = [lacks, notRedone, moved, forms].compactMap { $0 }
+        let emphasis: QueueRow<AnyView>.Emphasis = compare != nil ? .question
+            : isFailed ? .problemDanger : isNote ? .degraded : .none
         return RowDescriptor(
-            meta: [words.meta, notRedone, moved, forms].compactMap { $0 }.joined(separator: "\n"),
-            metaLineLimit: notRedone == nil && moved == nil && forms == nil ? 3 : nil,
-            metaAccent: note.map {
+            meta: ([first] + more).joined(separator: "\n"),
+            metaLineLimit: more.isEmpty ? 3 : nil,
+            metaAccent: (isFailed ? nil : note).map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },
-            emphasis: isNote ? .degraded : .none, trailing: trailing, retry: retry, canOpen: true,
-            canRemove: isRemovable(job, model: model), controls: state == .working ? .none : .settled,
-            capsuleTitle: capsuleTitle(row),
+            emphasis: emphasis, trailing: trailing, retry: retry, canOpen: true,
+            canRemove: isRemovable(job, model: model),
+            controls: state == .working || compare != nil ? .none : .settled,
+            capsuleTitle: compare == nil ? capsuleTitle(row) : nil,
             versionsOffReason: model.isRunning ? "You can change the version when this run has finished."
                 : model.switchesInFlight.contains(job.id) ? "This file is switching version." : nil)
+    }
+
+    /// What the last change of quality did, or is doing, to a finished file; nil where the row's
+    /// own words say it.
+    private static func changeWords(_ job: ToolJob, model: QueueViewModel,
+                                    standing: QualityRun.Standing) -> String? {
+        guard let run = model.qualityRun, let row = model.versions(for: job) else { return nil }
+        let now = row.shipped?.variant == .original ? "Original" : row.rowPreset.title
+        switch standing {
+        case .changed:
+            return run.before[job.id].map { "Now \(now), was \($0.quality?.title ?? "Original")" }
+        case .noSmaller: return "\(run.target.title) couldn't make it any smaller, so it's still \(now)"
+        case .notReached: return "Not reached, still \(now)"
+        case .stayed: return "Stayed \(now)"
+        case .waiting: return "Waiting. Still \(now)"
+        case .remaking, .failed: return nil
+        }
     }
 
     /// What became of a finished file, and whether that is a note rather than a plain success.

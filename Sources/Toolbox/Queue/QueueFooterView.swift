@@ -45,10 +45,15 @@ struct QueueFooterView: View {
         case .empty:
             EmptyView()
         case .working:
-            // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
-            // so the handoff's "one core at a time" line would be false.
-            lines(Self.workingHeadline(model: model),
-                  "Toolbox works several files at once on your Mac's fastest cores.")
+            if model.isChangingQuality {
+                lines(Self.changeHeadline(model: model),
+                      "Each file keeps its current version until the new one is ready.")
+            } else {
+                // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
+                // so the handoff's "one core at a time" line would be false.
+                lines(Self.workingHeadline(model: model),
+                      "Toolbox works several files at once on your Mac's fastest cores.")
+            }
         case .ready, .finished, .problems:
             let words = Self.words(model: model)
             let title = isEstimate
@@ -72,33 +77,36 @@ struct QueueFooterView: View {
 
     @ViewBuilder
     private var trailing: some View {
-        switch state {
-        case .empty:
-            EmptyView()
-        case .working:
+        if Self.offersCancel(model: model, state: state) {
             cancelButton
-        case .ready, .finished, .problems:
-            if model.isRebuildingVersion {
-                cancelButton
-            } else {
-                let list = model.settled
-                HStack(spacing: Theme.Spacing.small) {
-                    if list.offersChangeQuality {
-                        SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
-                    }
-                    switch list.nextStep {
-                    case .start(let title):
-                        if list.offersFinder { finderButton(list.folders, primary: false) }
-                        PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
-                    case .showInFinder:
-                        finderButton(list.folders, primary: true)
-                    case .addFiles:
-                        PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
-                    case .rowHasIt:
-                        SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
-                    }
+        } else if state == .ready || state == .finished || state == .problems {
+            let list = model.settled
+            HStack(spacing: Theme.Spacing.small) {
+                if list.offersChangeQuality {
+                    SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
+                }
+                switch list.nextStep {
+                case .start(let title):
+                    if list.offersFinder { finderButton(list.folders, primary: false) }
+                    PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
+                case .showInFinder:
+                    finderButton(list.folders, primary: true)
+                case .addFiles:
+                    PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                case .rowHasIt:
+                    SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
                 }
             }
+        }
+    }
+
+    /// Whether this bar holds Cancel. A change of quality that is running has its own at the top of
+    /// the window; while it only puts kept versions back there is none but this one.
+    static func offersCancel(model: QueueViewModel, state: QueueScreenState) -> Bool {
+        switch state {
+        case .empty: false
+        case .working: !model.isChangingQuality
+        case .ready, .finished, .problems: model.isRebuildingVersion || model.isPuttingKeptVersionsBack
         }
     }
 
@@ -245,6 +253,10 @@ struct QueueFooterView: View {
     /// short copy — a recorded divergence, since the handoff has no line for this state.
     static func startTitle(model: QueueViewModel) -> String {
         if model.isUpdatingNow { return "Updating\u{2026}" }
+        if model.continuesQualityChange {
+            let left = model.armedCount
+            return left == 1 ? "Change the Other File" : "Change the Other \(left)"
+        }
         // `healthyQueuedCount`, never `pendingCount`: the latter counts every queued/analysing row,
         // including an unresolved problem row (locked/missing/unreadable) that `compress()` never
         // actually runs — this caption must count the same rows the run does.
@@ -255,6 +267,18 @@ struct QueueFooterView: View {
         if queued > 0, armed > 0 { return "Compress \(queued) \u{00B7} Recompress \(armed)" }
         if armed > 0 { return "Recompress \(QueueByteFormat.count(armed, "PDF"))" }
         return "Start"
+    }
+
+    /// How far a change of quality has got, over all the files it set out to change.
+    static func changeHeadline(model: QueueViewModel) -> String {
+        let ids = model.qualityRun.map { Array($0.before.keys) } ?? []
+        let done = ids.filter {
+            switch model.qualityStanding(of: $0) {
+            case .waiting, .remaking: false
+            default: true
+            }
+        }.count
+        return "\(done) of \(QueueByteFormat.count(ids.count, "file")) done"
     }
 
     /// "N MB saved so far" — never "0 MB saved" (spec §6.3's forbidden string): an all-OCR batch

@@ -90,7 +90,13 @@ final class QueueRowSpeechTests: XCTestCase {
         stopped.spokenState = "Not started"
 
         XCTAssertEqual(QueueRowsView.speech(for: stopped, hasResult: false).value, "4 megabytes, Not started")
-        XCTAssertEqual(speech(.question(action("Choose…"))).value, "Has a question")
+    }
+
+    func testAScanToChooseForSaysBothSizesAndThatItNeedsAChoice() {
+        let asking = speech(.question(action("Compare…"), current: "4 MB", target: "1 MB"), hasResult: true)
+
+        XCTAssertEqual(asking.value, "4 megabytes, 1 megabyte after, Needs a choice")
+        XCTAssertEqual(asking.actions.map(\.title), ["Compare…"])
     }
 
     func testSkippedRowNoLongerNeedsAttention() {

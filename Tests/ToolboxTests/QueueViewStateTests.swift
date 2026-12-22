@@ -1188,7 +1188,7 @@ final class QueueViewStateTests: XCTestCase {
         let asking = QueueRowsView.describe(job: job, model: env.model, state: .finished) { asked = $0 }
 
         XCTAssertNotNil(silent.capsuleTitle, "the versions stay the way to choose")
-        XCTAssertEqual(titles(asking), ["Choose…", nil])
+        XCTAssertEqual(titles(asking), ["Compare…", nil])
         asking.trailing.actions.button?.action()
         XCTAssertEqual(asked, job.id)
     }
