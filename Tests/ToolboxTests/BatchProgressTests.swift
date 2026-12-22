@@ -225,4 +225,133 @@ final class BatchProgressTests: XCTestCase {
                       "only the genuinely-compressed row contributes; the rescue and the " +
                       "noGain+OCR row are both grey, no-change deliveries")
     }
+
+    // MARK: the bar and the time left
+
+    func testTimeLeftIsNeverZeroWhileWorkIsLeft() {
+        XCTAssertEqual(QueueViewModel.legETASeconds(rawFraction: 0.999, elapsed: 1), 1)
+        XCTAssertEqual(QueueViewModel.smoothedETA(fraction: 0.99, elapsed: 1,
+                                                  previousRate: nil, previousETA: nil).etaSeconds, 1)
+    }
+
+    func testARedoRunOpensEmptyAndACancelDoesNotFillTheBar() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        model.preset = .balanced
+        _ = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        XCTAssertEqual(model.batchProgress?.fraction, 0, "the last run's full bar is not this run's")
+
+        try await waitUntil(timeout: 10) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertEqual(model.batchProgress?.fraction, 0, "nothing was redone")
+    }
+
+    func testABigFileIsMoreOfTheWorkThanASmallOne() async throws {
+        let small = try Fixtures.bornDigitalPDF(pages: 1, lines: 2)
+        let big = try Fixtures.imagePDF()
+        let engine = HeldEngine { $0 == big }
+        let model = try heldModel(engine)
+        model.add([small, big])
+        try await waitUntil(timeout: 10) { model.jobs.count == 2 }
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+
+        let smallBytes = Double(try Data(contentsOf: small).count)
+        let bigBytes = Double(try Data(contentsOf: big).count)
+        XCTAssertEqual(try XCTUnwrap(model.batchProgress).fraction,
+                       smallBytes / (smallBytes + bigBytes), accuracy: 0.0001)
+
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+    }
+
+    func testTimeLeftRisesWhenFilesJoin() async throws {
+        let files = try (0..<6).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 != files[0] }
+        let model = try heldModel(engine)
+        model.add(Array(files[0..<2]))
+        try await waitUntil(timeout: 10) { model.jobs.count == 2 }
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+        let before = try XCTUnwrap(model.batchProgress?.etaSeconds)
+
+        try await Task.sleep(nanoseconds: 800_000_000)
+        model.add(Array(files[2...]))
+
+        XCTAssertGreaterThan(try XCTUnwrap(model.batchProgress?.etaSeconds), before)
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+    }
+
+    func testTheHeaderNeverPromisesLessThanTheSlowestRow() async throws {
+        let files = try (0..<2).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[1] }
+        engine.heldProgress = 0.11
+        let model = try heldModel(engine)
+        model.add(files)
+        try await waitUntil(timeout: 10) { model.jobs.count == 2 }
+        model.compress()
+        let slow = model.jobs[1].id
+        try await waitUntil(timeout: 15) {
+            model.runFinishedCount == 1 && model.rowETASeconds(for: slow) != nil
+        }
+
+        let header = try XCTUnwrap(model.batchProgress?.etaSeconds)
+        // Read after the header, so it can only have grown by rounding.
+        XCTAssertGreaterThanOrEqual(header + 1, try XCTUnwrap(model.rowETASeconds(for: slow)))
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+    }
+}
+
+/// An engine that holds the files `holds` names until `gate` opens, after reporting
+/// `heldProgress` on them half a second in. Delivers 100 bytes; `failure` makes every call throw.
+final class HeldEngine: Compressing, @unchecked Sendable {
+    let gate = Gate()
+    private let holds: @Sendable (URL) -> Bool
+    var heldProgress: Double?
+    var failure: Error?
+
+    init(holds: @escaping @Sendable (URL) -> Bool = { _ in false }) {
+        self.holds = holds
+    }
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        if let failure { throw failure }
+        if holds(input) {
+            if let heldProgress {
+                try await Task.sleep(nanoseconds: 500_000_000)
+                progress(heldProgress)
+            }
+            await gate.wait()
+            try Task.checkCancellation()
+        }
+        try Data(repeating: 0x48, count: 100).write(to: output)
+        return .compressed(before: 9_000, after: 100)
+    }
+}
+
+/// A view model on `engine`, saving into its own temporary folder.
+@MainActor
+func heldModel(_ engine: HeldEngine, history: HistoryStore? = nil) throws -> QueueViewModel {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("held-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let model = QueueViewModel(engine: engine,
+                               store: RunnerUpStore(rootOverride: root.appendingPathComponent("cache")),
+                               history: history ?? HistoryStore(directory: root))
+    model.outputFolder = root
+    return model
 }

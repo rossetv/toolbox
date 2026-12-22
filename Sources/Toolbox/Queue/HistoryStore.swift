@@ -18,7 +18,7 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// only single answer that matches what "Open folder" would actually reveal).
     let folderName: String
     let folderURL: URL
-    /// Every file the batch touched — freshly queued rows and recompressed (armed) rows alike.
+    /// Every file the run worked on — freshly queued, redone and resumed rows alike.
     let fileCount: Int
     /// nil exactly when the batch's (locked) Compress verb was off — there is no preset to name.
     let presetTitle: String?
@@ -31,14 +31,12 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// Rows OCR made searchable, whatever else happened to them: a plain compressed+OCR row, a
     /// rescue, or a noGain+OCR sibling delivery all count here (spec §6.9's "one made searchable").
     let searchableCount: Int
-    /// Rows that actually delivered a file — the "N" in the handoff's "4 of 5 files in Invoices"
-    /// (screens 01/11). Never more than `fileCount`; less than it exactly when a row failed
-    /// outright, or a cancel left some rows untouched.
+    /// Files dealt with, one with nothing to gain included — the "N" in the handoff's "4 of 5
+    /// files in Invoices" (screens 01/11). Less than `fileCount` exactly when a file failed or a
+    /// cancel stopped it part way.
     let successCount: Int
-    /// One short human phrase naming the FIRST problem row's cause — nil when nothing
-    /// failed. "one was password-locked" is the handoff's own copy (screens 01/11); the other two
-    /// are recorded divergences the handoff has no string for, mirroring `RowInspection.metaLine`'s
-    /// own `.unreadable`/`.compressFailed` fallthrough.
+    /// What did not go to plan, in a short phrase: cancelled, how many failed and why, skipped,
+    /// never started. Nil for a clean run.
     let failureNote: String?
     /// At least one row in the batch was degraded (spec §6.5: rescued, tooFaint, cancelled-between-legs,
     /// a read failure after a compress delivery) — delivered, but not a clean full success.
@@ -46,8 +44,8 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// At least one row in the batch failed outright (a problem row) — the frequency signal for
     /// systemic gs failures the spec names.
     let problem: Bool
-    /// The user cancelled this run. A cancelled batch is recorded only when it banked at least one
-    /// delivered file — see `QueueViewModel`'s recording site.
+    /// The user cancelled this run. A cancelled batch is recorded only when it finished at least
+    /// one file — see `QueueViewModel`'s recording site.
     let cancelled: Bool
 
     /// "N of M files in <folder>" when the batch delivered fewer files than it set out to
@@ -145,22 +143,18 @@ final class HistoryStore: ObservableObject {
     private var mustKeepCopy = false
 
     /// The on-disk envelope (spec §6.9): `{"version":1,…}`.
-    private struct Envelope<Batch: Codable>: Codable {
+    fileprivate struct Envelope<Batch> {
         let version: Int
         let batches: [Batch]
         let lifetimeSavedBytes: Int
     }
 
     /// An entry that will not decode is nil rather than failing the whole file.
-    private struct Loaded: Codable {
+    private struct Loaded: Decodable {
         let batch: HistoryBatch?
 
         init(from decoder: Decoder) throws {
             batch = try? HistoryBatch(from: decoder)
-        }
-
-        func encode(to encoder: Encoder) throws {
-            try batch?.encode(to: encoder)
         }
     }
 
@@ -254,3 +248,6 @@ final class HistoryStore: ObservableObject {
         return (try? files.copyItem(at: fileURL, to: copy)) != nil
     }
 }
+
+extension HistoryStore.Envelope: Decodable where Batch: Decodable {}
+extension HistoryStore.Envelope: Encodable where Batch: Encodable {}

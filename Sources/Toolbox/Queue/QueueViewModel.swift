@@ -297,6 +297,8 @@ final class QueueViewModel: ObservableObject {
     /// prevent. Armed rows are recorded by `recompress` itself, the only thing that knows when
     /// one has genuinely finished.
     private var runQueuedIDs: Set<ToolJob.ID> = []
+    /// The input size of each row in the run: a big file is more of the work than a small one.
+    private var runWeights: [ToolJob.ID: Double] = [:]
 
     // MARK: batch progress + ETA (spec §6.8/§7)
 
@@ -388,23 +390,23 @@ final class QueueViewModel: ObservableObject {
         guard rawFraction >= 0.1, elapsed > 0 else { return nil }
         let rate = rawFraction / elapsed
         guard rate > 0 else { return nil }
-        return max(0, Int(((1 - rawFraction) / rate).rounded()))
+        return max(1, Int(((1 - rawFraction) / rate).rounded()))
     }
 
     /// The batch header's ETA (spec §6.8): an exponentially-smoothed completed-fraction rate, nil
-    /// before 10%, clamped to never increase while the batch runs ("monotonic display" — a late
-    /// slow tick must not make the countdown jump back up). Pure: takes and returns the smoothing
+    /// before 10% and once nothing is left, never 0, and clamped to never increase from
+    /// `previousETA` (a late slow tick must not make the countdown jump back up). Pure: takes and returns the smoothing
     /// state explicitly rather than mutating instance state, so it is testable without a live run.
     static func smoothedETA(fraction: Double, elapsed: TimeInterval, previousRate: Double?,
                            previousETA: Int?) -> (etaSeconds: Int?, rate: Double?) {
-        guard fraction >= 0.1, elapsed > 0 else { return (nil, previousRate) }
+        guard fraction >= 0.1, fraction < 1, elapsed > 0 else { return (nil, previousRate) }
         let instantaneous = fraction / elapsed
         guard instantaneous > 0 else { return (nil, previousRate) }
         // A fixed 0.3 weight on the newest reading: enough to track a genuine slowdown/speedup
         // within a few ticks without letting one noisy tick swing the displayed countdown.
         let smoothing = 0.3
         let rate = previousRate.map { smoothing * instantaneous + (1 - smoothing) * $0 } ?? instantaneous
-        var seconds = Int(max(0, (1 - fraction) / rate).rounded())
+        var seconds = max(1, Int(((1 - fraction) / rate).rounded()))
         if let previousETA { seconds = min(seconds, previousETA) }
         return (seconds, rate)
     }
@@ -757,14 +759,12 @@ final class QueueViewModel: ObservableObject {
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
     /// own tail clears them.
     ///
-    /// Scoped ENTIRELY to `runQueuedIDs` — this run's freshly-queued rows — never `batchRowIDs`,
-    /// which also holds any armed (recompress) rows: an armed row's `originalBytes - shipped.bytes`
-    /// delta is the row's LIFETIME saving, already folded into `lifetimeSavedBytes` by the batch
-    /// that first delivered it, so counting it again here on every Change-Quality re-run would
-    /// double it. A pass with no freshly-queued rows at all — a pure recompress — is therefore not
-    /// a "new batch" in the history sense and records nothing: its own savings are 0 by this same
-    /// rule, and spec §6.3 already forbids a "0 MB saved" line.
-    private func recordBatchHistory() {
+    /// The files counted are every row the run worked on, redone and resumed ones included. The
+    /// SAVING is the freshly queued rows' only: a redone row's `originalBytes - shipped.bytes` is
+    /// its lifetime saving, already folded into `lifetimeSavedBytes` by the batch that first
+    /// delivered it. A pass with no freshly queued rows is therefore not a new batch and records
+    /// nothing.
+    private func recordBatchHistory(skipped: Int) {
         guard let settings = lockedRun, let batchStart = batchStartTime else { return }
         let jobsByID = Dictionary(uniqueKeysWithValues: queue.jobs.map { ($0.id, $0) })
         // A row the run was cancelled before reaching is not part of what the batch did.
@@ -776,11 +776,24 @@ final class QueueViewModel: ObservableObject {
         var savedBytes = 0
         var searchableCount = 0
         var successCount = 0
-        var problem = false
+        var failures: [FailureCause] = []
         var partial = false
-        for id in runQueuedIDs {
+        // `runIDs`' order, so the causes are named in the list's order.
+        for id in runIDs {
             guard let job = jobsByID[id] else { continue }
-            if let sizes = displayedSizes(for: job) {
+            if case .failed = job.state {
+                failures.append(failureCause(of: job))
+                continue
+            }
+            // Cancelled before it was done.
+            guard runCompleted.contains(id), case .done(let outcome) = job.state else { continue }
+            if recompressErrors[id] != nil {
+                failures.append(failureCause(of: job))
+                continue
+            }
+            // Nothing to gain is still a file dealt with.
+            successCount += 1
+            if runQueuedIDs.contains(id), let sizes = displayedSizes(for: job) {
                 // Floored at zero, never subtracted: a row whose OCR append grew the delivered
                 // file past the original (`RowOutcome.grew`, spec §6.3) is a real, legitimate row
                 // state — but `lifetimeSavedBytes` is a persisted, monotonic "saved since you
@@ -788,31 +801,20 @@ final class QueueViewModel: ObservableObject {
                 // dragging the rest of the batch's genuine savings negative.
                 savedBytes += max(0, sizes.before - sizes.after)
             }
-            // The "N" in the handoff's "4 of 5 files in Invoices" — also stands in for the
-            // old `banked` bool below (`successCount > 0` is exactly that check).
-            if job.resultURL != nil { successCount += 1 }
-            switch job.state {
-            case .failed:
-                problem = true
-            case .done(let outcome):
-                if outcome.isDegraded { partial = true }
-                if let row = versionStore.versions(for: id) {
-                    if Self.madeSearchable(row) { searchableCount += 1 }
-                } else if case .added = outcome.ocr {
-                    // No `RowVersions` entry means the compress leg never recorded one at all — a
-                    // rescue or a verb-off OCR-only delivery (`ingestCompletedJobs`'s
-                    // `case .skipped, nil: continue`). Such a row can NEVER re-arm
-                    // (`recompressState`'s `case nil, .skipped: return .none`), so unlike a
-                    // compressed row's, `job.state`'s outcome can never go stale for it — the store
-                    // has nothing to say, so the outcome IS the truth here.
-                    searchableCount += 1
-                }
-            case .queued, .analysing, .running:
-                break
+            if outcome.isDegraded { partial = true }
+            if let row = versionStore.versions(for: id) {
+                if Self.madeSearchable(row) { searchableCount += 1 }
+            } else if case .added = outcome.ocr {
+                // No `RowVersions` entry means the compress leg never recorded one at all — a
+                // rescue or a verb-off OCR-only delivery (`ingestCompletedJobs`'s
+                // `case .skipped, nil: continue`). Such a row can NEVER re-arm
+                // (`recompressState`'s `case nil, .skipped: return .none`), so unlike a
+                // compressed row's, `job.state`'s outcome can never go stale for it — the store
+                // has nothing to say, so the outcome IS the truth here.
+                searchableCount += 1
             }
         }
-        // A cancelled run with nothing banked leaves no trace (spec §6.9) — the strip and sheet
-        // must not show an entry for work that never delivered anything.
+        // A cancelled run with nothing done leaves no trace (spec §6.9).
         guard !runCancelled || successCount > 0 else { return }
         // `runIDs` lists this run's queued rows before its armed ones, and `runQueuedIDs` is
         // non-empty (guarded above), so its first member here is always a genuinely queued row.
@@ -823,31 +825,44 @@ final class QueueViewModel: ObservableObject {
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
         history.record(HistoryBatch(
             folderName: folderURL.lastPathComponent, folderURL: folderURL,
-            fileCount: batchRowIDs.count - neverStarted.count,
+            fileCount: runIDs.count - neverStarted.count,
             presetTitle: settings.compressOn ? settings.preset.title : nil,
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
             savedBytes: savedBytes, searchableCount: searchableCount,
-            successCount: successCount, failureNote: firstFailureNote(jobsByID: jobsByID),
-            partial: partial, problem: problem, cancelled: runCancelled))
+            successCount: successCount,
+            failureNote: batchNote(failures: failures, skipped: skipped,
+                                   notStarted: neverStarted.count),
+            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
     }
 
-    /// The batch card's failure phrase (design screens 01/11): the FIRST problem row's
-    /// condition, in `runIDs` order — never `runQueuedIDs`'s own `Set` order, which is
-    /// unspecified. "one was password-locked" is the handoff's own copy; the other two cover
-    /// conditions the handoff has no string for, mirroring `RowInspection.metaLine`'s own
-    /// `.unreadable`/`.compressFailed` fallthrough — a run-time-only compress failure (OCR off)
-    /// never reaches `inspections` at all, so it shares `.unreadable`'s generic phrasing rather
-    /// than going unnoted.
-    private func firstFailureNote(jobsByID: [ToolJob.ID: ToolJob]) -> String? {
-        for id in runIDs where runQueuedIDs.contains(id) {
-            guard let job = jobsByID[id], case .failed = job.state else { continue }
-            switch inspections[id]?.problem {
-            case .locked: return "one was password-locked"
-            case .missing: return "one had moved"
-            case .unreadable, .compressFailed, .none: return "one couldn't be read"
+    private enum FailureCause: CaseIterable {
+        case locked, moved, unreadable, other
+    }
+
+    private func failureCause(of job: ToolJob) -> FailureCause {
+        if inspections[job.id]?.problem == .locked { return .locked }
+        // Looked at now: the file may have gone since it was added.
+        if !FileManager.default.fileExists(atPath: job.url.path) { return .moved }
+        return inspections[job.id]?.problem == .unreadable ? .unreadable : .other
+    }
+
+    /// The batch card's phrase for what did not go to plan (design screens 01/11), or nil.
+    private func batchNote(failures: [FailureCause], skipped: Int, notStarted: Int) -> String? {
+        var parts: [String] = runCancelled ? ["cancelled"] : []
+        func count(_ n: Int) -> String { n == 1 ? "one" : "\(n)" }
+        for cause in FailureCause.allCases {
+            let n = failures.filter { $0 == cause }.count
+            guard n > 0 else { continue }
+            switch cause {
+            case .locked: parts.append("\(count(n)) \(n == 1 ? "was" : "were") password-locked")
+            case .moved: parts.append("\(count(n)) had moved")
+            case .unreadable: parts.append("\(count(n)) couldn't be read")
+            case .other: parts.append("\(count(n)) failed")
             }
         }
-        return nil
+        if skipped > 0 { parts.append("\(count(skipped)) skipped") }
+        if notStarted > 0 { parts.append("\(count(notStarted)) not started") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
     /// Recompute the published `batchProgress`. Called at the end of every `publishJobs()`; the
@@ -862,25 +877,24 @@ final class QueueViewModel: ObservableObject {
             batchProgress = nil
             return
         }
-        var completed = 0.0
-        for job in jobs where batchRowIDs.contains(job.id) {
-            switch job.state {
-            case .done, .failed: completed += 1
-            case .running(let fraction): completed += fraction
-            case .queued, .analysing: break
-            }
-        }
-        let fraction = completed / Double(batchRowIDs.count)
-        if fraction != lastBatchFraction {
-            let elapsed = Date().timeIntervalSince(start)
-            let (eta, rate) = Self.smoothedETA(fraction: fraction, elapsed: elapsed,
+        // Once the run is over the bar stays where the work got to: a cancelled row goes back to
+        // queued, and one that was waiting to be redone is still shown as done.
+        if isRunning, runProgress != lastBatchFraction {
+            let (eta, rate) = Self.smoothedETA(fraction: runProgress,
+                                               elapsed: Date().timeIntervalSince(start),
                                                previousRate: etaSmoothedRate,
                                                previousETA: lastDisplayedETASeconds)
             etaSmoothedRate = rate
             lastDisplayedETASeconds = eta
-            lastBatchFraction = fraction
+            lastBatchFraction = runProgress
         }
-        batchProgress = BatchProgress(fraction: fraction, etaSeconds: lastDisplayedETASeconds,
+        // The batch cannot be over before the slowest row on screen.
+        let slowestRow = jobs.compactMap { job -> Int? in
+            guard case .running = job.state else { return nil }
+            return rowETASeconds(for: job.id)
+        }.max() ?? 0
+        batchProgress = BatchProgress(fraction: lastBatchFraction ?? 0,
+                                      etaSeconds: lastDisplayedETASeconds.map { max($0, slowestRow) },
                                       savedSoFarBytes: savedSoFarBytes)
     }
 
@@ -1184,12 +1198,22 @@ final class QueueViewModel: ObservableObject {
     var runFinishedCount: Int { runCompleted.count }
 
     var runProgress: Double {
-        guard !runIDs.isEmpty else { return 0 }
-        var total = Double(runCompleted.count)
-        for job in jobs where runIDs.contains(job.id) && !runCompleted.contains(job.id) {
-            if case .running(let fraction) = job.state { total += fraction }
+        var done = 0.0
+        var total = 0.0
+        for job in jobs {
+            guard let weight = runWeights[job.id] else { continue }
+            total += weight
+            if runCompleted.contains(job.id) {
+                done += weight
+            } else if case .running(let fraction) = job.state {
+                done += weight * fraction
+            }
         }
-        return total / Double(runIDs.count)
+        return total > 0 ? min(1, done / total) : 0
+    }
+
+    private func weight(of job: ToolJob) -> Double {
+        Double(max(1, fileBytes(job.url) ?? 1))
     }
 
     /// Rows waiting to be compressed for the first time (R5's K) — a `.done`/`.failed` row that
@@ -1298,6 +1322,10 @@ final class QueueViewModel: ObservableObject {
                 runIDs.append(job.id)
                 runQueuedIDs.insert(job.id)
                 batchRowIDs.insert(job.id)
+                runWeights[job.id] = weight(of: job)
+                // More work: the time left may rise, so the countdown starts over.
+                etaSmoothedRate = nil
+                lastDisplayedETASeconds = nil
             }
             scheduleEstimate(for: job)
             inspect(job)
@@ -1550,7 +1578,11 @@ final class QueueViewModel: ObservableObject {
         etaSmoothedRate = nil
         lastDisplayedETASeconds = nil
         lastBatchFraction = nil
+        let entering = queue.jobs.filter { enteringRunIDs.contains($0.id) }
+        runWeights = Dictionary(uniqueKeysWithValues: entering.map { ($0.id, weight(of: $0)) })
         isRunning = true
+        // Now, or the last run's full bar shows until the first row reports.
+        updateBatchProgress()
         Task {
             // Phase 1 — the queued rows, through the shared queue: one pass per file, both legs.
             let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = {
@@ -1565,10 +1597,19 @@ final class QueueViewModel: ObservableObject {
             // cancel landing during phase 1 stop the run here instead of starting phase 2.
             await runRecompressPhase(plans, engine: engine)
             await runReadPhase(unread)
-            // Files added after the queue's pass had ended are still this run's to process.
-            while !runCancelled,
-                  queue.jobs.contains(where: { isStillQueued($0) && !skipped.contains($0.id) }) {
-                await queue.run(pass, skipping: skipped)
+            // Files added after the queue's pass had ended are still this run's to process. A
+            // version still being put in place is waited for, so the history records what was
+            // delivered.
+            while true {
+                if !runCancelled,
+                   queue.jobs.contains(where: { isStillQueued($0) && !skipped.contains($0.id) }) {
+                    await queue.run(pass, skipping: skipped)
+                } else if let id = runIDs.first(where: switchesInFlight.contains) {
+                    await waitToSwitch(id)
+                    endSwitch(id)
+                } else {
+                    break
+                }
             }
             // Only once every leg has unwound: a row that delivered keeps both its files, however
             // late its second one is recorded.
@@ -1588,11 +1629,12 @@ final class QueueViewModel: ObservableObject {
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
-            recordBatchHistory()
+            recordBatchHistory(skipped: skipped.count)
             heldNames = []
             lockedRun = nil
             runIDs = []
             runQueuedIDs = []
+            runWeights = [:]
             // Matches the reset above: left uncleared here, `runCompleted` would keep the finished
             // run's ids until the NEXT `compress()` zeroes it at its own start — a stale collection
             // outliving the run it was scoped to.
@@ -2073,9 +2115,10 @@ final class QueueViewModel: ObservableObject {
 
     private func readText(_ id: ToolJob.ID) async {
         await waitToSwitch(id)
+        var interrupted = Task.isCancelled
         defer {
             recompressProgress[id] = nil
-            runCompleted.insert(id)
+            if !interrupted { runCompleted.insert(id) }
             endSwitch(id)
             publishJobs()
         }
@@ -2108,7 +2151,10 @@ final class QueueViewModel: ObservableObject {
                     self.publishJobs()
                 }
             })
-        guard outcome.ocr != .cancelled else { return }
+        guard outcome.ocr != .cancelled else {
+            interrupted = true
+            return
+        }
         readOutcomes[id] = outcome
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: outcome.finalBytes,
                                             preset: shipped.preset, variant: shipped.variant),
@@ -2265,6 +2311,9 @@ final class QueueViewModel: ObservableObject {
             // Nothing was committed either way,
             // so the row keeps its previous result (R9).
             discardArtefacts(of: plan)
+            recompressProgress[plan.id] = nil
+            publishJobs()
+            return
         } catch let stranded as RunnerUpStore.SwitchError {
             // MUST precede the generic catch. `shippedStranded` is the one failure where the
             // shipped file is NOT kept — it survives under a hidden dot-name nothing else looks
