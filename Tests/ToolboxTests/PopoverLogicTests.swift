@@ -131,6 +131,25 @@ final class PopoverLogicTests: XCTestCase {
             .contains(QueueByteFormat.string(1_000_000)))
     }
 
+    func testAQualityNotPricedYetShowsNoFigureRatherThanTheFilesOwnSize() {
+        let row = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.balanced: SizeEstimate(predictedBytes: 200_000, isFallback: false)],
+            inputBytes: 1_000_000)
+
+        XCTAssertEqual(QualityPopover.totalText(rows: [row], candidate: .smallestSize), "—")
+    }
+
+    func testQualityPopoverSizesTheFileALinkPointsAt() async throws {
+        let env = try HeavyEnv()
+        let link = try Fixtures.uniqueURL("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: env.input)
+
+        try await env.addRow(link)
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).map(\.inputBytes), [TestSupport.fileSize(env.input)])
+    }
+
     /// A total too wide for its row wraps the text beside it, and the row jumps in height when
     /// the shorter estimate replaces it.
     func testQualityPopoverKeepsItsHeightWhileEstimatesAreUnknown() {
