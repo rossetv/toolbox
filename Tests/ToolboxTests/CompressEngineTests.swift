@@ -352,6 +352,29 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
+    /// A full disk can also leave gs reporting success with a cut-off file, which is only found out
+    /// when the output is checked.
+    func testCutOffOutputOnANearlyFullDiskBlamesTheStartupDisk() async throws {
+        // Smaller than the input, then larger than it: each is rejected at a different check.
+        for bytes in [10, 200_000] {
+            let engine = CompressEngine(runner: StubRunner(exitCode: 0, output: .bytes(Data(count: bytes))),
+                                        freeSpace: { _ in 1_000_000 })
+            let input = try Fixtures.bornDigitalPDF(pages: 1)
+            let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
+            do {
+                _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                XCTFail("expected a failure")
+            } catch {
+                XCTAssertEqual((error as? SaveFailure)?.reason, .startupDiskFull, "\(bytes): \(error)")
+            }
+        }
+    }
+
+    func testTheRoomADiskNeedsIsFourTimesTheInputAndNeverUnderTheFloor() {
+        XCTAssertEqual(CompressEngine.roomNeeded(forInputOf: 1_000), 50_000_000)
+        XCTAssertEqual(CompressEngine.roomNeeded(forInputOf: 300_000_000), 1_200_000_000)
+    }
+
     func testGhostscriptFailingWithRoomLeftIsNotBlamedOnTheDisk() async throws {
         for freeBytes in [1_000_000_000, nil] as [Int?] {
             let error = try await emptyRunError(exitCode: 1, freeBytes: freeBytes)
