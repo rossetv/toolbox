@@ -2671,6 +2671,30 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertNil(model.recompressErrors[job.id], "a successful retry clears the failure note")
     }
 
+    func testAFailedSwitchBetweenVersionsOfOneNameSaysWhichSizeWasKept() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        env.stub.script = { call, _ in
+            .init(outcome: .compressed(before: 9_000, after: call == 1 ? 3_000 : 2_000),
+                  shippedBytes: call == 1 ? 3_000 : 2_000, runnerUpBytes: nil)
+        }
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        let job = try XCTUnwrap(model.jobs.first)
+        let folder = try XCTUnwrap(model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+
+        await model.useVersion(.previous, for: job)
+
+        let kept = VersionsPopoverContent.cardTitle(bytes: 2_000, variant: .plain)
+        XCTAssertEqual(model.recompressErrors[job.id], "Switch failed — kept your \(kept) version. Try again.")
+    }
+
     func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
         let env = try HeavyEnv()
         let model = env.model

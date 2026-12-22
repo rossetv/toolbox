@@ -751,7 +751,7 @@ final class QueueViewModel: ObservableObject {
             // The store's contract: any other throw leaves the shipped file exactly as it was, so
             // there is nothing to unwind — only to report. An explicit choice never fails silently
             // (R12), and the version they still have is named so the message is actionable.
-            reportKeptVersion(id, variant: shipped.variant)
+            reportKeptVersion(id)
             return
         }
         publishJobs()
@@ -3241,7 +3241,7 @@ final class QueueViewModel: ObservableObject {
         } catch {
             // Nothing has moved; record nothing. An explicit button press never fails silently
             // (R12), and the version they still have is named so the message is actionable.
-            reportKeptVersion(job.id, variant: shipped.variant)
+            reportKeptVersion(job.id)
             return
         }
 
@@ -3253,7 +3253,7 @@ final class QueueViewModel: ObservableObject {
             do {
                 try FileManager.default.moveItem(at: temp, to: free)
             } catch {
-                reportKeptVersion(job.id, variant: shipped.variant)
+                reportKeptVersion(job.id)
                 return
             }
             versionStore.noteDelivered(free)
@@ -3295,7 +3295,7 @@ final class QueueViewModel: ObservableObject {
         } catch {
             // The store's contract: any other throw leaves the shipped file exactly as it was, so
             // there is nothing to unwind and nothing to record.
-            reportKeptVersion(job.id, variant: shipped.variant)
+            reportKeptVersion(job.id)
             return
         }
 
@@ -3395,7 +3395,7 @@ final class QueueViewModel: ObservableObject {
                 // destroying the one thing D3/R14 promise to keep, over a failure the user can
                 // simply retry.
                 if FileManager.default.fileExists(atPath: parked.url.path) {
-                    reportKeptVersion(job.id, variant: shipped.variant)
+                    reportKeptVersion(job.id)
                     return false
                 }
             }
@@ -3526,12 +3526,20 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
+    /// The version in use as the versions menu names it, with its size where another shares the name.
+    private func keptName(_ id: ToolJob.ID) -> String {
+        guard let row = versionStore.versions(for: id), let shipped = row.shipped else { return "current" }
+        let isShared = [row.runnerUp, row.previous].contains { $0?.variant == shipped.variant }
+        return isShared ? VersionsPopoverContent.cardTitle(bytes: shipped.bytes, variant: shipped.variant)
+            : VersionsPopoverContent.name(of: shipped.variant)
+    }
+
     /// The one message for a switch attempt that failed with the shipped file left exactly as it
     /// was (the store's contract on any throw besides `RunnerUpStore.SwitchError`) — five sites
     /// used to hand-repeat this two-line concatenation and, in three of them, the `publishJobs()`
     /// that must follow it.
-    private func reportKeptVersion(_ id: ToolJob.ID, variant: EngineVariant) {
-        noteKept(id, "Switch failed — kept your \(VersionsPopoverContent.name(of: variant)) version. Try again.")
+    private func reportKeptVersion(_ id: ToolJob.ID) {
+        noteKept(id, "Switch failed — kept your \(keptName(id)) version. Try again.")
         publishJobs()
     }
 
@@ -3582,9 +3590,7 @@ final class QueueViewModel: ObservableObject {
         // result rather than replacing it. An explicit button press never fails silently (R12).
         // Asked when it is noted: what is in use by then.
         func unavailable() -> String {
-            let kept = versionStore.versions(for: id)?.shipped?.variant ?? .plain
-            return "That version is no longer available — kept your "
-                + "\(VersionsPopoverContent.name(of: kept)) version."
+            "That version is no longer available — kept your \(keptName(id)) version."
         }
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in
@@ -3725,7 +3731,7 @@ final class QueueViewModel: ObservableObject {
             // switch that never took effect — and says so (R12). The caller's own tail
             // (`rerunForSwitch`'s `Task`) publishes again regardless, so the extra publish here is
             // harmless, not load-bearing.
-            reportKeptVersion(id, variant: shippedVariant)
+            reportKeptVersion(id)
         }
     }
 }
