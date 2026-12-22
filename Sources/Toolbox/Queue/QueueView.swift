@@ -205,11 +205,14 @@ struct QueueView: View {
         .escapeToDismiss(depth: .sheet, close)
     }
 
-    /// The scan question to have on screen once the waiting ones have changed: a new first one,
-    /// else the open one until it is answered.
+    /// The scan question to have on screen once the waiting ones have changed: the open one until
+    /// it is answered, else a newly added first one, or the next when the first was just answered.
     static func question(open: ToolJob.ID?, before: [ToolJob.ID], after: [ToolJob.ID]) -> ToolJob.ID? {
-        if let first = after.first, first != before.first { return first }
-        return open.flatMap { after.contains($0) ? $0 : nil }
+        if let open, after.contains(open) { return open }
+        guard let first = after.first else { return nil }
+        if !before.contains(first) { return first }
+        // One moved up by a removal was escaped before, and is not put again by itself.
+        return open != nil && open == before.first ? first : nil
     }
 
     /// Screens 03/05/06/10 — header, rows, footer. One property rather than an inline `else`

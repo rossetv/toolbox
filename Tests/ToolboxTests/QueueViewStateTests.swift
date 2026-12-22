@@ -1132,6 +1132,18 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertNil(QueueView.question(open: nil, before: [a], after: [a, b]), "escaped once is not asked again")
     }
 
+    func testAnEscapedQuestionDoesNotOpenBecauseTheOneAheadOfItWent() {
+        let a = UUID(), b = UUID()
+
+        XCTAssertNil(QueueView.question(open: nil, before: [a, b], after: [b]))
+    }
+
+    func testAnOpenQuestionIsNotReplacedWhenTheFirstOneGoes() {
+        let a = UUID(), b = UUID(), c = UUID()
+
+        XCTAssertEqual(QueueView.question(open: c, before: [a, b, c], after: [b, c]), c)
+    }
+
     // MARK: which buttons a row offers
 
     private func titles(_ row: QueueRowsView.RowDescriptor) -> [String?] {
