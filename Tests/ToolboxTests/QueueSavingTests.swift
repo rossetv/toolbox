@@ -15,6 +15,20 @@ final class QueueSavingTests: XCTestCase {
 
     // MARK: a queue on a folder of its own
 
+    /// The stub copies what it is given, where the engine resolves a link first.
+    private struct ResolvingReader: OCRing {
+        let stub: StubOCREngine
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            try await stub.recognise(input, options: options, progress: progress)
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try stub.append(recognised, to: target.canonical, output: output)
+        }
+    }
+
     /// Acts once, at one step of putting a file in place.
     private final class Moment: @unchecked Sendable {
         private let lock = NSLock()
@@ -80,7 +94,9 @@ final class QueueSavingTests: XCTestCase {
         return url
     }
 
-    private func desk(text: Bool = false, runs: [String] = ["HELLO"], cache: URL? = nil) throws -> Desk {
+    /// With `linked`, what is added is a symbolic link to the original.
+    private func desk(text: Bool = false, runs: [String] = ["HELLO"], cache: URL? = nil,
+                      linked: Bool = false) throws -> Desk {
         let out = try folder("out")
         let root = out.deletingLastPathComponent()
         let input = root.appendingPathComponent("report.pdf")
@@ -96,12 +112,14 @@ final class QueueSavingTests: XCTestCase {
         let moment = Moment()
         let cache = cache ?? root.appendingPathComponent("cache", isDirectory: true)
         let model = QueueViewModel(
-            engine: engine, ocrEngine: reader, estimator: CompressEstimator(engine: RatioEngine()),
+            engine: engine, ocrEngine: ResolvingReader(stub: reader), estimator: CompressEstimator(engine: RatioEngine()),
             store: RunnerUpStore(rootOverride: cache) { moment.reached($0) },
             history: HistoryStore(directory: root.appendingPathComponent("history", isDirectory: true)))
         model.outputFolder = out
         model.ocrOn = text
-        model.add([input])
+        let link = root.appendingPathComponent("link.pdf")
+        if linked { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: input) }
+        model.add([linked ? link : input])
         return Desk(model: model, engine: engine, reader: reader, moment: moment,
                     input: input, out: out, cache: cache)
     }
@@ -559,6 +577,41 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(desk.row?.searchableByCard[.shipped], false)
     }
 
+    // MARK: a linked original
+
+    private nonisolated func isPlainFile(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+            == .typeRegular
+    }
+
+    func testTheOriginalChosenForALinkedFileIsItsOwnCopy() async throws {
+        let desk = try desk(linked: true)
+        try await desk.run()
+        let original = try Data(contentsOf: desk.input)
+
+        await desk.model.useCard(.originalReference, for: desk.job)
+
+        let shipped = try desk.shipped()
+        XCTAssertTrue(isPlainFile(shipped.url), "a link was delivered")
+        XCTAssertEqual(shipped.bytes, original.count)
+        try notes.write(to: shipped.url)
+        XCTAssertEqual(try Data(contentsOf: desk.input), original)
+    }
+
+    func testALinkedOriginalIsCompressedFromACopyOfTheFile() async throws {
+        let input = try Fixtures.blankPDF()
+        let link = input.deletingLastPathComponent().appendingPathComponent("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: input)
+        let seen = Seen()
+        let engine = CompressEngine(runner: Refusing { [self] in seen.isPlainFile = isPlainFile($0) })
+
+        _ = try? await engine.compress(link, preset: .balanced,
+                                       to: input.deletingLastPathComponent().appendingPathComponent("out.pdf"),
+                                       progress: { _ in })
+
+        XCTAssertEqual(seen.isPlainFile, true)
+    }
+
     // MARK: a locked original
 
     private struct Refusing: GhostscriptRunning {
@@ -591,7 +644,10 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isLocked(input), "their lock stays")
     }
 
-    private final class Seen: @unchecked Sendable { var url: URL? }
+    private final class Seen: @unchecked Sendable {
+        var url: URL?
+        var isPlainFile: Bool?
+    }
 
     func testTheCopyOfALockedOriginalIsNotLocked() async throws {
         let desk = try desk()

@@ -3286,7 +3286,8 @@ final class QueueViewModel: ObservableObject {
         do {
             try await offloadBlocking {
                 defer { FileManager.default.unlockCopy(at: temp) }
-                try FileManager.default.copyItem(at: originalURL, to: temp)
+                // A link would be copied as a link, and saving into it would change the original.
+                try FileManager.default.copyItem(at: originalURL.canonical, to: temp)
             }
         } catch {
             // Nothing has moved; record nothing. An explicit button press never fails silently
