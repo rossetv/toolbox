@@ -187,6 +187,7 @@ struct QueueRowsView: View {
         let items = QueueListItem.list(jobs: model.jobs, groups: groups)
         let ids = items.map(\.id)
         let hasHeadings = if case .heading = items.first { true } else { false }
+        let stillMissing = Self.stillMissing(missing, jobs: model.jobs, switching: model.switchesInFlight)
         ScrollViewReader { scroller in
             ScrollView {
                 // Lazy, so a long queue builds and animates only the rows on screen. One flat
@@ -251,6 +252,7 @@ struct QueueRowsView: View {
         .onChange(of: ids) { old, new in
             if reduceMotion, QueueListItem.reorders(old, new) { regroupings += 1 }
         }
+        .onChange(of: stillMissing) { _, new in missing = new }
     }
 
     @ViewBuilder
@@ -357,6 +359,14 @@ struct QueueRowsView: View {
         .onChange(of: descriptor.capsuleTitle == nil || model.isRunning) { _, isOff in
             if isOff, versionsJobID == job.id { versionsJobID = nil }
         }
+    }
+
+    /// Without the rows whose file is being written again.
+    static func stillMissing(_ missing: [ToolJob.ID: URL], jobs: [ToolJob],
+                             switching: Set<ToolJob.ID>) -> [ToolJob.ID: URL] {
+        guard !missing.isEmpty else { return missing }
+        let running = Set(jobs.filter { if case .running = $0.state { true } else { false } }.map(\.id))
+        return missing.filter { !running.contains($0.key) && !switching.contains($0.key) }
     }
 
     /// Hands the row's file to `action`, or has the row say that the file is not there.
@@ -775,7 +785,24 @@ struct QueueRowsView: View {
     /// "Locate…": an NSOpenPanel restricted to PDFs, pointing the row at whatever the user picks.
     private static func locateViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
-        model.locate(job.id, at: url)
+        locate(job, at: url, model: model)
+    }
+
+    /// In a list that has not run yet, finding a file only points its row at it: the run is the
+    /// person's to start.
+    static func locate(_ job: ToolJob, at url: URL, model: QueueViewModel) {
+        let hasRun = model.jobs.contains {
+            switch $0.state {
+            case .done, .failed: true
+            case .queued, .analysing, .running: false
+            }
+        }
+        if hasRun {
+            model.locate(job.id, at: url)
+        } else {
+            QueueByteFormat.forgetSize(of: job.id)
+            model.rebind(job.id, to: url)
+        }
     }
 
     // MARK: running

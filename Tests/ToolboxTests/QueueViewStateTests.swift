@@ -1067,6 +1067,15 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertTrue(gone.canOpen, "it can be pressed again once the file is back")
     }
 
+    func testARowIsNoLongerMissingOnceItsFileIsWrittenAgain() {
+        var files = jobs("running", "switching", "still")
+        files[0].state = .running(0.2)
+        let missing = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0.url) })
+
+        XCTAssertEqual(QueueRowsView.stillMissing(missing, jobs: files, switching: [files[1].id]),
+                       [files[2].id: files[2].url])
+    }
+
     /// A note that is no failure must stay while a version is chosen, as a failure does.
     func testChoosingAVersionKeepsANeutralNote() {
         let row = QueueRowsView.RowDescriptor(

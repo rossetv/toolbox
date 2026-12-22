@@ -536,17 +536,37 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(env.model.jobs.map { env.model.standing(of: $0) }, [.ready, .ready])
     }
 
-    func testLocatingTheOnlyMovedFileRunsIt() async throws {
-        let env = try HeavyEnv()
-        compresses(env)
+    private func addMovedFile(_ env: HeavyEnv) async throws -> ToolJob {
         let gone = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
         let id = try await env.addRow(gone)
         try await waitUntil(timeout: 5) { env.model.inspections[id]?.problem == .missing }
+        return try XCTUnwrap(env.model.jobs.first { $0.id == id })
+    }
 
-        env.model.locate(id, at: env.input)
-        try await waitUntil(timeout: 15) { env.stub.callCount == 1 && !env.model.isRunning }
+    func testLocatingAFileInAListThatHasNotRunStartsNothing() async throws {
+        let env = try HeavyEnv()
+        compresses(env)
+        let moved = try await addMovedFile(env)
 
+        QueueRowsView.locate(moved, at: env.input, model: env.model)
+
+        XCTAssertFalse(env.model.isRunning, "the person has not pressed Start")
         XCTAssertEqual(env.model.jobs.first?.url, env.input)
-        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .done)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .ready)
+        try await finished(env)
+    }
+
+    func testLocatingTheOnlyMovedFileOfAFinishedListRunsIt() async throws {
+        let env = try HeavyEnv()
+        compresses(env)
+        try await env.addRow(try Fixtures.imagePDF())
+        env.model.compress()
+        try await finished(env)
+        let moved = try await addMovedFile(env)
+
+        QueueRowsView.locate(moved, at: env.input, model: env.model)
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 && !env.model.isRunning }
+
+        XCTAssertEqual(env.model.jobs.map { env.model.standing(of: $0) }, [.done, .done])
     }
 }
