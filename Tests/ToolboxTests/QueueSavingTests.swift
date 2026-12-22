@@ -717,12 +717,15 @@ final class QueueSavingTests: XCTestCase {
                            + "/Rect [ 72 700 300 720 ] >>"])
     }
 
-    /// A one-page PDF whose form lists the first of `objects`, numbered from 4.
-    private func form(objects: [String]) throws -> Data {
-        try Data(contentsOf: Fixtures.rawPDF([
-            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [ 4 0 R ] >> >>"),
+    /// A one-page PDF whose form lists the first of `objects`, numbered from 4. Unlisted, the file
+    /// has no form list and object 4 is only drawn on the page.
+    private func form(objects: [String], listed: Bool = true) throws -> Data {
+        let list = listed ? "/AcroForm << /Fields [ 4 0 R ] >>" : ""
+        let drawn = listed ? "" : "/Annots [ 4 0 R ]"
+        return try Data(contentsOf: Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R \(list) >>"),
             Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"),
-            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] \(drawn) >>"),
         ] + objects.enumerated().map { Fixtures.rawObject($0.offset + 4, $0.element) },
                                              root: 1, name: "form"))
     }
@@ -790,6 +793,23 @@ final class QueueSavingTests: XCTestCase {
             let desk = try await compressed(try form(objects: objects), to: try plain)
 
             XCTAssertTrue(words(desk).contains("form fields"), "\(objects): \(words(desk))")
+        }
+    }
+
+    func testFieldsDrawnOnAPageWithNoFormListCount() async throws {
+        let widget = "/Type /Annot /Subtype /Widget /Rect [ 72 700 300 720 ]"
+        let fields = [["<< \(widget) /FT /Tx /T (name) >>"],
+                      ["<< \(widget) /Parent 5 0 R >>", "<< /FT /Tx /T (name) /Kids [ 4 0 R ] >>"]]
+        let others = [["<< \(widget) /FT /Sig /T (sign) >>"],
+                      ["<< /Type /Annot /Subtype /Link /Rect [ 72 700 300 720 ] >>"],
+                      ["<< \(widget) /Parent 4 0 R >>"]]
+        for objects in fields {
+            let desk = try await compressed(try form(objects: objects, listed: false), to: try plain)
+            XCTAssertTrue(words(desk).contains("form fields"), "\(objects): \(words(desk))")
+        }
+        for objects in others {
+            let desk = try await compressed(try form(objects: objects, listed: false), to: try plain)
+            XCTAssertFalse(words(desk).contains("form fields"), "\(objects): \(words(desk))")
         }
     }
 

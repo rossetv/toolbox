@@ -1975,33 +1975,75 @@ final class QueueViewModel: ObservableObject {
     /// Whether the PDF has a field a person could fill in. A signature's place is not one, or every
     /// signed file would be called a form, and nor is a push button.
     private nonisolated static func hasFormFields(_ url: URL) -> Bool {
+        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog else { return false }
         var form: CGPDFDictionaryRef?
-        var fields: CGPDFArrayRef?
-        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog,
-              CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form,
-              CGPDFDictionaryGetArray(form, "Fields", &fields), let fields else { return false }
+        var list: CGPDFArrayRef?
+        if CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form,
+           CGPDFDictionaryGetArray(form, "Fields", &list), let list, CGPDFArrayGetCount(list) > 0 {
+            return hasFillableField(in: list)
+        }
+        // Some files draw their fields on the pages and list none, and readers fill those in too.
+        return (0..<document.numberOfPages).contains { index in
+            var notes: CGPDFArrayRef?
+            guard let page = document.page(at: index + 1)?.dictionary,
+                  CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { return false }
+            return (0..<CGPDFArrayGetCount(notes)).contains { index in
+                var note: CGPDFDictionaryRef?
+                var subtype: UnsafePointer<Int8>?
+                guard CGPDFArrayGetDictionary(notes, index, &note), let note,
+                      CGPDFDictionaryGetName(note, "Subtype", &subtype), let subtype,
+                      strcmp(subtype, "Widget") == 0 else { return false }
+                // It takes from its parents what it does not say itself.
+                var type: String?
+                var flags: CGPDFInteger?
+                var field: CGPDFDictionaryRef? = note
+                for _ in 0..<32 {
+                    guard let current = field else { break }
+                    type = type ?? fieldType(of: current)
+                    flags = flags ?? fieldFlags(of: current)
+                    field = nil
+                    CGPDFDictionaryGetDictionary(current, "Parent", &field)
+                }
+                return isFillable(type: type, flags: flags)
+            }
+        }
+    }
+
+    private nonisolated static func hasFillableField(in list: CGPDFArrayRef) -> Bool {
         // The tree is the file's own: it can loop, or go deeper than the stack.
         var seen: Set<CGPDFDictionaryRef> = []
-        func canBeFilled(_ fields: CGPDFArrayRef, type: String, flags: CGPDFInteger, depth: Int) -> Bool {
+        func search(_ fields: CGPDFArrayRef, type: String?, flags: CGPDFInteger?, depth: Int) -> Bool {
             depth < 32 && (0..<CGPDFArrayGetCount(fields)).contains { index in
                 var field: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(fields, index, &field), let field,
                       seen.insert(field).inserted else { return false }
                 // A field takes from its parent what it does not say itself.
-                var name: UnsafePointer<Int8>?
-                let type = CGPDFDictionaryGetName(field, "FT", &name)
-                    ? name.map { String(cString: $0) } ?? type : type
-                var own: CGPDFInteger = 0
-                let flags = CGPDFDictionaryGetInteger(field, "Ff", &own) ? own : flags
+                let type = fieldType(of: field) ?? type
+                let flags = fieldFlags(of: field) ?? flags
                 var kids: CGPDFArrayRef?
                 if CGPDFDictionaryGetArray(field, "Kids", &kids), let kids, CGPDFArrayGetCount(kids) > 0 {
-                    return canBeFilled(kids, type: type, flags: flags, depth: depth + 1)
+                    return search(kids, type: type, flags: flags, depth: depth + 1)
                 }
-                let isPushButton = type == "Btn" && flags & (1 << 16) != 0
-                return ["Tx", "Ch", "Btn"].contains(type) && !isPushButton
+                return isFillable(type: type, flags: flags)
             }
         }
-        return canBeFilled(fields, type: "", flags: 0, depth: 0)
+        return search(list, type: nil, flags: nil, depth: 0)
+    }
+
+    private nonisolated static func fieldType(of field: CGPDFDictionaryRef) -> String? {
+        var name: UnsafePointer<Int8>?
+        guard CGPDFDictionaryGetName(field, "FT", &name), let name else { return nil }
+        return String(cString: name)
+    }
+
+    private nonisolated static func fieldFlags(of field: CGPDFDictionaryRef) -> CGPDFInteger? {
+        var flags: CGPDFInteger = 0
+        return CGPDFDictionaryGetInteger(field, "Ff", &flags) ? flags : nil
+    }
+
+    private nonisolated static func isFillable(type: String?, flags: CGPDFInteger?) -> Bool {
+        let isPushButton = type == "Btn" && (flags ?? 0) & (1 << 16) != 0
+        return (type == "Tx" || type == "Ch" || type == "Btn") && !isPushButton
     }
 
     /// The engine writes the second version best-effort and describes it even when that copy

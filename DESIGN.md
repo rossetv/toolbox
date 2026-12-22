@@ -511,7 +511,8 @@ cannot hold gets no text; where other pages do, the row says "Some pages aren't 
 Toolbox can't add this alphabet yet." with a note mark, and no version of it is labelled
 searchable or not. The reason stays with the row when its version is switched. A new
 file that lost the original's form fields says so on a second line, as a note: "This copy’s
-form fields can’t be filled in any more." A versions
+form fields can’t be filled in any more." Fields drawn on the pages count even where the file
+lists no form. A versions
 `CapsuleBadge` sits beside the sizes while there is another version to choose.
 
 **Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
