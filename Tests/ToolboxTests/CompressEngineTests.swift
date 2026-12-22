@@ -719,6 +719,18 @@ extension CompressEngineTests {
         }
     }
 
+    /// The entry names a file that is not there, so there is nothing for a rebuild to lose.
+    func testAScanWhoseAttachmentPointsAtNothingIsCompressed() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("gone", to: page, missing: true)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: page)))
+        let output = input.deletingLastPathComponent().appendingPathComponent("missing-out.pdf")
+
+        let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+
+        guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+    }
+
     /// PDFKit counts five of the six pages, so a result of five would be delivered as whole.
     func testAFileWithAMiscountedPageGroupIsLeftAloneWithAReason() async throws {
         let input = try Fixtures.miscountedGroupPDF()

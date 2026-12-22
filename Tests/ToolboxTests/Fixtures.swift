@@ -330,9 +330,10 @@ enum Fixtures {
     }
 
     /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
-    /// each of `names`, as a portfolio when `portfolio`.
+    /// each of `names`, as a portfolio when `portfolio`. When `missing`, the entry points at a file
+    /// that is not there.
     static func attaching(_ contents: String, to source: URL, names: [String] = ["note.txt"],
-                          portfolio: Bool = false) throws -> URL {
+                          portfolio: Bool = false, missing: Bool = false) throws -> URL {
         var data = try Data(contentsOf: source)
         func last(_ pattern: String) throws -> Int {
             let text = String(decoding: data, as: Unicode.ASCII.self)
@@ -351,7 +352,7 @@ enum Fixtures {
         for (number, body) in [
             (root, "<< /Type /Catalog /Pages \(pages) 0 R \(collection)/Names << /EmbeddedFiles "
                 + "<< /Names [\(entries)] >> >> >>"),
-            (size, "<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F \(size + 1) 0 R >> >>"),
+            (size, "<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F \(missing ? size + 9 : size + 1) 0 R >> >>"),
             (size + 1, "<< /Type /EmbeddedFile /Length \(contents.utf8.count) >>\nstream\n"
                 + "\(contents)\nendstream"),
         ] {

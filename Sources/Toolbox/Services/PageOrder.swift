@@ -91,7 +91,12 @@ extension PDFDocument {
                     var specification: CGPDFDictionaryRef?
                     var contents: CGPDFDictionaryRef?
                     if CGPDFArrayGetDictionary(entries, index, &specification), let specification,
-                       CGPDFDictionaryGetDictionary(specification, "EF", &contents) { count += 1 }
+                       CGPDFDictionaryGetDictionary(specification, "EF", &contents), let contents,
+                       // An entry pointing at nothing holds no file to lose.
+                       ["F", "UF", "Unix", "Mac", "DOS"].contains(where: { key in
+                           var stream: CGPDFStreamRef?
+                           return CGPDFDictionaryGetStream(contents, key, &stream)
+                       }) { count += 1 }
                 }
             }
             var kids: CGPDFArrayRef?

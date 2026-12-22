@@ -228,16 +228,7 @@ struct CompressEstimator {
 
     /// Whether files are attached, to the document itself or as a note on a page.
     private static func hasAttachments(_ document: PDFDocument, pages: [PDFPage]) -> Bool {
-        var names: CGPDFDictionaryRef?, files: CGPDFDictionaryRef?
-        if let catalog = document.documentRef?.catalog,
-           CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
-           CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files {
-            for key in ["Names", "Kids"] {
-                var entries: CGPDFArrayRef?
-                if CGPDFDictionaryGetArray(files, key, &entries), let entries,
-                   CGPDFArrayGetCount(entries) > 0 { return true }
-            }
-        }
+        if document.attachedFileCount > 0 { return true }
         return pages.contains { page in
             var notes: CGPDFArrayRef?
             guard let dictionary = page.pageRef?.dictionary,

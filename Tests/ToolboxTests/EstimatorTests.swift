@@ -431,7 +431,8 @@ final class EstimatorTests: XCTestCase {
         let estimator = CompressEstimator(analyser: FixedAnalyser(pages: 3), engine: RatioEngine(),
                                           timer: ManualTimer().timer)
         for (attached, bytes, expected) in [(Attached.toDocument, 600_000, 0), (.toPage, 600_000, 0),
-                                            (.nowhere, 600_000, 3), (.toDocument, 1000, 3)] {
+                                            (.nowhere, 600_000, 3), (.toDocument, 1000, 3),
+                                            (.missing, 600_000, 3)] {
             let analysis = await estimator.lastAnalysis(try pdf(attached: attached, bytes: bytes))
 
             XCTAssertEqual(analysis.contentType, .bornDigital)
@@ -636,13 +637,15 @@ final class EstimatorTests: XCTestCase {
             defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")))
     }
 
-    private enum Attached { case toDocument, toPage, nowhere }
+    /// `missing` is an attachment entry that points at a file that is not there.
+    private enum Attached { case toDocument, toPage, nowhere, missing }
 
     /// Three pages and a file of `bytes` stored in the same PDF.
     private func pdf(attached: Attached, bytes: Int) throws -> URL {
         var rng = Fixtures.RNG()
         let payload = Data((0..<bytes).map { _ in UInt8(rng.next() * 255) })
-        let names = attached == .toDocument ? "/Names << /EmbeddedFiles << /Names [ (a.bin) 7 0 R ] >> >>" : ""
+        let names = attached == .toDocument || attached == .missing
+            ? "/Names << /EmbeddedFiles << /Names [ (a.bin) 7 0 R ] >> >>" : ""
         let notes = attached == .toPage ? "/Annots [ 9 0 R ]" : ""
         let page = "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Contents 6 0 R /Resources << >>"
         return try Fixtures.rawPDF([
@@ -652,7 +655,7 @@ final class EstimatorTests: XCTestCase {
             Fixtures.rawObject(4, "\(page) \(notes) >>"),
             Fixtures.rawObject(5, "\(page) >>"),
             Fixtures.rawStream(6, body: Data("0.9 g 72 72 468 648 re f".utf8)),
-            Fixtures.rawObject(7, "<< /Type /Filespec /F (a.bin) /EF << /F 8 0 R >> >>"),
+            Fixtures.rawObject(7, "<< /Type /Filespec /F (a.bin) /EF << /F \(attached == .missing ? 99 : 8) 0 R >> >>"),
             Fixtures.rawStream(8, body: payload, extraKeys: "/Type /EmbeddedFile"),
             Fixtures.rawObject(9, "<< /Type /Annot /Subtype /FileAttachment /Rect [ 72 72 90 90 ] /FS 7 0 R >>"),
         ], root: 1, name: "attached.pdf")
