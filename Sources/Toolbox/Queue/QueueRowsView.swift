@@ -353,7 +353,7 @@ struct QueueRowsView: View {
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
         // Keyed on the identities and their order rather than on `model.jobs` itself: the queue
-        // mutates from a dozen places across the view model (add, remove, skip, clearFinished,
+        // mutates from a dozen places across the view model (add, remove, skip, clearList,
         // the run's own state writes), and animating in the view layer keeps every one of them
         // from having to remember a `withAnimation`. Progress writes don't change the id
         // list, so a running batch doesn't re-trigger this.

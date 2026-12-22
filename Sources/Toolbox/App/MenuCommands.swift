@@ -25,7 +25,7 @@ struct FileMenu: Equatable {
         canAdd = !sheetOpen
         canStart = !sheetOpen && model.canStart
         canCancel = !sheetOpen && model.isRunning
-        canClear = !sheetOpen && model.canClearFinished
+        canClear = !sheetOpen && model.canClearList
         canShowRecentBatches = !sheetOpen
         canClose = !isMinimised
     }
@@ -100,7 +100,7 @@ final class AppMenu: ObservableObject {
 
     func start() { run(\.canStart) { $0.compress() } }
     func cancel() { run(\.canCancel) { $0.cancel() } }
-    func clearList() { run(\.canClear) { $0.clearFinished() } }
+    func clearList() { run(\.canClear) { $0.clearList() } }
 
     func showRecentBatches() {
         run(\.canShowRecentBatches) { _ in

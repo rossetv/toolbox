@@ -154,7 +154,7 @@ final class ToolQueueTests: XCTestCase {
     /// MAJOR 2 — a progress tick is a separate, untracked `Task` and can land after the job
     /// already reached `.done` (exactly what `OCREngine.ocr`'s `progress(1.0)` immediately before
     /// return can do). It must not resurrect the job back to `.running`, or the job is stranded
-    /// forever: `removeCompleted()` only matches `.done`/`.failed`, so it could never be cleared.
+    /// forever: a running job cannot be removed.
     func testLateProgressReportCannotOverwriteDoneState() async {
         let queue = ToolQueue()
         queue.add(urls(1, "late-progress"))

@@ -338,7 +338,7 @@ final class QueueViewModel: ObservableObject {
     // MARK: batch progress + ETA (spec §6.8/§7)
 
     /// The Working/Finished header's aggregate figures. Persists after the batch ends until the
-    /// queue is cleared — `clearFinished()` resets it — because screen 06 reads `savedSoFarBytes`
+    /// queue is cleared — `clearList()` resets it — because screen 06 reads `savedSoFarBytes`
     /// as its "N MB lighter" headline, the same figure the Working header showed live.
     @Published private(set) var batchProgress: BatchProgress?
 
@@ -958,7 +958,7 @@ final class QueueViewModel: ObservableObject {
     /// re-runs on every queue tick, including ones this batch has nothing to do with, and letting
     /// the ETA's EMA walk on unchanged input would defeat its own monotonic-display guarantee.
     private func updateBatchProgress() {
-        // Empty only before the first batch ever ran, or once `clearFinished()` has emptied the
+        // Empty only before the first batch ever ran, or once `clearList()` has emptied the
         // queue of every row the last batch touched (`pruneStaleEstimateState`'s sweep) — either
         // way, nothing to show.
         guard !batchRowIDs.isEmpty, let start = batchStartTime else {
@@ -1414,9 +1414,6 @@ final class QueueViewModel: ObservableObject {
         !isRunning && switchesInFlight.isEmpty && !isUpdating() && !jobs.isEmpty
     }
 
-    /// The File menu's name for the same question.
-    var canClearFinished: Bool { canClearList }
-
     /// Accepted at any time, a live run included (spec §6.5's drag-during-run). The race the old
     /// `isRunning` guard closed is gone: names are reserved HERE, one row at a time on this actor,
     /// so a row that joins a live batch carries a reserved name exactly like every other row —
@@ -1668,9 +1665,6 @@ final class QueueViewModel: ObservableObject {
         queueChanged(queue.jobs)
     }
 
-    /// The File menu's name for the same action.
-    func clearFinished() { clearList() }
-
     private func isFinished(_ job: ToolJob) -> Bool {
         switch job.state {
         case .done, .failed: return true
@@ -1783,7 +1777,7 @@ final class QueueViewModel: ObservableObject {
         readPages = 0
         runCancelled = false
         // `batchRowIDs` — unlike `runIDs` — is deliberately NOT reset when this run ends, so
-        // `batchProgress` keeps describing it until `clearFinished()` clears the queue. The
+        // `batchProgress` keeps describing it until `clearList()` clears the queue. The
         // smoothing state resets fresh here: a new batch's rate has nothing to do with the last.
         batchRowIDs = Set(runIDs)
         batchStartTime = Date()
@@ -2867,7 +2861,7 @@ final class QueueViewModel: ObservableObject {
     }
 
     /// Drop estimate/analysing bookkeeping for jobs no longer in the queue (e.g. after
-    /// `clearFinished()`), so it never grows unbounded across a long session.
+    /// `clearList()`), so it never grows unbounded across a long session.
     private func pruneStaleEstimateState() {
         let liveIDs = Set(rawJobs.map(\.id))
         analyses = analyses.filter { liveIDs.contains($0.key) }
@@ -2906,13 +2900,13 @@ final class QueueViewModel: ObservableObject {
         pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
-        // `switchesInFlight` gates `compress()`/`canCompress`/`clearFinished()` (a416a19/0edc769):
+        // `switchesInFlight` gates `compress()`/`canCompress`/`clearList()` (a416a19/0edc769):
         // an id orphaned here — e.g. a row cleared mid-switch — would leave those refused for the
         // rest of the session even after the re-run's own tail has nothing left to clear it with.
         switchesInFlight = switchesInFlight.filter { liveIDs.contains($0) }
         rerunProgress = rerunProgress.filter { liveIDs.contains($0.key) }
         // Batch progress bookkeeping (spec §6.8): a row cleared or removed carries none of this
-        // with it, and `batchRowIDs` emptying out entirely is exactly how `clearFinished()` makes
+        // with it, and `batchRowIDs` emptying out entirely is exactly how `clearList()` makes
         // `batchProgress` go back to nil (`updateBatchProgress`'s own guard).
         legSpans = legSpans.filter { liveIDs.contains($0.key) }
         rowStartTimes = rowStartTimes.filter { liveIDs.contains($0.key) }
