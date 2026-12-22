@@ -58,10 +58,14 @@ struct QualityPopover: View {
             let analysis = model.analysis(for: job)
             return RowInput(overridePreset: model.overrides[job.id]?.preset,
                             estimates: analysis?.estimates,
-                            inputBytes: QueueByteFormat.size(of: job.url),
+                            inputBytes: fileSize(of: job.url),
                             isEstimating: analysis?.isFinal != true,
                             runsAt: Set(runsAt))
         }
+    }
+
+    private static func fileSize(of url: URL) -> Int? {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
     struct RowInput {
