@@ -243,8 +243,8 @@ struct OCREngine {
         var skipped = 0
         var ocrPages = 0
         var retainedRuns = 0
-        // One stalled page costs a minute and a thread; the document's other pages must not.
-        var secondReadingStalled = false
+        // A stalled page costs a minute and a thread, so a document gets two: one may only be slow.
+        var secondReadingsTimedOut = 0
 
         for i in 0..<count {
             try Task.checkCancellation()
@@ -264,8 +264,10 @@ struct OCREngine {
                 ocrPages += 1
                 var boxes = try await vision.recognise(image, options: options)
                 // Very small print can come back empty from a whole page and still be read in parts.
-                if boxes.isEmpty, !secondReadingStalled {
-                    (boxes, secondReadingStalled) = try await vision.recogniseInParts(image, options: options)
+                if boxes.isEmpty, secondReadingsTimedOut < 2 {
+                    let second = try await vision.recogniseInParts(image, options: options)
+                    boxes = second.runs
+                    if second.timedOut { secondReadingsTimedOut += 1 }
                 }
                 if !boxes.isEmpty {
                     retainedRuns = try Self.accumulate(runs: retainedRuns, adding: boxes.count)

@@ -17,9 +17,19 @@ final class VisionOCRTests: XCTestCase {
     func testVerySmallPrintThatGivesNothingWholeIsStillRead() async throws {
         let url = try Self.scanPDF([try Self.smallPrintScan()])
         defer { try? FileManager.default.removeItem(at: url) }
+        let real = VisionOCR().read
+        let wholeLines = OSAllocatedUnfairLock(initialState: [Int]())
+        // A generous limit: Vision's first use on a machine can take many seconds, and other tests
+        // hold the limit itself.
+        let engine = OCREngine(vision: VisionOCR(read: { image, options in
+            let lines = try real(image, options)
+            if image.width >= 2000 { wholeLines.withLock { $0.append(lines.count) } }
+            return lines
+        }, secondReadingLimit: 600))
 
-        let recognised = try await OCREngine().recognise(url, options: OCROptions()) { _ in }
+        let recognised = try await engine.recognise(url, options: OCROptions()) { _ in }
 
+        XCTAssertEqual(wholeLines.withLock { $0 }, [0], "the page must give nothing whole")
         let text = recognised.pageText.values.joined().map(\.text).joined(separator: " ").lowercased()
         let found = Self.vocabulary.filter { text.contains($0) }
         XCTAssertGreaterThan(found.count, Self.vocabulary.count / 2, "read: \(text.prefix(200))")
@@ -107,11 +117,11 @@ final class VisionOCRTests: XCTestCase {
         XCTAssertEqual(reading.runs.map(\.text), ["early"])
     }
 
-    func testOneStalledPageEndsSecondReadingsForTheDocument() async throws {
-        let url = try Self.scanPDF([CGImage](repeating: try Self.bitmap().image(), count: 3))
+    func testTwoStalledPagesEndSecondReadingsForTheDocument() async throws {
+        let url = try Self.scanPDF([CGImage](repeating: try Self.bitmap().image(), count: 4))
         defer { try? FileManager.default.removeItem(at: url) }
         let gate = DispatchSemaphore(value: 0)
-        defer { for _ in 0..<3 { gate.signal() } }
+        defer { for _ in 0..<4 { gate.signal() } }
         let parts = OSAllocatedUnfairLock(initialState: 0)
         let engine = OCREngine(vision: VisionOCR(read: { image, _ in
             // A part is narrower than the 2,480 pixels a page is rendered at.
@@ -124,7 +134,8 @@ final class VisionOCRTests: XCTestCase {
 
         _ = try await engine.recognise(url, options: OCROptions()) { _ in }
 
-        XCTAssertEqual(parts.withLock { $0 }, 1)
+        // Two, not one: a page may only be slow.
+        XCTAssertEqual(parts.withLock { $0 }, 2)
     }
 
     func testTheLimitFiresThoughEveryPooledThreadIsBlocked() async throws {
@@ -212,12 +223,14 @@ final class VisionOCRTests: XCTestCase {
         return context
     }
 
-    /// Fills an A4 page with words in 4 pt, calling `draw` with each word and its place in points.
-    private static func layOut(in context: CGContext, draw: (CTLine, CGFloat, CGPoint) -> Void) {
+    /// Fills an A4 page, from the top down to `bottom` and across to `right`, with words in 4 pt,
+    /// calling `draw` with each word and its place in points.
+    private static func layOut(in context: CGContext, bottom: CGFloat = 36, right: CGFloat = 559,
+                               draw: (CTLine, CGFloat, CGPoint) -> Void) {
         context.scaleBy(x: 200.0 / 72, y: 200.0 / 72)
         let font = CTFontCreateWithName("Helvetica" as CFString, 4, nil)
         var next = 0
-        for y in stride(from: CGFloat(802), to: 36, by: -4.6) {
+        for y in stride(from: CGFloat(802), to: bottom, by: -4.6) {
             var x: CGFloat = 36
             while true {
                 let word = vocabulary[(next * 7 + next / 12) % vocabulary.count]
@@ -225,7 +238,7 @@ final class VisionOCRTests: XCTestCase {
                     NSAttributedString.Key(kCTFontAttributeName as String): font])
                 let line = CTLineCreateWithAttributedString(attributed)
                 let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                if x + width > 559 { break }
+                if x + width > right { break }
                 draw(line, width, CGPoint(x: x, y: y))
                 x += width + 1.1
                 next += 1
@@ -233,10 +246,10 @@ final class VisionOCRTests: XCTestCase {
         }
     }
 
-    /// A grainy black-and-white scan of 4 pt print.
+    /// A grainy black-and-white scan with a block of 4 pt print at its top left.
     private static func smallPrintScan() throws -> CGImage {
         let context = try bitmap()
-        layOut(in: context) { line, _, point in
+        layOut(in: context, bottom: 700, right: 290) { line, _, point in
             context.textPosition = point
             CTLineDraw(line, context)
         }
