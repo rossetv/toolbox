@@ -1280,7 +1280,8 @@ final class QueueViewModel: ObservableObject {
             if case .done = job.state { analyses[id] = nil }
             scheduleEstimate(for: job)
         } else {
-            priceTheChosenQuality(of: queue.jobs.filter { $0.id == id })
+            // A finished file's figures wait until they are asked for.
+            priceTheChosenQuality(of: queue.jobs.filter { $0.id == id && !isDone($0) })
         }
         publishJobs()
     }

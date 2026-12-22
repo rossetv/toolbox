@@ -673,6 +673,22 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
+    func testAFinishedFileGivenItsOwnQualityIsNotPricedUnasked() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+
+        let last = try XCTUnwrap(model.jobs.last).id
+        model.setOverride(RowOverride(preset: .smallestSize), for: last)
+
+        XCTAssertFalse(model.isPricing(last))
+    }
+
+    @MainActor
     func testPricingOfFinishedFilesThatIsStoppedKeepsItsFiguresAndIsDoneWhenAskedAgain() async throws {
         let samples = SampleEngine()
         let model = try queue(engine: samples, run: runEngine())
