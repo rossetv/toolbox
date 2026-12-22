@@ -109,6 +109,22 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
+    /// Nothing could tell whether it is right, and locking with it would shut the person out.
+    func testAPasswordNobodyAskedForIsNotTaken() throws {
+        for file in [try Fixtures.bornDigitalPDF(pages: 1), try LockedFixtures.pdf(user: nil, allowed: [])] {
+            XCTAssertThrowsError(try LockedPDF(opening: file, password: "madeup-typo")) {
+                XCTAssertEqual($0 as? LockedPDF.Failure, .needsNoPassword)
+            }
+        }
+    }
+
+    func testNoPasswordIsNotTakenForOne() throws {
+        let file = try Fixtures.bornDigitalPDF(pages: 1)
+        XCTAssertThrowsError(try LockedPDF(opening: file, password: "")) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .wrongPassword)
+        }
+    }
+
     /// PDFKit refuses it although it is right, so "wrong password" would be untrue.
     func testAPasswordOutsideASCIIIsNotCalledWrong() throws {
         for unusable in ["madeup-pässwörd", "κωδικός", "madeup🔑"] {

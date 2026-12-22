@@ -70,6 +70,8 @@ struct LockedPDF {
         case unreadable
         case needsPassword
         case wrongPassword
+        /// A password was given for a file that opens without one, so nothing says it is right.
+        case needsNoPassword
         /// PDFKit refuses some correct passwords outside ASCII, and writes a file that opens for
         /// anyone when asked to lock with one.
         case unusablePassword
@@ -85,6 +87,8 @@ struct LockedPDF {
                 return "Needs a password to open."
             case .wrongPassword:
                 return "That password didn't open this file. Try again."
+            case .needsNoPassword:
+                return "This file opens without a password."
             case .unusablePassword:
                 return "Toolbox can't use a password with accents or letters from other alphabets. "
                     + "This file hasn't been changed."
@@ -117,7 +121,7 @@ struct LockedPDF {
         }
         self.password = password
         document = try Self.open(url, password: password)
-        isProtected = password != nil || document.isEncrypted
+        isProtected = document.isEncrypted
         // The owner password lifts the limits, and the result opens with that password alone.
         if !document.isEncrypted || document.permissionsStatus == .owner {
             allowed = Self.everything
@@ -239,7 +243,10 @@ struct LockedPDF {
     private static func open(_ url: URL, password: String?) throws -> PDFDocument {
         func unlocked(_ document: PDFDocument?) throws -> PDFDocument {
             guard let document else { throw Failure.unreadable }
-            guard document.isLocked else { return document }
+            guard document.isLocked else {
+                guard password == nil else { throw Failure.needsNoPassword }
+                return document
+            }
             guard let password else { throw Failure.needsPassword }
             guard document.unlock(withPassword: password), !document.isLocked else {
                 throw Failure.wrongPassword
