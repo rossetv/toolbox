@@ -423,8 +423,12 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
     }
 
-    func testAnAnswerGivenDuringARedoStillCorrectsTheSaving() async throws {
-        let env = try HeavyEnv()
+    func testAnAnswerGivenWhileAStoppedReadIsFinishedStillCorrectsTheSaving() async throws {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [:], geometry: [:], pagesRecognised: 0, pagesSkipped: 0, pageCount: 1))
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        let env = try HeavyEnv(ocrEngine: ocr)
         env.stub.script = { _, _ in
             .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 3_000,
                                       compress: .compressed(before: 9_000, after: 3_000),
@@ -433,15 +437,14 @@ final class HistoryStoreTests: XCTestCase {
                                                                 searchable: false)),
                   shippedBytes: 3_000, runnerUpBytes: 4_000)
         }
-        env.model.preset = .balanced
+        env.model.ocrOn = true
         try await add([env.input], to: env.model)
         try await run(env.model)
         let id = env.model.jobs[0].id
         let gate = Gate()
-        env.stub.gate = gate
-        env.model.preset = .smallestSize
+        ocr.gate = gate
         env.model.compress()
-        try await waitUntil(timeout: 10) { env.stub.callCount == 2 }
+        try await waitUntil(timeout: 10) { ocr.recogniseCallCount == 2 }
 
         let answer = Task { await env.model.resolveConsent(id, keepRebuilt: true) }
         try await waitUntil(timeout: 10) { env.model.pendingConsents.isEmpty }
