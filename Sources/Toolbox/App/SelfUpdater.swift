@@ -58,6 +58,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         /// Final for this run — a second try could only lose track of it.
         case restoreFailed(message: String, savedCopy: URL)
         case relaunching
+        /// The new version is in place, but the quit that would start it was refused.
+        case installed
 
         /// Whether the update is busy — the OTHER direction of spec §6.10's mutual exclusion
         /// (the queue's `canStart`'s `isUpdating` term). Every other phase rests, and a batch may
@@ -66,7 +68,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             switch self {
             case .downloading, .verifying, .installing, .relaunching: return true
             case .idle, .blockedByRun, .readyToRestart, .degradedToReleasePage, .failed,
-                 .restoreFailed: return false
+                 .restoreFailed, .installed: return false
             }
         }
     }
@@ -99,7 +101,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private let sessionConfiguration: URLSessionConfiguration
     private let bundleURL: URL
     private let allowedApplicationsRoots: [URL]
-    private let relaunch: @Sendable (URL) -> Void
+    private let relaunch: Relaunch
     /// Set by `QuitGuard`: whether a quit or logout is being held until the swap ends.
     var quitIsWaiting: () -> Bool = { false }
     private let rename: @Sendable (URL, URL) throws -> Void
@@ -107,6 +109,13 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private let defaults: UserDefaults
     private var run: Task<Void, Never>?
     private var prepared: Prepared?
+    private var installedApp: URL?
+    private var swapGate: SwapGate?
+    private var terminationObserver: NSObjectProtocol?
+
+    /// True from just before the first rename until the new app is in place or the old one is
+    /// back: the one stretch a quit must wait out.
+    var isSwapping: Bool { swapGate?.isSwapping ?? false }
 
     /// Where the checked download waits, while one does.
     var preparedDownload: URL? { prepared?.dmg }
@@ -119,13 +128,14 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     ///   - allowedApplicationsRoots: destinations `installDestination` accepts as the swap
     ///     target (spec §6.10: `/Applications` or `~/Applications`). Overridable only for tests
     ///     — production always uses `SelfUpdater.defaultApplicationsRoots()`.
-    ///   - relaunch: launches the installed bundle and quits this instance. Injectable because
-    ///     the real one terminates the process — a test host cannot survive it.
+    ///   - relaunch: launches the installed bundle and quits this instance, calling `refused`
+    ///     if the app stays open. Injectable because the real one terminates the process — a
+    ///     test host cannot survive it.
     init(isBusy: @escaping () -> Bool,
          sessionConfiguration: URLSessionConfiguration = .ephemeral,
          bundleURL: URL = Bundle.main.bundleURL,
          allowedApplicationsRoots: [URL] = SelfUpdater.defaultApplicationsRoots(),
-         relaunch: @escaping @Sendable (URL) -> Void = { SelfUpdater.relaunchAndTerminate($0) },
+         relaunch: @escaping Relaunch = { SelfUpdater.relaunchAndTerminate($0, refused: $1) },
          rename: @escaping @Sendable (URL, URL) throws -> Void = { try SelfUpdater.moveItem($0, $1) },
          systemVersion: String = SelfUpdater.currentSystemVersion(),
          defaults: UserDefaults = .standard) {
@@ -138,12 +148,19 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         self.systemVersion = systemVersion
         self.defaults = defaults
         super.init()
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.abandonInstall() }
+        }
         let savedCopy = defaults.string(forKey: Self.savedCopyKey)
         launchSweep = Task.detached(priority: .utility) {
             Self.sweepLeftoverCopies(bundleURL: bundleURL, allowedRoots: allowedApplicationsRoots,
                                      savedCopy: savedCopy)
         }
     }
+
+    typealias Relaunch = @Sendable (URL, _ refused: @escaping @MainActor () -> Void) -> Void
 
     // MARK: - The flow
 
@@ -154,7 +171,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         // second press in the same turn would otherwise run a second download.
         guard run == nil else { return }
         switch phase {
-        case .readyToRestart, .installing, .relaunching, .restoreFailed: return
+        case .readyToRestart, .installing, .relaunching, .restoreFailed, .installed: return
         case .idle, .blockedByRun, .downloading, .verifying, .degradedToReleasePage, .failed: break
         }
 
@@ -189,7 +206,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             prepared = nil
             phase = .idle
         case .idle, .blockedByRun, .installing, .relaunching, .degradedToReleasePage, .failed,
-             .restoreFailed:
+             .restoreFailed, .installed:
             break
         }
     }
@@ -201,7 +218,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         switch phase {
         case .blockedByRun, .degradedToReleasePage, .failed: phase = .idle
         case .idle, .downloading, .verifying, .readyToRestart, .installing, .restoreFailed,
-             .relaunching: break
+             .relaunching, .installed: break
         }
     }
 
@@ -210,13 +227,16 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         if phase == .blockedByRun { phase = .idle }
     }
 
-    /// Swaps the checked download in and relaunches, unless a quit is waiting. Only from `.readyToRestart`, and not while
-    /// a batch runs.
+    /// Swaps the checked download in and relaunches, unless a quit is waiting. From
+    /// `.installed` it only relaunches. Never while a batch runs.
     func restartToUpdate() async {
+        if phase == .installed, let installedApp, !isBusy() { return startNewVersion(installedApp) }
         guard case .readyToRestart = phase, let prepared, !isBusy() else { return }
+        let gate = SwapGate()
+        swapGate = gate
+        gate.work.enter()   // before the phase: a quit from here on waits for the clean-up
         phase = .installing   // before any await, so a second press finds nothing to do
         self.prepared = nil
-        defer { try? FileManager.default.removeItem(at: prepared.workdir) }
 
         let bundle = bundleURL
         let roots = allowedApplicationsRoots
@@ -224,20 +244,46 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         let systemVersion = systemVersion
         do {
             let installed = try await Task.detached(priority: .userInitiated) {
+                defer {
+                    try? FileManager.default.removeItem(at: prepared.workdir)
+                    gate.work.leave()
+                }
                 // Checked again: the file has sat on disk since, for as long as the person liked.
                 guard try Self.sha256(of: prepared.dmg) == prepared.checksum else {
                     throw InstallFailure.failed(message: Self.mismatchMessage, canRetry: false)
                 }
                 return try Self.install(dmg: prepared.dmg, expectedVersion: prepared.version,
                                         bundleURL: bundle, allowedApplicationsRoots: roots,
-                                        systemVersion: systemVersion, rename: rename)
+                                        systemVersion: systemVersion, gate: gate, rename: rename)
             }.value
-            phase = .relaunching
+            installedApp = installed
             // A held quit goes ahead by itself, and relaunching would undo it.
-            if !quitIsWaiting() { relaunch(installed) }
+            if quitIsWaiting() || gate.isAbandoned {
+                phase = .relaunching
+            } else {
+                startNewVersion(installed)
+            }
+        } catch is SwapGate.Abandoned {
+            phase = .idle
         } catch {
             show(error)
+            // Only now: after a failed restore, a waiting quit must first see where the app went.
+            gate.settle()
         }
+    }
+
+    /// For a quit: stops an install that has not reached its renames and waits for it to tidy
+    /// up. Renames already under way are finished first.
+    func abandonInstall() {
+        guard let swapGate else { return }
+        swapGate.abandon()
+        // Bounded, so a stuck tool cannot hold the quit; what it leaves is swept later.
+        _ = swapGate.work.wait(timeout: .now() + 5)
+    }
+
+    private func startNewVersion(_ app: URL) {
+        phase = .relaunching
+        relaunch(app) { [weak self] in self?.phase = .installed }
     }
 
     private func fetch(_ dmgURL: URL, version: String) async {
@@ -549,6 +595,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         bundleURL: URL,
         allowedApplicationsRoots: [URL] = SelfUpdater.defaultApplicationsRoots(),
         systemVersion: String = SelfUpdater.currentSystemVersion(),
+        gate: SwapGate = SwapGate(),
         clearQuarantine: @Sendable (URL) throws -> Void = { try SelfUpdater.clearQuarantineIfNeeded($0) },
         rename: @Sendable (URL, URL) throws -> Void = { try SelfUpdater.moveItem($0, $1) }
     ) throws -> URL {
@@ -558,6 +605,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 throw InstallFailure.degrade(reason: reason)
             }
             let destination = bundleURL.deletingLastPathComponent()
+            try gate.checkNotAbandoned()
 
             // Staged on the destination volume, so the swap below is a same-volume rename.
             let staged = destination.appendingPathComponent(".Toolbox-\(UUID().uuidString).staged.app")
@@ -600,7 +648,14 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                     canRetry: false)
             }
 
-            try asideSwap(installed: bundleURL, staged: staged, rename: rename)
+            do {
+                try gate.swap { settled in
+                    try asideSwap(installed: bundleURL, staged: staged, rename: rename, settled: settled)
+                }
+            } catch let abandoned as SwapGate.Abandoned {
+                try? FileManager.default.removeItem(at: staged)
+                throw abandoned
+            }
             return bundleURL
         }
     }
@@ -610,7 +665,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     nonisolated static func asideSwap(
         installed: URL,
         staged: URL,
-        rename: @Sendable (URL, URL) throws -> Void = { try SelfUpdater.moveItem($0, $1) }
+        rename: @Sendable (URL, URL) throws -> Void = { try SelfUpdater.moveItem($0, $1) },
+        settled: () -> Void = {}
     ) throws {
         let folder = installed.deletingLastPathComponent()
         let aside = folder.appendingPathComponent(".Toolbox-\(UUID().uuidString).aside.app")
@@ -645,6 +701,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 message: "Toolbox couldn't install the update. The version you had is still in place. Try again.",
                 canRetry: true)
         }
+        settled()
         try? FileManager.default.removeItem(at: aside)
     }
 
@@ -687,10 +744,23 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     /// Launch a detached helper that waits for this process to exit and then opens the new
     /// bundle, then quit. `open`-then-terminate on its own is the classic no-op: it activates
     /// the still-running instance and then quits it.
-    nonisolated static func relaunchAndTerminate(_ bundle: URL) {
-        try? SystemTool.launchDetached("/bin/sh", relaunchArguments(
+    ///
+    /// `quit` only returns when the quit was refused. The helper is ended then, or a later,
+    /// ordinary quit would reopen the app.
+    @discardableResult
+    nonisolated static func relaunchAndTerminate(
+        _ bundle: URL,
+        quit: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
+        refused: @escaping @MainActor () -> Void
+    ) -> Process? {
+        let helper = try? SystemTool.launchDetached("/bin/sh", relaunchArguments(
             pid: ProcessInfo.processInfo.processIdentifier, bundle: bundle))
-        Task { @MainActor in NSApp.terminate(nil) }
+        Task { @MainActor in
+            quit()
+            helper?.terminate()
+            refused()
+        }
+        return helper
     }
 
     /// `/bin/sh` argv for the relaunch helper: wait for `pid` to disappear, then open `bundle`.
@@ -808,6 +878,49 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     }
 }
 
+/// Lets a quit stop an install before its first rename, and never between the two.
+final class SwapGate: @unchecked Sendable {
+    struct Abandoned: Error {}
+
+    /// Entered for as long as the install and its clean-up run.
+    let work = DispatchGroup()
+    private let renames = NSLock()
+    private let flags = NSLock()
+    private var abandoned = false
+    private var swapping = false
+
+    var isSwapping: Bool { flags.withLock { swapping } }
+    var isAbandoned: Bool { flags.withLock { abandoned } }
+
+    /// Waits for renames already under way; no others can start afterwards.
+    func abandon() {
+        renames.withLock { flags.withLock { abandoned = true } }
+    }
+
+    func checkNotAbandoned() throws {
+        if isAbandoned { throw Abandoned() }
+    }
+
+    /// Runs the renames. `body` calls `settled` once an app is in place; a failed restore
+    /// leaves the gate swapping until `settle()`.
+    func swap(_ body: (_ settled: () -> Void) throws -> Void) throws {
+        renames.lock()
+        defer { renames.unlock() }
+        try checkNotAbandoned()
+        flags.withLock { swapping = true }
+        do {
+            try body { settle() }
+        } catch {
+            if case SelfUpdater.InstallFailure.restoreFailed = error {} else { settle() }
+            throw error
+        }
+    }
+
+    func settle() {
+        flags.withLock { swapping = false }
+    }
+}
+
 /// The updater's one and only `Process` construction site. CODE_GUIDELINES §2.1 ("Ghostscript
 /// runs only through GhostscriptRunner… No other code constructs a Process") predates the
 /// self-updater (human decision D1, spec §6.10); these are non-gs system tools
@@ -851,8 +964,9 @@ internal enum SystemTool {
     /// Launches `tool` and returns immediately, without waiting for it to exit. Used only for
     /// the relaunch helper, which must outlive this process — `waitUntilExit()` there would
     /// deadlock against the very process it is waiting to relaunch.
-    static func launchDetached(_ tool: String, _ arguments: [String]) throws {
-        _ = try launch(tool, arguments, captureOutput: false)
+    @discardableResult
+    static func launchDetached(_ tool: String, _ arguments: [String]) throws -> Process {
+        try launch(tool, arguments, captureOutput: false).process
     }
 
     private static func launch(_ tool: String, _ arguments: [String], captureOutput: Bool,

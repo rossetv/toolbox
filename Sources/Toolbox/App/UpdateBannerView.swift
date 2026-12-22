@@ -110,6 +110,11 @@ struct UpdateBannerView: View {
             return running("Installing…", isIndeterminate: true, canCancel: false)
         case .relaunching:
             return running("Restarting…", isIndeterminate: true, canCancel: false)
+        case .installed:
+            let message = isBusy ? "You can restart when this batch finishes."
+                : hasList ? "Restarting clears your list." : "Restart Toolbox to start using it."
+            return Content(headline: "Version \(version) is installed", message: message,
+                           button: .restart, isButtonEnabled: !isBusy, close: .hideForNow)
         case .readyToRestart:
             let message = isBusy ? "You can restart to update when this batch finishes."
                 : hasList ? "Restarting clears your list." : nil

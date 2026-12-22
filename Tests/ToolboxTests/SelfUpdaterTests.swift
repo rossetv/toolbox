@@ -321,7 +321,7 @@ final class SelfUpdaterTests: XCTestCase {
                     sessionConfiguration: fixtureSessionConfiguration(),
                     bundleURL: bundle,
                     allowedApplicationsRoots: allowedApplicationsRoots ?? [bundle.deletingLastPathComponent()],
-                    relaunch: { relaunches.record($0) },
+                    relaunch: { url, _ in relaunches.record(url) },
                     rename: rename,
                     systemVersion: systemVersion,
                     defaults: try makeStore())
@@ -1176,7 +1176,9 @@ final class SelfUpdaterTests: XCTestCase {
         let relaunches = RelaunchLog()
         let guardian = QuitGuard()
         var reply: Bool?
-        guardian.finishQuit = { reply = $0 }
+        var relaunchedFirst = false
+        // The real reply ends the process, so only a relaunch before it can happen.
+        guardian.finishQuit = { reply = $0; relaunchedFirst = !relaunches.recorded.isEmpty }
         let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
             DispatchQueue.main.sync { MainActor.assumeIsolated { _ = guardian.shouldTerminate() } }
             try SelfUpdater.moveItem(from, to)
@@ -1189,7 +1191,88 @@ final class SelfUpdaterTests: XCTestCase {
 
         XCTAssertEqual(reply, true)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
-        XCTAssertEqual(relaunches.recorded, [], "the person asked to quit, so nothing opens the app again")
+        XCTAssertFalse(relaunchedFirst, "the person asked to quit, so nothing opens the app again")
+    }
+
+    @MainActor
+    func testSwappingIsReportedForExactlyTheRenames() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let box = UpdaterBox()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog(), rename: { from, to in
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated { box.swapping.append(box.updater?.isSwapping ?? false) }
+            }
+            try SelfUpdater.moveItem(from, to)
+        })
+        box.updater = updater
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let observation = updater.$phase.sink { phase in
+            if phase == .installing { MainActor.assumeIsolated { box.swapping.append(updater.isSwapping) } }
+        }
+        defer { observation.cancel() }
+
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(box.swapping, [false, true, true])
+        XCTAssertFalse(updater.isSwapping)
+    }
+
+    @MainActor
+    func testAQuitBeforeTheFirstRenameAbandonsTheInstallAndCleansUp() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let download = try XCTUnwrap(updater.preparedDownload)
+        let restart = Task { await updater.restartToUpdate() }
+        while updater.phase != .installing { await Task.yield() }
+
+        updater.abandonInstall()
+
+        // Read before the restart finishes: a quit ends the process right here.
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+        await restart.value
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertTrue(relaunches.recorded.isEmpty)
+    }
+
+    @MainActor
+    func testARefusedRelaunchOffersRestartAgainWithoutInstallingTwice() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = SelfUpdater(isBusy: { false }, sessionConfiguration: fixtureSessionConfiguration(),
+                                  bundleURL: bundle,
+                                  allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+                                  relaunch: { url, refused in
+                                      relaunches.record(url)
+                                      MainActor.assumeIsolated { refused() }
+                                  },
+                                  systemVersion: "15.0.0", defaults: try makeStore())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        await updater.restartToUpdate()
+        XCTAssertEqual(updater.phase, .installed)
+        await updater.restartToUpdate()
+
+        XCTAssertEqual(relaunches.recorded, [bundle, bundle])
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
+    }
+
+    @MainActor
+    func testARefusedQuitEndsTheWaitingHelper() async throws {
+        let refused = expectation(description: "the refusal is reported")
+        let helper = SelfUpdater.relaunchAndTerminate(
+            URL(fileURLWithPath: "/nonexistent/Toolbox.app"), quit: {}, refused: { refused.fulfill() })
+        await fulfillment(of: [refused], timeout: 5)
+
+        let process = try XCTUnwrap(helper)
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationReason, .uncaughtSignal)
     }
 
     @MainActor
@@ -1429,6 +1512,7 @@ final class FixtureHTTPSProtocol: URLProtocol {
 final class UpdaterBox: @unchecked Sendable {
     weak var updater: SelfUpdater?
     var phasesAfterCancel: [SelfUpdater.Phase] = []
+    var swapping: [Bool] = []
 }
 
 /// Records the relaunch the real updater would perform (which terminates the process).

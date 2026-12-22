@@ -28,6 +28,7 @@ final class UpdateBannerTests: XCTestCase {
             (.readyToRestart, .restart, .cancel),
             (.installing, nil, .none),
             (.relaunching, nil, .none),
+            (.installed, .restart, .hideForNow),
             (.degradedToReleasePage(reason: "r"), .downloadPage, .hideForNow),
             (.failed(message: "m", canRetry: true), .tryAgain, .hideForNow),
             (.failed(message: "m", canRetry: false), .downloadPage, .hideForNow),
