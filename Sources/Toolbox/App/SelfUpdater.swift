@@ -92,7 +92,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private nonisolated static let mismatchMessage = "The download was damaged or changed, so "
         + "Toolbox didn't install it. Download it from the release page instead."
     private nonisolated static let brokenReleaseMessage = "This release wasn't built properly, so "
-        + "Toolbox didn't install it. The version you have is unchanged."
+        + "Toolbox didn't install it. The version you have is unchanged. Check again later."
     private nonisolated static let savedCopyKey = "updateSavedCopyPath"
 
     @Published private(set) var phase: Phase = .idle

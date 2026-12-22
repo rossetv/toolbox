@@ -52,7 +52,7 @@ struct UpdateBannerView: View {
     }
 
     enum Action: Equatable {
-        case update, tryAgain, restart, downloadPage
+        case update, tryAgain, restart, restartInstalled, downloadPage
         case showSavedCopy(URL)
 
         var title: String {
@@ -60,6 +60,7 @@ struct UpdateBannerView: View {
             case .update: return "Update"
             case .tryAgain: return "Try Again"
             case .restart: return "Restart to update"
+            case .restartInstalled: return "Restart"
             case .downloadPage: return "Download…"
             case .showSavedCopy: return "Show in Finder"
             }
@@ -119,7 +120,7 @@ struct UpdateBannerView: View {
             let message = isBusy ? "You can restart when this batch finishes."
                 : hasList ? "Restarting clears your list." : "Restart Toolbox to start using it."
             return Content(headline: "Version \(version) is installed", message: message,
-                           button: .restart, isButtonEnabled: !isBusy, close: .hideForNow)
+                           button: .restartInstalled, isButtonEnabled: !isBusy, close: .hideForNow)
         case .readyToRestart:
             let message = isBusy ? "You can restart to update when this batch finishes."
                 : hasList ? "Restarting clears your list." : nil
@@ -242,7 +243,7 @@ struct UpdateBannerView: View {
     private func perform(_ action: Action) {
         switch action {
         case .update, .tryAgain: Task { await updater.update(release: release) }
-        case .restart: Task { await updater.restartToUpdate() }
+        case .restart, .restartInstalled: Task { await updater.restartToUpdate() }
         case .downloadPage: NSWorkspace.shared.open(release.pageURL)
         case .showSavedCopy(let url): NSWorkspace.shared.activateFileViewerSelecting([url])
         }
