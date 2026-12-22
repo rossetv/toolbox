@@ -1662,8 +1662,13 @@ final class QueueViewModel: ObservableObject {
         let entering = queue.jobs.filter { enteringRunIDs.contains($0.id) }
         runWeights = Dictionary(uniqueKeysWithValues: entering.map { ($0.id, weight(of: $0)) })
         isRunning = true
+        // From the start, or a row would read as given up on until the other work is done.
+        for id in unread {
+            recompressProgress[id] = 0
+            legSpans[id] = LegSpan(leg: .waitingToRead, start: 0, width: 1, began: Date())
+        }
         // Now, or the last run's full bar shows until the first row reports.
-        updateBatchProgress()
+        publishJobs()
         Task {
             // Phase 1 — the queued rows, through the shared queue: one pass per file, both legs.
             let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = {
@@ -1711,6 +1716,11 @@ final class QueueViewModel: ObservableObject {
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
             recordBatchHistory(skipped: runSkipped.count)
+            // A cancel before the read phase leaves its rows still waiting.
+            if runCancelled {
+                for id in unread { recompressProgress[id] = nil }
+                publishJobs()
+            }
             heldNames = []
             lockedRun = nil
             runIDs = []
@@ -2199,11 +2209,6 @@ final class QueueViewModel: ObservableObject {
     /// The rows whose read was cancelled: the OCR leg alone, onto the files they already delivered.
     private func runReadPhase(_ ids: [ToolJob.ID]) async {
         guard !runCancelled, !ids.isEmpty else { return }
-        for id in ids {
-            recompressProgress[id] = 0
-            legSpans[id] = LegSpan(leg: .waitingToRead, start: 0, width: 1, began: Date())
-        }
-        publishJobs()
         let task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
                 for id in ids { group.addTask { await self?.readText(id) } }

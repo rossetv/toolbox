@@ -1784,6 +1784,24 @@ final class QueuePassTests: XCTestCase {
         return (env, ocr)
     }
 
+    func testARowStartTakesOnSaysItIsWaitingToRead() async throws {
+        let (env, _) = try await unreadRow()
+        let model = env.model
+        let unread = try XCTUnwrap(model.jobs.first).id
+        _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
+        let gate = Gate()
+        env.stub.gate = gate
+
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+        XCTAssertEqual(model.legLabel(for: unread), "Waiting to read")
+
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertNotNil(outcome(model, unread), "back to a finished row after a cancel")
+    }
+
     func testAGoodResumedReadDoesNotMakeItsRunPartial() async throws {
         let (env, _) = try await unreadRow()
         _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
