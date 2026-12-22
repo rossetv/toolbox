@@ -340,9 +340,10 @@ polish of §11 added, each with its home:
 - the header swaps what it says in one frame, so old and new words never overlap, while its
   height glides on `standard`; a result's mark pops from scale 0.4 on `checkPop`
   (`QueueHeaderView`);
-- rows travel to their groups on `standard` when a run ends; with Reduce Motion, or where
-  the list has to jump to its top, the old list fades out over 0.25s on top of the new
-  (`QueueRowsView`);
+- rows travel to their groups on `standard` when a run ends; where the list has to jump to
+  its top, the old list fades out over 0.25s on top of the new. With Reduce Motion the list
+  changes at once as a run starts or ends, and fades when rows change places otherwise. A
+  list at its top stays there as group names come or go (`QueueRowsView`);
 - the empty↔queue screen swap cross-fades ±10pt (+10 for the empty side, −10 for the
   queue) (`QueueView`);
 - a queue row lands from +26pt and leaves on `rowPoof` (`QueueRowsView`);
@@ -482,9 +483,10 @@ semibold `text`). "Clear" empties the whole list, on a ready list too; no file i
 
 A scan's question, or a change the person asked for that failed, turns a green check into
 amber "!". The detail line is made of what applies: "{before} → {after}", "{n} made
-searchable", "{n} already small enough", "{n} has a note", "{n} not searchable yet",
-"took {time}"; after a stop, "{saved} lighter so far" and "the other {n} haven't been
-touched". Stopped with nothing finished is the ready header again, with "Stopped. Nothing
+searchable", "{n} already small enough", "{n} has a note", "took {time}"; after a stop, "{saved}
+lighter so far" and "the other {n} haven't been touched". A run stopped with only reading
+left has the grey pause and "Stopped before the text of {n} files was read". Stopped with
+nothing finished is the ready header again, with "Stopped. Nothing
 was changed."
 
 **Groups**, in this order, named only when there are two or more, the name pinned while its
