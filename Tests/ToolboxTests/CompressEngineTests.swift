@@ -749,6 +749,24 @@ extension CompressEngineTests {
         _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
     }
 
+    /// Ghostscript ends an attachment stored without a filter at the first "endstream" inside it.
+    func testAnAttachedFileCutShortIsNotDelivered() async throws {
+        let contents = "head\nendstream\n" + String(repeating: "tail of the file\n", count: 20_000)
+        let input = try Fixtures.attaching(contents, to: Fixtures.greyscaleBilevelScanPDF())
+        try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+    }
+
+    func testAnAttachedFileGhostscriptKeepsWholeIsDelivered() async throws {
+        let contents = String(repeating: "a line of the attached file\n", count: 20_000)
+        let input = try Fixtures.attaching(contents, to: Fixtures.greyscaleBilevelScanPDF())
+        let output = input.deletingLastPathComponent().appendingPathComponent("whole-out.pdf")
+
+        let outcome = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
+
+        guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+        XCTAssertEqual(Fixtures.attachedText(in: output), contents)
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)

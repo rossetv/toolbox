@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import CoreGraphics
+import CryptoKit
 import Foundation
 import PDFKit
 
@@ -74,12 +75,48 @@ extension PDFDocument {
 
     /// How many files are attached to the document as a whole (not through an annotation on a page).
     var attachedFileCount: Int {
+        fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
+    }
+
+    /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
+    /// document byte for byte. Ghostscript can cut one short and still report success.
+    func keepsAttachedFiles(of source: PDFDocument) -> Bool {
+        guard attachedFileCount >= source.attachedFileCount else { return false }
+        let expected = source.attachedFileDigests
+        return expected.isEmpty || expected.isSubset(of: attachedFileDigests)
+    }
+
+    /// One digest for each different attached file, read one at a time as they can be large.
+    private var attachedFileDigests: Set<Data> {
+        var digests: Set<Data> = []
+        var seen: Set<CGPDFStreamRef> = []
+        for stream in (fileSpecifications + noteSpecifications).flatMap(Self.fileStreams)
+        where seen.insert(stream).inserted {
+            autoreleasepool {
+                var format = CGPDFDataFormat.raw
+                if let data = CGPDFStreamCopyData(stream, &format) {
+                    digests.insert(Data(SHA256.hash(data: data as Data)))
+                } else {
+                    // Core Graphics cannot decode it, so only its stored length can be compared.
+                    var length: CGPDFInteger = 0
+                    if let dictionary = CGPDFStreamGetDictionary(stream) {
+                        CGPDFDictionaryGetInteger(dictionary, "Length", &length)
+                    }
+                    digests.insert(Data("undecoded \(length)".utf8))
+                }
+            }
+        }
+        return digests
+    }
+
+    /// The file specifications listed for the document as a whole.
+    private var fileSpecifications: [CGPDFDictionaryRef] {
         var names: CGPDFDictionaryRef?
         var files: CGPDFDictionaryRef?
         guard let catalog = documentRef?.catalog,
               CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
-              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files else { return 0 }
-        var count = 0
+              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files else { return [] }
+        var specifications: [CGPDFDictionaryRef] = []
         var seen: Set<CGPDFDictionaryRef> = []   // a damaged tree may hold itself
         var pending = [files]
         while let node = pending.popLast() {
@@ -89,14 +126,9 @@ extension PDFDocument {
                 // Names and file specifications alternate.
                 for index in stride(from: 1, to: CGPDFArrayGetCount(entries), by: 2) {
                     var specification: CGPDFDictionaryRef?
-                    var contents: CGPDFDictionaryRef?
-                    if CGPDFArrayGetDictionary(entries, index, &specification), let specification,
-                       CGPDFDictionaryGetDictionary(specification, "EF", &contents), let contents,
-                       // An entry pointing at nothing holds no file to lose.
-                       ["F", "UF", "Unix", "Mac", "DOS"].contains(where: { key in
-                           var stream: CGPDFStreamRef?
-                           return CGPDFDictionaryGetStream(contents, key, &stream)
-                       }) { count += 1 }
+                    if CGPDFArrayGetDictionary(entries, index, &specification), let specification {
+                        specifications.append(specification)
+                    }
                 }
             }
             var kids: CGPDFArrayRef?
@@ -107,7 +139,36 @@ extension PDFDocument {
                 }
             }
         }
-        return count
+        return specifications
+    }
+
+    /// The file specifications of the attachment notes on the pages.
+    private var noteSpecifications: [CGPDFDictionaryRef] {
+        var specifications: [CGPDFDictionaryRef] = []
+        for number in 0..<pageCount {
+            var notes: CGPDFArrayRef?
+            guard let page = documentRef?.page(at: number + 1)?.dictionary,
+                  CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
+            for index in 0..<CGPDFArrayGetCount(notes) {
+                var note: CGPDFDictionaryRef?
+                var specification: CGPDFDictionaryRef?
+                if CGPDFArrayGetDictionary(notes, index, &note), let note,
+                   CGPDFDictionaryGetDictionary(note, "FS", &specification), let specification {
+                    specifications.append(specification)
+                }
+            }
+        }
+        return specifications
+    }
+
+    /// The files a specification holds. An entry pointing at nothing holds none.
+    private static func fileStreams(of specification: CGPDFDictionaryRef) -> [CGPDFStreamRef] {
+        var contents: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(specification, "EF", &contents), let contents else { return [] }
+        return ["F", "UF", "Unix", "Mac", "DOS"].compactMap { key in
+            var stream: CGPDFStreamRef?
+            return CGPDFDictionaryGetStream(contents, key, &stream) ? stream : nil
+        }
     }
 
     /// The page dictionaries in page-tree order, or nil when the tree cannot be read. It stops at the

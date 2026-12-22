@@ -391,7 +391,7 @@ struct CompressEngine {
             // A full disk cuts the output short, which can also lose the attached files.
             if failure is CompressError,
                let before = PDFDocument(url: workIn), let after = PDFDocument(url: workOut),
-               after.attachedFileCount < before.attachedFileCount {
+               !after.keepsAttachedFiles(of: before) {
                 throw AttachedFilesError()
             }
             throw failure

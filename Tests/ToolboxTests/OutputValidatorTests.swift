@@ -51,6 +51,22 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: two, output: two))
     }
 
+    func testAFileAttachedToAPageMustComeThroughWhole() throws {
+        func file(_ contents: String) throws -> URL {
+            try Fixtures.rawPDF([
+                Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R] >>"),
+                Fixtures.rawObject(4, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS 5 0 R >>"),
+                Fixtures.rawObject(5, "<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>"),
+                Fixtures.rawStream(6, body: Data(contents.utf8)),
+            ], root: 1, name: "note.pdf")
+        }
+        let input = try file("the whole file")
+        XCTAssertFalse(try validator.validate(input: input, output: file("the whole")))
+        XCTAssertTrue(try validator.validate(input: input, output: input))
+    }
+
     func testPageCountMismatchFails() throws {
         let input = try Fixtures.bornDigitalPDF(pages: 3)
         let output = try Fixtures.bornDigitalPDF(pages: 2)
