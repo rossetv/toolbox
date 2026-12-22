@@ -38,6 +38,89 @@ final class GhostscriptRunnerTests: XCTestCase {
                                           offloadedThread: QOS_CLASS_USER_INITIATED))
     }
 
+    /// Pipe ends this process holds open; files and sockets the host app opens meanwhile don't count.
+    private func openPipes() -> Int {
+        (0..<getdtablesize()).filter { descriptor in
+            var info = stat()
+            return fstat(descriptor, &info) == 0 && info.st_mode & S_IFMT == S_IFIFO
+        }.count
+    }
+
+    /// Runs gs until it is printing, then lets `end` finish a run that would otherwise never do so.
+    private func runForever(_ runner: GhostscriptRunner,
+                            end: @escaping (Task<ProcessResult, Error>) -> Void) async -> Error? {
+        let (ticks, tick) = AsyncStream<Void>.makeStream()
+        let run = Task {
+            defer { tick.finish() }
+            return try await runner.run(arguments: ["-dNODISPLAY", "-c", "(Page 1) = flush {} loop"],
+                                        readPaths: [], writePaths: [],
+                                        onProgress: { _ in tick.yield() })
+        }
+        for await _ in ticks {
+            end(run)
+            break
+        }
+        do {
+            _ = try await run.value
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func testRunsThatSucceedFailOrNeverLaunchGiveTheirPipesBackAtOnce() async throws {
+        let runner = try GhostscriptRunner()
+        let before = openPipes()
+
+        for _ in 0..<20 {
+            let done = try await runner.run(arguments: ["-q", "-dNODISPLAY", "-c", "(out) = quit"],
+                                            readPaths: [], writePaths: [])
+            XCTAssertEqual(done.exitCode, 0, done.stderr)
+            XCTAssertEqual(done.stdout, "out\n")
+
+            let failed = try await runner.run(arguments: ["-sDEVICE=nosuchdevice"],
+                                              readPaths: [], writePaths: [])
+            XCTAssertNotEqual(failed.exitCode, 0)
+            XCTAssertTrue((failed.stdout + failed.stderr).contains("nosuchdevice"))
+
+            do {
+                // Longer than the system lets a command line be.
+                _ = try await runner.run(arguments: [String(repeating: "x", count: 2_000_000)],
+                                         readPaths: [], writePaths: [])
+                XCTFail("expected the launch to fail")
+            } catch GhostscriptError.launchFailed {}
+        }
+
+        XCTAssertLessThan(openPipes() - before, 10)
+    }
+
+    func testCancelledRunsGiveTheirPipesBackAtOnce() async throws {
+        let runner = try GhostscriptRunner()
+        let before = openPipes()
+
+        for _ in 0..<10 {
+            let error = await runForever(runner) { $0.cancel() }
+            XCTAssertTrue(error is CancellationError, "\(String(describing: error))")
+        }
+
+        XCTAssertLessThan(openPipes() - before, 10)
+    }
+
+    func testTimedOutRunsGiveTheirPipesBackAtOnce() async throws {
+        let runner = try GhostscriptRunner(wallClockTimeout: 0.5)
+        let before = openPipes()
+
+        for _ in 0..<6 {
+            do {
+                _ = try await runner.run(arguments: ["-dNODISPLAY", "-c", "{} loop"],
+                                         readPaths: [], writePaths: [])
+                XCTFail("expected the run to time out")
+            } catch GhostscriptError.timedOut {}
+        }
+
+        XCTAssertLessThan(openPipes() - before, 6)
+    }
+
     func testTheChildIsGivenThePriorityOfTheRun() throws {
         let runner = try GhostscriptRunner()
         func priority(_ qos: DispatchQoS.QoSClass) -> QualityOfService {
