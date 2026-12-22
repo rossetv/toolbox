@@ -491,7 +491,7 @@ struct CompressEngine {
 
     /// Copies a version to switch to into its slot. False, leaving nothing there, when the copy is
     /// not as long as its source.
-    private func park(_ version: URL, at slot: URL) -> Bool {
+    func park(_ version: URL, at slot: URL) -> Bool {
         try? copyVersion(version, slot)
         // A locked original's lock comes with the copy, and a slot must stay removable.
         FileManager.default.unlockCopy(at: slot)
@@ -502,7 +502,7 @@ struct CompressEngine {
 
     /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
     /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
-    private static func deliver(_ staged: URL, to output: URL) throws {
+    static func deliver(_ staged: URL, to output: URL) throws {
         let fm = FileManager.default
         let destTemp = output.deletingLastPathComponent().canonical
             .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
