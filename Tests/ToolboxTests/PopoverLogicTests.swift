@@ -82,6 +82,42 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
     }
 
+    /// Such a file never gets an estimate, so counting it would hide every total for good.
+    func testQualityPopoverLeavesOutFilesThatWillNotRun() async throws {
+        let env = try HeavyEnv()
+        try await env.addRow()
+        let skipped = try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        let locked = try await env.addRow(Fixtures.encryptedPDF())
+        let damaged = try await env.addRow(Fixtures.corruptPDF())
+        try await waitUntil(timeout: 30) {
+            [locked, damaged].allSatisfy { env.model.inspections[$0]?.problem != nil }
+        }
+        env.model.setSkipped(true, for: skipped)
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).map(\.inputBytes), [TestSupport.fileSize(env.input)])
+    }
+
+    func testQualityPopoverCountsAFinishedFileThatStartWouldRunAgain() async throws {
+        let env = try HeavyEnv()
+        _ = try await env.runToDone()
+
+        env.model.preset = .smallestSize
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
+    }
+
+    /// The files' own size there would read as "this quality shrinks nothing".
+    func testQualityPopoverSaysAnEstimateIsStillComing() {
+        let row = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.balanced: SizeEstimate(predictedBytes: 200_000, isFallback: false)],
+            inputBytes: 1_000_000, isEstimating: true)
+
+        XCTAssertEqual(QualityPopover.totalText(rows: [row], candidate: .balanced), QueueByteFormat.string(200_000))
+        XCTAssertFalse(QualityPopover.totalText(rows: [row], candidate: .smallestSize)
+            .contains(QueueByteFormat.string(1_000_000)))
+    }
+
     /// A total too wide for its row wraps the text beside it, and the row jumps in height when
     /// the shorter estimate replaces it.
     func testQualityPopoverKeepsItsHeightWhileEstimatesAreUnknown() {
@@ -99,6 +135,9 @@ final class PopoverLogicTests: XCTestCase {
                 XCTAssertEqual(height(unknown, selected: selected), height(predicted, selected: selected),
                                "\(selected), \(bytes) bytes")
             }
+            let coming = QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: 1_000_000,
+                                                 isEstimating: true)
+            XCTAssertEqual(height(coming, selected: selected), height(predicted, selected: selected), "\(selected)")
         }
     }
 

@@ -41,19 +41,30 @@ struct QualityPopover: View {
         }
     }
 
-    /// Every pending row's own override preset (nil = follows the batch) plus its analysis,
-    /// decoupled from `ToolJob` so the pure total below is directly testable. A finished row is
-    /// not run again, so it has no part in the total.
+    /// Every row Start would compress, with its own override preset (nil = follows the batch) and
+    /// its analysis, decoupled from `ToolJob` so the pure total below is directly testable. That
+    /// leaves out a locked, damaged or skipped file, and counts a finished one the chosen quality
+    /// has armed to run again.
     static func rows(for model: QueueViewModel) -> [RowInput] {
-        model.pendingJobs.map { RowInput(overridePreset: model.overrides[$0.id]?.preset,
-                                         estimates: model.analysis(for: $0)?.estimates,
-                                         inputBytes: QueueByteFormat.size(of: $0.url)) }
+        let waiting = model.jobs.filter {
+            QueueRowPartition.classify(job: $0, inspections: model.inspections,
+                                       skipped: model.skippedRows) == .cleanPending
+        }
+        return (waiting + model.armedJobs).map {
+            let analysis = model.analysis(for: $0)
+            return RowInput(overridePreset: model.overrides[$0.id]?.preset,
+                            estimates: analysis?.estimates,
+                            inputBytes: QueueByteFormat.size(of: $0.url),
+                            isEstimating: analysis?.isFinal != true)
+        }
     }
 
     struct RowInput {
         let overridePreset: CompressPreset?
         let estimates: [CompressPreset: SizeEstimate]?
         var inputBytes: Int? = nil
+        /// An estimate missing now may still come.
+        var isEstimating = false
     }
 
     /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
@@ -69,12 +80,16 @@ struct QualityPopover: View {
         return total
     }
 
-    /// The predicted total, or the files' own size, marked "total", while it cannot be predicted.
-    /// A dash when there is nothing to add up, or a size cannot be read.
+    /// The predicted total, "Estimating…" while a figure it needs may still come, or the files' own
+    /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, or
+    /// a size cannot be read.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
         guard !rows.isEmpty else { return "—" }
         if let predicted = batchTotal(rows: rows, candidate: candidate) {
             return QueueByteFormat.string(predicted)
+        }
+        if rows.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
+            return "Estimating…"
         }
         let sizes = rows.compactMap(\.inputBytes)
         guard sizes.count == rows.count else { return "—" }
