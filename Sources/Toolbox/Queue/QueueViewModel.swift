@@ -3149,8 +3149,11 @@ final class QueueViewModel: ObservableObject {
         for job in queue.jobs where analyses[job.id]?.contentType == .scanColour
             || analyses[job.id]?.isFinal != true {
             if case .failed = job.state { continue }
-            // As for a row's rebuild setting: a finished row's old figures must not stay.
-            if case .done = job.state, !isRunning { analyses[job.id] = nil }
+            if isDone(job) {
+                // Its old figures must not stay, and new ones are for when they are asked for.
+                analyses[job.id] = CompressEstimator.Analysis(contentType: analyses[job.id]?.contentType)
+                guard estimationTasks[job.id] != nil else { continue }
+            }
             scheduleEstimate(for: job)
         }
         publishJobs()
@@ -3177,13 +3180,38 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
+    /// A finished file has its size: figures for making it again wait until they are asked for.
     private func owesEstimate(_ job: ToolJob) -> Bool {
-        if case .failed = job.state { return false }
+        guard isStillQueued(job) else { return false }
         guard let analysis = analyses[job.id], analysis.isFinal else { return true }
-        // A finished file can be redone at any quality, so it needs a figure for each.
-        return chosenAlone.contains(job.id)
-            && (!isStillQueued(job) || analysis.estimates[effectivePreset(for: job.id)] == nil)
+        return chosenAlone.contains(job.id) && analysis.estimates[effectivePreset(for: job.id)] == nil
     }
+
+    /// Prices the finished files at every quality, where that is not done yet: for a view that
+    /// shows what another quality would make of them.
+    func priceFinishedRows() {
+        guard !isRunning else { return }
+        for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
+            && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
+            // Given up on now, it would not be asked for again once the file is back.
+            && !isOriginalMissing(for: job) {
+            scheduleEstimate(for: job, inFull: true)
+        }
+        publishJobs()
+    }
+
+    /// That view has gone. The figures it got are kept, and the rest are owed again.
+    func stopPricingFinished() {
+        for job in queue.jobs where isDone(job) {
+            guard let task = estimationTasks.removeValue(forKey: job.id) else { continue }
+            task.cancel()
+            analysingIDs.remove(job.id)
+            analyses[job.id]?.isFinal = false
+        }
+        publishJobs()
+    }
+
+    func isPricing(_ id: ToolJob.ID) -> Bool { estimationTasks[id] != nil }
 
     /// Prices in full the rows that have no figure for the quality now chosen for them.
     private func priceTheChosenQuality(of jobs: [ToolJob]) {
@@ -3207,8 +3235,13 @@ final class QueueViewModel: ObservableObject {
     /// A preset change is a republish for a row that has a figure for every quality: analysing
     /// again would blank the whole list into its "analysing" state on every preset click.
     private func reestimatePendingJobs() {
-        priceTheChosenQuality(of: queue.jobs)
+        priceTheChosenQuality(of: queue.jobs.filter { !isDone($0) })
         publishJobs()
+    }
+
+    private func isDone(_ job: ToolJob) -> Bool {
+        if case .done = job.state { return true }
+        return false
     }
 
     private func isStillQueued(_ job: ToolJob) -> Bool {
@@ -3337,15 +3370,7 @@ final class QueueViewModel: ObservableObject {
         guard !isRunning else { return .none }
         // Unchecked in "Choose which files…" — the user has scoped the re-run past this row.
         guard !armedExclusions.contains(job.id) else { return .none }
-        guard case .done(let outcome) = job.state else { return .none }
-        switch outcome.compress {
-        // A `.failed` row never arms (its recourse is re-adding the file), and neither does a row
-        // whose compress leg never ran or was skipped — there is nothing to recompress from.
-        case nil, .skipped: return .none
-        case .compressed, .noGain: break
-        }
-        // A row whose delivered file could not be backed any more has nothing to recompress from.
-        guard let row = versions(for: job) else { return .none }
+        guard hasQualityToChange(job), let row = versions(for: job) else { return .none }
         // The ROW's preset, not the batch's (spec §6.1): an overridden row is armed against what
         // it would actually run at, and equals the batch preset whenever it overrides nothing.
         let target = effectivePreset(for: job.id, batch: batch)
@@ -3370,6 +3395,17 @@ final class QueueViewModel: ObservableObject {
             return .instantSwitch(target)
         }
         return .armed(target)
+    }
+
+    /// Whether the row is a finished file that can be compressed again. A failed one never is (its
+    /// recourse is adding the file again), nor one whose compress leg never ran or was skipped, nor
+    /// one whose delivered file could not be backed any more.
+    func hasQualityToChange(_ job: ToolJob) -> Bool {
+        guard case .done(let outcome) = job.state else { return false }
+        switch outcome.compress {
+        case nil, .skipped: return false
+        case .compressed, .noGain: return versions(for: job) != nil
+        }
     }
 
     /// The rows one press would recompress (R5's M).

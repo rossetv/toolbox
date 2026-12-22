@@ -434,8 +434,10 @@ struct HeavyEnv {
     }
 
     /// Waits until every quality of the first row has been measured, so that what a test reads
-    /// does not depend on which was measured first.
-    func waitForEveryEstimate() async throws {
+    /// does not depend on which was measured first. A finished row is priced only when asked for;
+    /// pass false where the pricing has to have begun by itself.
+    func waitForEveryEstimate(asking: Bool = true) async throws {
+        if asking { model.priceFinishedRows() }
         try await waitUntil(timeout: 5) {
             self.model.jobs.first.flatMap { self.model.analysis(for: $0) }?.estimates.count
                 == CompressPreset.allCases.count

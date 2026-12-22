@@ -540,6 +540,7 @@ final class EstimatorTests: XCTestCase {
 
         var calls: Int { lock.withLock { _calls } }
         var inFlight: Int { lock.withLock { _inFlight } }
+        func hold() { lock.withLock { _isHeld = true } }
         func release() { lock.withLock { _isHeld = false } }
 
         func compress(_ input: URL, preset: CompressPreset, to output: URL,
@@ -578,7 +579,7 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testNothingIsSampledWhileARunIsOnAndEveryFileIsPricedAfterIt() async throws {
+    func testNothingIsSampledWhileARunIsOnNorAfterItUntilAskedFor() async throws {
         let samples = SampleEngine(held: true), run = runEngine(), gate = Gate()
         run.gate = gate
         let model = try queue(engine: samples, run: run)
@@ -595,7 +596,12 @@ final class EstimatorTests: XCTestCase {
         samples.release()
         await gate.open()
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model) == [3, 3, 3, 3] }
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(samples.calls, sampled)
+
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model) == [3, 3, 3, 3] && isPriced(model) }
     }
 
     @MainActor
@@ -629,14 +635,46 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testAFinishedFileFarDownTheListIsPricedAtEveryQuality() async throws {
-        let model = try queue(engine: SampleEngine(), run: runEngine())
+    func testAFinishedFileFarDownTheListIsPricedAtEveryQualityOnlyOnceAskedFor() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
         model.add(try copies(61))
         try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        let sampled = samples.calls
 
         model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        model.preset = .smallestSize
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(figures(model).last, 1)
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
+        XCTAssertEqual(samples.calls, sampled + 3, "the files priced already are not sampled again")
+    }
+
+    @MainActor
+    func testPricingOfFinishedFilesThatIsStoppedKeepsItsFiguresAndIsDoneWhenAskedAgain() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        samples.hold()
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { samples.inFlight == 1 }
+
+        model.stopPricingFinished()
+        try await waitUntil(timeout: patience) { samples.inFlight == 0 }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(figures(model).last, 1)
+
+        samples.release()
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
     }
 
     /// Far down the list, so that a quality chosen just before Start still has to be priced.
@@ -666,13 +704,16 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testAPricingStoppedByARunIsDoneAfterIt() async throws {
+    func testAPricingStoppedByARunIsDoneOnceAskedForAfterIt() async throws {
         let run = runEngine()
         let model = try queue(engine: SampleEngine(), run: run)
         defer { model.jobs.forEach(model.remove) }
         try await startWhilePricingAgain(model, run: run)
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
     }
 
     /// A rebuilt scan comes out smaller than one left as photographs.

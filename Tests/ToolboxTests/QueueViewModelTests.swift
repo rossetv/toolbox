@@ -1300,7 +1300,7 @@ final class QueueViewModelTests: XCTestCase {
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
-        try await env.waitForEveryEstimate()
+        try await env.waitForEveryEstimate(asking: false)
 
         job = try XCTUnwrap(model.jobs.first)
         let raw = try XCTUnwrap(model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
@@ -2486,6 +2486,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
+        model.priceFinishedRows()
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
 
         model.preset = .maximumQuality

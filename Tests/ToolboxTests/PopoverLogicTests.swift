@@ -104,6 +104,7 @@ final class PopoverLogicTests: XCTestCase {
         let env = try HeavyEnv()
         _ = try await env.runToDone()
         try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        env.model.priceFinishedRows()
         try await waitUntil(timeout: 30) {
             env.model.jobs.allSatisfy { env.model.analysis(for: $0)?.isFinal == true }
         }
