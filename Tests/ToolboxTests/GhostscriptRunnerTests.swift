@@ -46,6 +46,15 @@ final class GhostscriptRunnerTests: XCTestCase {
         }.count
     }
 
+    /// How much waits to be read in each pipe of this process.
+    private func unreadInPipes() -> [off_t] {
+        (0..<getdtablesize()).compactMap { descriptor in
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFIFO else { return nil }
+            return info.st_size
+        }
+    }
+
     /// Runs gs until it is printing, then lets `end` finish a run that would otherwise never do so.
     private func runForever(_ runner: GhostscriptRunner,
                             end: @escaping (Task<ProcessResult, Error>) -> Void) async -> Error? {
@@ -144,17 +153,18 @@ final class GhostscriptRunnerTests: XCTestCase {
     /// Neither may a script stop the app, which would wait for ever or end with SIGPIPE.
     func testAScriptThatIsNotReadIsDroppedWithItsPipe() async throws {
         let runner = try GhostscriptRunner()
-        let before = openPipes()
+        // No other pipe of the process holds just as much. One that was full is told by that alone.
+        let size: off_t = 4099
 
         for _ in 0..<10 {
             let unread = try await runner.run(arguments: ["-dNODISPLAY", "-c", "quit"],
-                                              script: Data(repeating: 0x20, count: 4096), readPaths: [], writePaths: [])
+                                              script: Data(repeating: 0x20, count: Int(size)), readPaths: [], writePaths: [])
             XCTAssertEqual(unread.exitCode, 0)
             let failed = try await runner.run(arguments: ["-sDEVICE=nosuchdevice"],
-                                              script: Data(repeating: 0x20, count: 4096), readPaths: [], writePaths: [])
+                                              script: Data(repeating: 0x20, count: Int(size)), readPaths: [], writePaths: [])
             XCTAssertNotEqual(failed.exitCode, 0)
 
-            for (argument, script) in [(String(repeating: "x", count: 2_000_000), 1), ("-", 2_000_000)] {
+            for (argument, script) in [(String(repeating: "x", count: 2_000_000), Int(size)), ("-", 2_000_000)] {
                 do {
                     _ = try await runner.run(arguments: [argument], script: Data(repeating: 0x20, count: script),
                                              readPaths: [], writePaths: [])
@@ -163,7 +173,7 @@ final class GhostscriptRunnerTests: XCTestCase {
             }
         }
 
-        XCTAssertLessThan(openPipes() - before, 5)
+        XCTAssertEqual(unreadInPipes().filter { $0 == size || $0 >= 16_384 }, [])
     }
 
     func testTheChildIsGivenThePriorityOfTheRun() throws {
