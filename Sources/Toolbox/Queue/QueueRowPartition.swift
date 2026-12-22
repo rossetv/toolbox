@@ -8,12 +8,8 @@
 import Foundation
 
 /// The single classification of a queue row that every "does this row need attention" consumer
-/// must agree on. Before this type existed, the same predicate was hand-rolled three times —
-/// `QueueViewModel.healthyQueuedCount`, `QueueView.screenState`, `QueueHeaderView.problemsSubtitle`
-/// — and two of the three silently dropped the skip term, so a skipped `.failed` row (or a
-/// skipped problem row, in the header's case) kept being counted as needing attention forever.
-/// Every consumer now derives from `QueueRowPartition.classify`, so a future change to what
-/// "resolved" means only has one place to change it.
+/// must agree on: a skipped row is resolved, whether it failed or has a problem, and anything that
+/// forgets that counts it as needing attention for ever.
 enum QueueRowPartition: Equatable {
     /// A run-time terminal success (`.done`).
     case delivered

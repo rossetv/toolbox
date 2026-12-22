@@ -1327,11 +1327,8 @@ final class QueueViewModel: ObservableObject {
         Double(max(1, fileBytes(job.url) ?? 1))
     }
 
-    /// Rows waiting to be compressed for the first time (R5's K) — a `.done`/`.failed` row that
-    /// shares this screen with fresh ones (Add More on a finished batch, spec §7) already ran and
-    /// contributes nothing to a figure meant to describe what Start is about to do. The one owner
-    /// of this predicate (CODE_GUIDELINES.md §8.2) — `QueueHeaderView.totalInputBytes` and
-    /// `QueueFooterView.readyHeadline` both read `pendingJobs` rather than re-deriving it.
+    /// Rows waiting to be compressed for the first time: a finished or failed row beside them
+    /// already ran, and Start does nothing to it.
     var pendingJobs: [ToolJob] {
         jobs.filter { job in
             switch job.state {
