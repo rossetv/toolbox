@@ -30,6 +30,7 @@ final class QuitGuard {
 
     func watch(_ updater: SelfUpdater) {
         updatePhase = { [weak updater] in updater?.phase ?? .idle }
+        updater.quitIsWaiting = { [weak self] in self?.isHandlingQuit ?? false }
     }
 
     func watch(_ model: QueueViewModel) {

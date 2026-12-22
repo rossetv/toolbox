@@ -97,6 +97,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private let bundleURL: URL
     private let allowedApplicationsRoots: [URL]
     private let relaunch: @Sendable (URL) -> Void
+    /// Set by `QuitGuard`: whether a quit or logout is being held until the swap ends.
+    var quitIsWaiting: () -> Bool = { false }
     private let rename: @Sendable (URL, URL) throws -> Void
     private let systemVersion: String
     private let defaults: UserDefaults
@@ -205,7 +207,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         if phase == .blockedByRun { phase = .idle }
     }
 
-    /// Swaps the checked download in and relaunches. Only from `.readyToRestart`, and not while
+    /// Swaps the checked download in and relaunches, unless a quit is waiting. Only from `.readyToRestart`, and not while
     /// a batch runs.
     func restartToUpdate() async {
         guard case .readyToRestart = phase, let prepared, !isBusy() else { return }
@@ -228,7 +230,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                                         systemVersion: systemVersion, rename: rename)
             }.value
             phase = .relaunching
-            relaunch(installed)
+            // A held quit goes ahead by itself, and relaunching would undo it.
+            if !quitIsWaiting() { relaunch(installed) }
         } catch {
             show(error)
         }

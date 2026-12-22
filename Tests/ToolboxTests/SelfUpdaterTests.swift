@@ -1097,6 +1097,29 @@ final class SelfUpdaterTests: XCTestCase {
     }
 
     @MainActor
+    func testAQuitDuringTheSwapInstallsAndStaysQuit() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let guardian = QuitGuard()
+        var reply: Bool?
+        guardian.finishQuit = { reply = $0 }
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
+            DispatchQueue.main.sync { MainActor.assumeIsolated { _ = guardian.shouldTerminate() } }
+            try SelfUpdater.moveItem(from, to)
+        })
+        guardian.watch(updater)
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        await updater.restartToUpdate()
+        try await waitUntil(timeout: 2) { reply != nil }
+
+        XCTAssertEqual(reply, true)
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
+        XCTAssertEqual(relaunches.recorded, [], "the person asked to quit, so nothing opens the app again")
+    }
+
+    @MainActor
     func testAnUpdateNeedingANewerMacOSIsRefusedBeforeAnyRestart() async throws {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()
