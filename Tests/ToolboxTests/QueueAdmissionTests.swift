@@ -144,6 +144,38 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
     }
 
+    // MARK: a file with a problem, dropped again
+
+    func testARepairedFileDroppedAgainIsLookedAtAgain() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let file = try Fixtures.corruptPDF()
+        let id = try await addOne(env, file)
+        try await waitUntil(timeout: 5) { model.inspections[id]?.problem != nil }
+        XCTAssertFalse(model.canStart)
+
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: file)
+        model.add([file])
+
+        try await waitUntil(timeout: 5) { model.inspections[id]?.pageCount == 1 }
+        XCTAssertNil(model.inspections[id]?.problem)
+        XCTAssertTrue(model.canStart)
+        XCTAssertEqual(model.jobs.map(\.id), [id], "the same row, not a second one")
+    }
+
+    func testASkippedFileDroppedAgainIsNoLongerSkipped() async throws {
+        let env = try HeavyEnv()
+        let id = try await addOne(env)
+        env.model.setSkipped(true, for: id)
+        XCTAssertFalse(env.model.canStart)
+
+        env.model.add([env.input])
+
+        XCTAssertTrue(env.model.skippedRows.isEmpty)
+        XCTAssertTrue(env.model.canStart)
+        XCTAssertEqual(env.model.jobs.map(\.id), [id])
+    }
+
     // MARK: staying awake
 
     func testTheMacIsKeptAwakeForARunAndReleasedAfterACancel() async throws {

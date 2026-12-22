@@ -1265,11 +1265,19 @@ final class QueueViewModel: ObservableObject {
     func add(_ urls: [URL]) {
         // `isFileURL` is required, not decorative: a drag can deliver a remote URL (http, ftp),
         // which would otherwise be handed to the engine as if it were a local path.
-        var waiting = Set(queue.jobs.filter { !isFinished($0) }.map(\.url.canonical.path))
-        let pdfs = urls.filter {
-            $0.isFileURL && $0.pathExtension.lowercased() == "pdf"
-                && waiting.insert($0.canonical.path).inserted
+        let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
+        guard !dropped.isEmpty else { return }
+        let listed = Dictionary(queue.jobs.filter { !isFinished($0) }.map { ($0.url.canonical.path, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        var seen: Set<String> = []
+        var pdfs: [URL] = []
+        for url in dropped {
+            let path = url.canonical.path
+            guard seen.insert(path).inserted else { continue }
+            if let job = listed[path] { lookAgain(at: job) } else { pdfs.append(url) }
         }
+        // Rows looked at again show it even when nothing new was dropped with them.
+        defer { publishJobs() }
         guard !pdfs.isEmpty else { return }
         let beforeIDs = Set(queue.jobs.map(\.id))
         queue.add(pdfs)
@@ -1289,7 +1297,16 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
-        publishJobs()
+    }
+
+    /// A waiting file with a problem, or a skipped one, dropped again: it may have been repaired or
+    /// unlocked, and it is wanted after all. What was found before stands until the new answer.
+    private func lookAgain(at job: ToolJob) {
+        guard isStillQueued(job),
+              skippedRows.contains(job.id) || inspections[job.id]?.problem != nil else { return }
+        skippedRows.remove(job.id)
+        scheduleEstimate(for: job)
+        inspect(job)
     }
 
     /// The Problems screen's Skip: the row stays in the list, untouched, but is excluded from the
