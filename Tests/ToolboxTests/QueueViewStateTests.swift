@@ -1110,6 +1110,19 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(QueueRowsView.choosingVersion(row).metaAccent?.text, "You changed a file.")
     }
 
+    // MARK: the scan question on screen
+
+    /// A row can open a question that is not first in line, so its answer does not move the line.
+    func testAnAnsweredQuestionLeavesTheScreenEvenWhenItWasNotFirst() {
+        let a = UUID(), b = UUID()
+
+        XCTAssertNil(QueueView.question(open: b, before: [a, b], after: [a]))
+        XCTAssertEqual(QueueView.question(open: a, before: [a, b], after: [b]), b, "the next one follows")
+        XCTAssertEqual(QueueView.question(open: nil, before: [], after: [a]), a)
+        XCTAssertEqual(QueueView.question(open: b, before: [a, b], after: [a, b, UUID()]), b)
+        XCTAssertNil(QueueView.question(open: nil, before: [a], after: [a, b]), "escaped once is not asked again")
+    }
+
     // MARK: which buttons a row offers
 
     private func titles(_ row: QueueRowsView.RowDescriptor) -> [String?] {

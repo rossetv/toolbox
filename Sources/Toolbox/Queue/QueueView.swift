@@ -151,17 +151,12 @@ struct QueueView: View {
             }
         }
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: activeSheet)
-        // Drives the FIFO: any change to the queue's head re-targets `activeSheet`. If the head
-        // becomes nil while a consent sheet is up (the user resolved it through the sheet's own
-        // content, which pops the queue), clear it too. A user who dismisses the sheet directly (Escape) —
-        // rather than resolving it — leaves that row's consent unresolved with no forced re-prompt;
-        // the versions capsule remains the undo path per spec §7, so this is accepted, not a gap.
-        .onChange(of: model.pendingConsents.first) { _, newHead in
-            if let newHead {
-                activeSheet = .consent(newHead)
-            } else if case .consent = activeSheet {
-                activeSheet = nil
-            }
+        // A question the person escapes is not put again by itself: its row offers it.
+        .onChange(of: model.pendingConsents) { old, new in
+            var open: ToolJob.ID?
+            if case .consent(let id) = activeSheet { open = id }
+            let asked = Self.question(open: open, before: old, after: new)
+            if asked != open { activeSheet = asked.map(QueueSheet.consent) }
         }
         // Bridges the externally-owned `showAbout` binding (shared with `ToolboxApp`'s app-menu
         // command) onto the single sheet surface, both directions. Each branch only writes when the
@@ -210,6 +205,13 @@ struct QueueView: View {
         .escapeToDismiss(depth: .sheet, close)
     }
 
+    /// The scan question to have on screen once the waiting ones have changed: a new first one,
+    /// else the open one until it is answered.
+    static func question(open: ToolJob.ID?, before: [ToolJob.ID], after: [ToolJob.ID]) -> ToolJob.ID? {
+        if let first = after.first, first != before.first { return first }
+        return open.flatMap { after.contains($0) ? $0 : nil }
+    }
+
     /// Screens 03/05/06/10 — header, rows, footer. One property rather than an inline `else`
     /// branch so the branch can carry a transition without burying it in the body.
     private var queueScreen: some View {
@@ -228,7 +230,8 @@ struct QueueView: View {
             .background(Theme.Colors.surface)
             .zIndex(1)
             Divider().zIndex(1)
-            QueueRowsView(model: model, state: screenState, onAtTop: { isListAtTop = $0 })
+            QueueRowsView(model: model, state: screenState,
+                          onChoose: { activeSheet = .consent($0) }, onAtTop: { isListAtTop = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
             Divider()
