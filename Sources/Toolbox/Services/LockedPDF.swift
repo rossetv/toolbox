@@ -223,58 +223,26 @@ extension LockedPDF {
 
     private static func lock(in data: Data) -> LockLookup {
         data.withUnsafeBytes { bytes in
-            guard let trailer = lastTrailer(of: data, bytes) else { return .unreadable }
-            switch PDFSyntax.dictLookup(of: "Encrypt", in: bytes, dictAt: trailer) {
-            case .absent: return .absent
-            case .unparseable: return .unreadable
-            case .found(let value):
-                guard let reference = PDFSyntax.parseRef(Array(bytes[value])) else {
-                    return .found(lock(at: value.lowerBound, bytes) ?? Lock())
-                }
-                // An older version of the object, or bytes that only look like it, may say otherwise.
-                let locks = locks(inObject: reference, bytes)
-                guard let first = locks.first, locks.allSatisfy({ $0 == first }) else { return .found(Lock()) }
-                return .found(first)
+            guard let file = PDFCrossReference(bytes, lookingFor: "Encrypt") else { return .unreadable }
+            guard let value = file.trailer["Encrypt"] else { return .absent }
+            guard let reference = PDFSyntax.parseRef(Array(bytes[value])) else {
+                return .found(lock(at: value.lowerBound, bytes) ?? Lock())
             }
+            let number = Array(String(reference.num).utf8)
+            // Number 0 is never an object.
+            guard reference.num > 0, let offset = file.offset(generation: reference.gen),
+                  PDFSyntax.matches(bytes, at: offset, number),
+                  let body = body(of: reference, numberAt: offset..<(offset + number.count), bytes),
+                  let lock = lock(at: body, bytes) else { return .found(Lock()) }
+            // Where macOS mends a file, it takes the last object with the number.
+            let locks = locks(inObject: reference, bytes)
+            return .found(!locks.isEmpty && locks.allSatisfy { $0 == lock } ? lock : Lock())
         }
     }
 
     private static func mentionsEncryption(_ url: URL) -> Bool {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return true }
         return data.range(of: Data("/Encrypt".utf8)) != nil
-    }
-
-    /// Where the dictionary starts that `startxref` leads to: a classic trailer, or the one of a
-    /// cross-reference stream.
-    private static func lastTrailer(of data: Data, _ bytes: UnsafeRawBufferPointer) -> Int? {
-        guard let table = try? PDFWriter.lastStartxref(bytes), bytes.indices.contains(table) else { return nil }
-        let start = PDFSyntax.skipSpace(bytes, from: table)
-        if PDFSyntax.isKeyword(bytes, at: start, Array("xref".utf8)) {
-            var from = start
-            while let trailer = data.range(of: Data("trailer".utf8), in: from..<data.count) {
-                guard let end = endOfComment(holding: trailer.lowerBound, bytes) else {
-                    return dictionary(after: trailer.upperBound, bytes)
-                }
-                from = end
-            }
-            return nil
-        }
-        guard let number = PDFSyntax.readToken(bytes, from: start), PDFSyntax.isInteger(number.bytes),
-              let generation = PDFSyntax.readToken(bytes, from: number.end),
-              PDFSyntax.isInteger(generation.bytes),
-              let keyword = PDFSyntax.readToken(bytes, from: generation.end),
-              keyword.bytes == Array("obj".utf8),
-              let stream = dictionary(after: keyword.end, bytes),
-              PDFSyntax.dictName(of: "Type", in: bytes, dictAt: stream) == "XRef" else { return nil }
-        return stream
-    }
-
-    /// The end of the line when a `%` earlier on it makes a comment of what is at `index`, or nil.
-    private static func endOfComment(holding index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {
-        func endsLine(_ byte: UInt8) -> Bool { byte == 0x0A || byte == 0x0D }
-        let line = bytes[..<index].lastIndex(where: endsLine).map { $0 + 1 } ?? 0
-        guard bytes[line..<index].contains(0x25) else { return nil }
-        return bytes[index...].firstIndex(where: endsLine) ?? bytes.count
     }
 
     /// The lock in each version of the object with this number, or none when there are too many. The
@@ -297,26 +265,26 @@ extension LockedPDF {
     }
 
     /// Where the object starts whose header has its number at `number`, or nil when that is no such
-    /// header. Any white space may part a header, and so may a comment.
+    /// header. Only white space may part a header, however much: macOS finds no other when it mends a file.
     private static func body(of reference: (num: Int, gen: Int), numberAt number: Range<Int>,
                              _ bytes: UnsafeRawBufferPointer) -> Int? {
+        func skipWhiteSpace(from index: Int) -> Int {
+            bytes[index...].firstIndex { !PDFSyntax.isWhitespace($0) } ?? bytes.count
+        }
         var first = number.lowerBound
         while first > 0, bytes[first - 1] == 0x30 { first -= 1 }
         guard first == 0 || !PDFSyntax.isDigit(bytes[first - 1]) else { return nil }
-        let end = min(number.upperBound + maxHeaderBytes, bytes.count)
-        let rest = UnsafeRawBufferPointer(rebasing: bytes[number.upperBound..<end])
-        let generation = PDFSyntax.skipSpace(rest, from: 0)
-        guard generation > 0 else { return nil }
-        let digits = rest[generation...].prefix(while: PDFSyntax.isDigit)
+        let generation = skipWhiteSpace(from: number.upperBound)
+        guard generation > number.upperBound else { return nil }
+        let digits = bytes[generation...].prefix(while: PDFSyntax.isDigit)
         guard PDFSyntax.parseInt(Array(digits)) == reference.gen else { return nil }
-        let keyword = PDFSyntax.skipSpace(rest, from: digits.endIndex)
-        guard PDFSyntax.matches(rest, at: keyword, Array("obj".utf8)) else { return nil }
-        return number.upperBound + keyword + 3
+        let keyword = skipWhiteSpace(from: digits.endIndex)
+        guard keyword > digits.endIndex, PDFSyntax.isKeyword(bytes, at: keyword, Array("obj".utf8)) else { return nil }
+        return keyword + 3
     }
 
     /// Bounds on a file that repeats the object, or never ends it: each version is read apart.
     private static let maxVersions = 16
-    private static let maxHeaderBytes = 256
     private static let maxDictionaryBytes = 16_384
 
     private static func dictionary(after index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {
@@ -330,6 +298,7 @@ extension LockedPDF {
         let end = min(index + maxDictionaryBytes, bytes.count)
         let bytes = UnsafeRawBufferPointer(rebasing: bytes[index..<end])
         guard let dictionary = dictionary(after: 0, bytes) else { return nil }
+        guard PDFCrossReference.entries(at: dictionary, bytes) != nil else { return Lock() }
         guard PDFSyntax.dictName(of: "Filter", in: bytes, dictAt: dictionary) == "Standard" else { return Lock() }
         return Lock(cipher: cipher(at: dictionary, bytes), limits: limits(at: dictionary, bytes))
     }

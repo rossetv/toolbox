@@ -95,6 +95,13 @@ final class LockedCompressTests: XCTestCase {
         XCTAssertLessThan(TestSupport.fileSize(result) * 4, TestSupport.fileSize(file), "the image is as large as before")
     }
 
+    func testAResultCanBeCompressedAgainAlsoOnceUpdated() async throws {
+        let result = try await compressed(LockedPDF(opening: LockedFixtures.pdf(), password: password))
+        for file in [result, try LockedFixtures.adding([(60, "(more)")], to: result)] {
+            XCTAssertNoThrow(try LockedPDF(opening: file, password: password).script())
+        }
+    }
+
     /// Ghostscript would put an attached file in the portfolio's place, and count the pages anew.
     func testAFileThatWouldLoseAPartIsRefusedBeforeGhostscriptRuns() async throws {
         let undercounted = try LockedFixtures.adding([(2, "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 1 >>")],

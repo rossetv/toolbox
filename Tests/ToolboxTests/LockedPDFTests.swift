@@ -128,38 +128,95 @@ final class LockedPDFTests: XCTestCase {
         XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(LockedPDF.Lock()))
     }
 
-    /// A comment that looks like the lock names fewer limits than the lock itself.
-    func testALockIsFoundHoweverItsHeaderIsWritten() throws {
-        let file = try LockedFixtures.pdf(flags: -3904)
-        let number = try encryptionObject(of: file)
-        let lock = LockedPDF.Lock(cipher: .rc4(bits: 128), limits: -3904)
-        for header in ["\(number) 0\tobj", "\(number)\r\n0\u{0}obj", "\(number)\u{C}0 obj", "\(number) 0%-\nobj"] {
-            let what = header.debugDescription
-            // As long as before, so that the table still leads to it.
-            let written = try altered(file) { data in
-                let old = Data("\(number) 0 obj\n<< /Filter /Standard /V".utf8)
-                var new = Data("\(header)<</Filter/Standard/V".utf8)
-                new += Data(repeating: 0x20, count: old.count - new.count)
-                var data = data
-                data.replaceSubrange(try XCTUnwrap(data.range(of: old)), with: new)
-                return data
+    func testOrdinaryLockedFilesAreReadWithTheirUpdates() throws {
+        for cipher in LockedFixtures.ciphers {
+            // The oldest lock ties moving pages to changes.
+            let limits: Int32 = cipher == .rc4(bits: 40) ? -1036 : -12
+            for stream in [false, true] {
+                var file = try LockedFixtures.pdf(cipher, flags: -12, crossReferenceStream: stream)
+                for update in ["none", "a table", "a stream"] {
+                    if update != "none" {
+                        file = try LockedFixtures.adding([(60, "(more)")], to: file, asStream: update == "a stream" ? 61 : nil)
+                    }
+                    XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(.init(cipher: cipher, limits: limits)),
+                                   "\(cipher), stream: \(stream), update: \(update)")
+                }
             }
-            XCTAssertEqual(LockedPDF.protection(of: written), .needsPassword(lock), what)
-
-            let disguised = try appending("%\(number) 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>", to: written)
-            let source = try LockedPDF(opening: disguised, password: password)
-            XCTAssertThrowsError(try source.script(), what)
+        }
+        let system = folder.appendingPathComponent("system.pdf")
+        XCTAssertTrue(try XCTUnwrap(PDFDocument(url: Fixtures.bornDigitalPDF(pages: 2))).write(to: system, withOptions: [
+            .userPasswordOption: password, .ownerPasswordOption: LockedFixtures.ownerPassword]))
+        for file in [system, try LockedFixtures.adding([(60, "(more)")], to: system)] {
+            XCTAssertNoThrow(try LockedPDF(opening: file, password: password).script())
         }
     }
 
-    func testATrailerInACommentIsNotTheTrailer() throws {
-        let file = try altered(LockedFixtures.pdf(flags: -3904)) { data in
-            let trailer = try XCTUnwrap(data.range(of: Data("trailer".utf8)))
-            return data[..<trailer.lowerBound] + Data("%trailer << /Encrypt 90 0 R >>\n".utf8) + data[trailer.lowerBound...]
-                + Data("%90 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>\n".utf8)
+    func testALockIsFoundWhateverWhiteSpaceItsHeaderHas() throws {
+        let file = try LockedFixtures.pdf(flags: -3904)
+        let number = try encryptionObject(of: file)
+        for header in ["\(number) 0\tobj", "\(number)\r\n0\u{0}obj", "\(number)\u{C}0 obj", "\(number) 0" + String(repeating: " ", count: 300) + "obj"] {
+            XCTAssertEqual(LockedPDF.protection(of: try movingLock(of: file, header: header, leaving: nil)),
+                           .needsPassword(.init(cipher: .rc4(bits: 128), limits: -3904)), header.debugDescription)
         }
-        XCTAssertEqual(LockedPDF.protection(of: file),
-                       .needsPassword(.init(cipher: .rc4(bits: 128), limits: -3904)))
+    }
+
+    /// macOS says of both limits that there are none, so nothing later could tell them apart.
+    func testAnotherLockIsNeverTakenForTheOneMacOSUses() throws {
+        let file = try LockedFixtures.pdf(flags: -12)
+        let number = try encryptionObject(of: file)
+        let gap = "\(number)" + String(repeating: " ", count: 300) + "0 obj"
+        let decoy = "\(number) 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>"
+        func breaking(_ old: String, _ new: String) throws -> URL {
+            // Where a part of the table is wrong, macOS searches the file and takes the last lock.
+            try altered(movingLock(of: file, header: gap, leaving: "-4 ", pointed: false)) { data in
+                var data = data
+                data.replaceSubrange(try XCTUnwrap(data.range(of: Data(old.utf8), options: .backwards)), with: Data(new.utf8))
+                return data
+            }
+        }
+        let files = [
+            "a gap in the header": try movingLock(of: file, header: gap, leaving: "-4 "),
+            "a sign in the header": try movingLock(of: file, header: "\(number) +0 obj", leaving: "-4 "),
+            "a comment in the header": try movingLock(of: file, header: "\(number) %-\n0 obj", leaving: "-4 "),
+            "a decoy in a comment": try appending("%" + decoy, to: file),
+            "the limits twice": try movingLock(of: file, header: "\(number) 0 obj", leaving: nil, limits: "/P -4 /P -12"),
+            "a broken row": try breaking(" 00000 n \ntrailer", " 000x0 n \ntrailer"),
+            "a broken link": try breaking("<< /Size", "<</Prev 3/Size"),
+            "a trailer in a comment": try altered(file) { data in
+                let trailer = try XCTUnwrap(data.range(of: Data("trailer".utf8)))
+                return data[..<trailer.lowerBound] + Data("%trailer << /Encrypt 90 0 R >>\n".utf8) + data[trailer.lowerBound...]
+                    + Data("%90 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>\n".utf8)
+            },
+        ]
+        for (what, file) in files {
+            XCTAssertThrowsError(try LockedPDF(opening: file, password: password).script(), what) {
+                XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock, "\(what): \($0)")
+            }
+        }
+    }
+
+    /// Most of these would take minutes, or for ever, if each part were read again for every other.
+    func testAHostileFileIsAnsweredAtOnce() throws {
+        let file = try LockedFixtures.pdf()
+        let number = try encryptionObject(of: file)
+        let zeros = String(repeating: "0", count: 200_000)
+        func replacing(_ old: String, _ new: String, in file: URL) throws -> URL {
+            try altered(file) { data in
+                var data = data
+                data.replaceSubrange(try XCTUnwrap(data.range(of: Data(old.utf8), options: .backwards)), with: Data(new.utf8))
+                return data
+            }
+        }
+        let table = try XCTUnwrap(try Data(contentsOf: file).range(of: Data("xref".utf8))?.lowerBound)
+        let files = [
+            "object 0": try replacing("/Encrypt \(number) 0 R", "/Encrypt 0 0 R", in: appending(zeros, to: file)),
+            "zeros": try appending(zeros + "\(number)", to: file),
+            "numbers": try appending(String(repeating: "\(number) ", count: 100_000), to: file),
+            "a section before itself": try replacing("<< /Size", "<< /Prev \(table) /Size", in: file),
+        ]
+        let start = Date()
+        for (what, file) in files { XCTAssertNotEqual(LockedPDF.protection(of: file), .open, what) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
     }
 
     /// Read to its end from every repeat, a file of this size would take many minutes.
@@ -275,31 +332,6 @@ final class LockedPDFTests: XCTestCase {
     }
 
     /// PDFKit opens each of them, and says it has no limits.
-    /// The header of its lock is too long to be found, and an older one names fewer limits.
-    func testAResultWithARightThatMacOSDeniesOnTheSourceIsRefused() throws {
-        let whole = try LockedFixtures.pdf(flags: -3904)
-        let number = try encryptionObject(of: whole)
-        let source = try altered(whole) { data in
-            let object = try XCTUnwrap(data.range(of: Data("\(number) 0 obj\n".utf8)))
-            let end = try XCTUnwrap(data.range(of: Data("xref".utf8), in: object.upperBound..<data.count))
-            let table = end.lowerBound
-            let body = data[object.upperBound..<table]
-            let entry = try XCTUnwrap(data.range(of: Data(String(format: "%010d 00000 n", object.lowerBound).utf8)))
-            let limits = try XCTUnwrap(data.range(of: Data("/P -3904".utf8), in: object.upperBound..<table))
-            var data = data
-            let moved = Data("\(number) %\(String(repeating: "-", count: 1000))\n0 obj\n".utf8) + body
-            data.replaceSubrange(entry, with: Data(String(format: "%010d 00000 n", data.count).utf8))
-            data.replaceSubrange(limits, with: Data("/P -4   ".utf8))
-            return data + moved + Data("startxref\n\(table)\n%%EOF\n".utf8)
-        }
-        let opened = try LockedPDF(opening: source, password: password)
-        XCTAssertFalse(opened.document.allowsCopying, "precondition")
-        XCTAssertNoThrow(try opened.script(), "precondition")
-        XCTAssertThrowsError(try opened.check(LockedFixtures.pdf(flags: -4))) {
-            XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock)
-        }
-    }
-
     func testLimitsThatCannotBeReadAreNotDropped() throws {
         for user in ["", password] {
             let whole = try LockedFixtures.pdf(user: user, flags: -12)
@@ -353,6 +385,31 @@ final class LockedPDFTests: XCTestCase {
         let url = try Fixtures.uniqueURL("altered.pdf")
         try change(Data(contentsOf: file)).write(to: url)
         return url
+    }
+
+    /// `file` with its lock written again at the end, under `header`, and the table leading there unless
+    /// it is not `pointed`. The lock in the old place then says `leaving`, or is blanked out when nil.
+    private func movingLock(of file: URL, header: String, leaving: String?, pointed: Bool = true,
+                            limits: String? = nil) throws -> URL {
+        try altered(file) { data in
+            let object = try XCTUnwrap(data.range(of: Data("\(encryptionObject(of: file)) 0 obj\n".utf8)))
+            let table = try XCTUnwrap(data.range(of: Data("xref".utf8), in: object.upperBound..<data.count)).lowerBound
+            let old = try XCTUnwrap(String(data: data[object.upperBound..<table], encoding: .ascii))
+            let flags = try XCTUnwrap(old.range(of: #"/P -\d+"#, options: .regularExpression))
+            var data = data
+            let moved = header + "\n" + old.replacingCharacters(in: flags, with: limits ?? String(old[flags]))
+            if pointed {
+                let entry = try XCTUnwrap(data.range(of: Data(String(format: "%010d 00000 n", object.lowerBound).utf8)))
+                data.replaceSubrange(entry, with: Data(String(format: "%010d 00000 n", data.count).utf8))
+            }
+            let left = leaving.map { "\(old.replacingCharacters(in: flags, with: "/P " + $0))" }
+                ?? String(repeating: " ", count: old.count)
+            let start = leaving == nil ? object.lowerBound : object.upperBound
+            let blank = leaving == nil ? String(repeating: " ", count: object.count) + left : left
+            // As long as before, so that the table is where it was.
+            data.replaceSubrange(start..<table, with: Data(blank.padding(toLength: table - start, withPad: " ", startingAt: 0).utf8))
+            return data + Data("\(moved)startxref\n\(table)\n%%EOF\n".utf8)
+        }
     }
 
     /// `file` with `text` after its end, still leading to the same trailer.

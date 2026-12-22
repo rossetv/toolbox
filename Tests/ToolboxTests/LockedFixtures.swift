@@ -67,14 +67,21 @@ enum LockedFixtures {
 
     /// `file` with an update that adds these objects, or puts them in the place of others. They are
     /// written as they are, so what is in their streams reads as noise.
-    static func adding(_ objects: [(Int, String)], to file: URL) throws -> URL {
+    ///
+    /// - Parameter number: of the stream that the update has in the place of a table.
+    static func adding(_ objects: [(Int, String)], to file: URL, asStream number: Int? = nil) throws -> URL {
         let data = try Data(contentsOf: file)
         let text = String(decoding: data, as: Unicode.ASCII.self)
-        guard let lock = text.range(of: #"/Encrypt \d+ 0 R /ID \[[^\]]*\]"#, options: .regularExpression) else {
-            throw Fixtures.FixtureError.missingResource
+        func last(_ pattern: String) throws -> String {
+            let regex = try NSRegularExpression(pattern: pattern)
+            guard let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+                  let range = Range(match.range, in: text) else { throw Fixtures.FixtureError.missingResource }
+            return String(text[range])
         }
+        let root = try last(#"/Root \d+"#).dropFirst("/Root ".count)
+        let lock = try last(#"/Encrypt \d+ 0 R"#) + " " + last(#"/ID\s*\[[^\]]*\]"#)
         var pdf = try RevisedPDF(continuing: data)
-        try pdf.add(objects, root: 1, trailer: String(text[lock]), size: 100)
+        try pdf.add(objects, root: Int(root) ?? 0, trailer: lock, asStream: number, size: 100)
         let url = try Fixtures.uniqueURL(LockedPDF.copyName)
         try pdf.data.write(to: url)
         return url
@@ -116,14 +123,18 @@ enum LockedFixtures {
         let table = out.count
         let trailer = "/Root 1 0 R /Encrypt \(offsets.count) 0 R /ID [\(id.asPDFString) \(id.asPDFString)]"
         if crossReferenceStream {
-            var entries = Data([0, 0, 0, 0, 0])
+            // Each row less the one above it, as most writers have it.
+            var entries = Data([2, 0, 0, 0, 0, 0])
+            var above: [UInt8] = [0, 0, 0, 0, 0]
             for offset in offsets + [table] {
-                entries.append(1)
-                withUnsafeBytes(of: UInt32(offset).bigEndian) { entries.append(contentsOf: $0) }
+                let row = [1] + withUnsafeBytes(of: UInt32(offset).bigEndian) { Array($0) }
+                entries += [2] + zip(row, above).map { $0 &- $1 }
+                above = row
             }
+            entries = try Fixtures.zlibCompress(entries)
             let count = offsets.count + 2
             out += Data(("\(count - 1) 0 obj\n<< /Type /XRef /Size \(count) /W [1 4 0] \(trailer) "
-                + "/Length \(entries.count) >>\nstream\n").utf8)
+                + "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> /Length \(entries.count) >>\nstream\n").utf8)
             out += entries + Data("\nendstream\nendobj\n".utf8)
         } else {
             out += Data("xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8)
