@@ -89,6 +89,31 @@ final class UpdateCheckerTests: XCTestCase {
     }
 
     @MainActor
+    func testAnAskedForCheckSaysWhetherItCouldCheck() async {
+        let newest = UpdateChecker(fetchLatest: { [data = payload(tag: "v1.0.0", url: "https://github.com/x")] in data })
+        let offline = UpdateChecker(fetchLatest: { throw URLError(.notConnectedToInternet) })
+
+        let upToDate = await newest.checkNow(currentVersion: "1.0.0")
+        let failed = await offline.checkNow(currentVersion: "1.0.0")
+
+        XCTAssertEqual(upToDate, .upToDate)
+        XCTAssertEqual(failed, .failed)
+    }
+
+    @MainActor
+    func testAnAskedForCheckBringsBackADismissedBanner() async throws {
+        let store = try XCTUnwrap(UserDefaults(suiteName: "check-\(UUID())"))
+        store.set("2.0.0", forKey: "bannerDismissed")
+        let checker = UpdateChecker(fetchLatest: { [data = payload(tag: "v2.0.0", url: "https://github.com/x")] in data })
+
+        let outcome = await checker.checkNow(currentVersion: "1.0.0", store: store)
+
+        XCTAssertEqual(outcome, .available)
+        XCTAssertEqual(checker.available?.version, "2.0.0")
+        XCTAssertNil(store.string(forKey: "bannerDismissed"))
+    }
+
+    @MainActor
     func testNetworkFailureIsSilent() async {
         let checker = UpdateChecker(fetchLatest: { throw URLError(.notConnectedToInternet) })
         await checker.check(currentVersion: "0.1.0")

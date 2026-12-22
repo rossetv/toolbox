@@ -37,6 +37,10 @@ final class UpdateChecker: ObservableObject {
 
     @Published private(set) var available: Release?
 
+    enum Outcome: Equatable {
+        case available, upToDate, failed
+    }
+
     /// Injected so tests can stub the network; the default performs the real request.
     private let fetchLatest: () async throws -> Data
 
@@ -64,14 +68,28 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
+    /// The launch check: silent unless there is something newer.
     func check(currentVersion: String? = nil) async {
+        _ = await fetch(currentVersion: currentVersion)
+    }
+
+    /// A check the person asked for: it answers, and brings back a banner dismissed earlier.
+    func checkNow(currentVersion: String? = nil, store: UserDefaults = .standard) async -> Outcome {
+        let outcome = await fetch(currentVersion: currentVersion)
+        // The key `UpdateBannerView` records the dismissed version under.
+        if outcome == .available { store.removeObject(forKey: "bannerDismissed") }
+        return outcome
+    }
+
+    private func fetch(currentVersion: String?) async -> Outcome {
         let current = currentVersion
             ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             ?? "0"
         guard let data = try? await fetchLatest(),
-              let release = Self.parseRelease(data),
-              Self.isNewer(release.version, than: current) else { return }
+              let release = Self.parseRelease(data) else { return .failed }
+        guard Self.isNewer(release.version, than: current) else { return .upToDate }
         available = release
+        return .available
     }
 
     /// Extract the tag, page URL and DMG asset from a GitHub `releases/latest` payload.
