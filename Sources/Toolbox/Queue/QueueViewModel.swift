@@ -259,8 +259,9 @@ final class QueueViewModel: ObservableObject {
     /// The outcome of a row whose text was read after its own pass: the queue still holds the one
     /// that says the read was cancelled.
     private var readOutcomes: [ToolJob.ID: RowOutcome] = [:]
-    /// What the original looked like when each row's delivered file was made from it.
-    private var sourceStamps: [ToolJob.ID: FileStamp] = [:]
+    /// What the original looked like when each row's own pass began, held until its versions are
+    /// recorded with it.
+    private var pendingSources: [ToolJob.ID: FileStamp] = [:]
 
     // `recompressErrors` already exists (Task 4) and is reused here unchanged: deliberately NOT a
     // `.failed` state, because R12 requires the previous result to stay displayed and openable, so
@@ -510,6 +511,7 @@ final class QueueViewModel: ObservableObject {
                   let preset = pendingPresets[job.id] else { continue }
             pendingPresets[job.id] = nil
             let searchable = pendingSearchable.removeValue(forKey: job.id)
+            let source = pendingSources.removeValue(forKey: job.id)
             switch outcome.compress {
             case .compressed(let before, _):
                 guard let url = job.resultURL else { continue }
@@ -517,7 +519,7 @@ final class QueueViewModel: ObservableObject {
                 // user actually has, and the commit re-stat'd it (`RowOutcome.finalBytes`' own
                 // ownership note). A card showing the pre-append number is the wrong number.
                 let shipped = FileVersion(url: url, bytes: outcome.finalBytes, preset: preset,
-                                          variant: outcome.shippedVariant ?? .plain)
+                                          variant: outcome.shippedVariant ?? .plain, source: source)
                 // Whether a second version exists is the DESCRIPTOR's answer, never the winner's
                 // (spec §5's R7 reversal: keying on which variant shipped is the asymmetry the
                 // redesign removes). The parked file's kind comes from the descriptor too — the
@@ -529,7 +531,8 @@ final class QueueViewModel: ObservableObject {
                                                     runnerUp: FileVersion(url: alternate,
                                                                           bytes: retained.bytes,
                                                                           preset: preset,
-                                                                          variant: retained.kind),
+                                                                          variant: retained.kind,
+                                                                          source: source),
                                                     previous: nil),
                                         for: job.id)
                 } else {
@@ -1697,7 +1700,7 @@ final class QueueViewModel: ObservableObject {
         // The row's own wall-clock start (spec §6.8's "finished in 12 seconds") — set once, here,
         // regardless of which leg(s) this row runs.
         rowStartTimes[job.id] = Date()
-        sourceStamps[job.id] = FileStamp(job.url)
+        pendingSources[job.id] = FileStamp(job.url)
 
         if verbs.compress {
             // Read from the LEDGER, not from a snapshot: a row that joined this batch after it
@@ -1830,7 +1833,7 @@ final class QueueViewModel: ObservableObject {
         // as no rescue at all would (spec §6.5). `delivers: false` means a compress leg already
         // shipped something, so any OCR failure here degrades gracefully — kept file, honest
         // caveat, no manufactured claim.
-        let flags = try await ocrLeg(recognising: job.url, compressedFrom: sourceStamps[job.id],
+        let flags = try await ocrLeg(recognising: job.url, compressedFrom: pendingSources[job.id],
                                      ocrEngine: ocrEngine,
                                      delivers: ocrDelivers,
                                      shippedSource: ocrDelivers ? job.url : destination,
@@ -2136,13 +2139,16 @@ final class QueueViewModel: ObservableObject {
             return
         }
         // What is parked now, which a version switch may have changed since the pass.
-        outcome.runnerUp = row.runnerUp.map {
+        let parked = row.runnerUp.map {
             RetainedVariant(kind: $0.variant, bytes: $0.bytes, searchable: false)
         }
+        // One made from another original does not get this one's text.
+        let parkedToo = row.runnerUp?.source == shipped.source
+        outcome.runnerUp = parkedToo ? parked : nil
         outcome.finalBytes = shipped.bytes
         let searchable = await rerunOCRLeg(
-            for: id, original: job.url, compressedFrom: sourceStamps[id],
-            winner: shipped.url, runnerUp: row.runnerUp?.url,
+            for: id, original: job.url, compressedFrom: shipped.source,
+            winner: shipped.url, runnerUp: parkedToo ? row.runnerUp?.url : nil,
             from: 0, outcome: &outcome,
             report: { [weak self] fraction in
                 Task { @MainActor in
@@ -2155,16 +2161,19 @@ final class QueueViewModel: ObservableObject {
             interrupted = true
             return
         }
+        if !parkedToo { outcome.runnerUp = parked }
         readOutcomes[id] = outcome
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: outcome.finalBytes,
-                                            preset: shipped.preset, variant: shipped.variant),
+                                            preset: shipped.preset, variant: shipped.variant,
+                                            source: shipped.source),
                                 for: id)
         // `setShipped` moves the row's preset to the file's; a later no-gain attempt must stand.
         versionStore.recordAttempt(row.lastAttemptPreset, for: id)
         if let parked = row.runnerUp, let bytes = outcome.runnerUp?.bytes {
             versionStore.setSlot(.runnerUp, to: FileVersion(url: parked.url, bytes: bytes,
                                                             preset: parked.preset,
-                                                            variant: parked.variant), for: id)
+                                                            variant: parked.variant,
+                                                            source: parked.source), for: id)
         }
         for (card, isSearchable) in searchable {
             versionStore.setSearchable(isSearchable, card: card, for: id)
@@ -2392,7 +2401,8 @@ final class QueueViewModel: ObservableObject {
             variant = outcome.shippedVariant ?? .plain
             if let retained = outcome.runnerUp {
                 runnerUp = FileVersion(url: plan.runnerUp, bytes: retained.bytes,
-                                       preset: plan.target, variant: retained.kind)
+                                       preset: plan.target, variant: retained.kind,
+                                       source: source)
             }
         case .noGain:
             // Nothing was written, so there is nothing to commit — and nothing to clear. The
@@ -2432,10 +2442,12 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSlot(.previous,
                                  to: FileVersion(url: plan.parked, bytes: previouslyShipped.bytes,
                                                  preset: previouslyShipped.preset,
-                                                 variant: previouslyShipped.variant),
+                                                 variant: previouslyShipped.variant,
+                                                 source: previouslyShipped.source),
                                  for: plan.id)
             versionStore.setShipped(FileVersion(url: previouslyShipped.url, bytes: shippedBytes,
-                                                preset: plan.target, variant: variant),
+                                                preset: plan.target, variant: variant,
+                                                source: source),
                                     for: plan.id)
             // The demoted file's claim travels into the slot with it — CARRIED, never recomputed:
             // its bytes have not changed, and this re-run read nothing about them. An absent claim
@@ -2465,10 +2477,11 @@ final class QueueViewModel: ObservableObject {
             }
             versionStore.noteDelivered(destination)
             versionStore.setShipped(FileVersion(url: destination, bytes: shippedBytes,
-                                                preset: plan.target, variant: variant),
+                                                preset: plan.target, variant: variant,
+                                                source: source),
                                     for: plan.id)
         }
-        sourceStamps[plan.id] = source
+        forgetRefusedRead(plan.id)
         versionStore.setOriginalBytes(outcome.originalBytes, for: plan.id)
         versionStore.setSlot(.runnerUp, to: runnerUp, for: plan.id)
         if runnerUp == nil {
@@ -2573,7 +2586,7 @@ final class QueueViewModel: ObservableObject {
         failedSwitchNotes = failedSwitchNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
-        sourceStamps = sourceStamps.filter { liveIDs.contains($0.key) }
+        pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
         // `switchesInFlight` gates `compress()`/`canCompress`/`clearFinished()` (a416a19/0edc769):
@@ -2937,7 +2950,8 @@ final class QueueViewModel: ObservableObject {
         // above is chosen to be an empty one wherever the row has one.
         versionStore.setSlot(slot,
                              to: FileVersion(url: parked, bytes: shipped.bytes,
-                                             preset: shipped.preset, variant: shipped.variant),
+                                             preset: shipped.preset, variant: shipped.variant,
+                                             source: shipped.source),
                              for: job.id)
         versionStore.noteDelivered(shipped.url)
         versionStore.setOriginalBytes(originalBytes, for: job.id)
@@ -3100,6 +3114,7 @@ final class QueueViewModel: ObservableObject {
             try await offloadBlocking { try FileManager.default.copyItem(at: parked.url, to: free) }
             versionStore.ship(slot, at: free, for: job.id)
             versionStore.noteDelivered(free)
+            clearNotesSettledBySwitch(job.id)
             recompressErrors[job.id] = Self.keptNote(shipped.url, free)
         } else {
             try await store.switchVersions(shipped: shipped.url, runnerUp: parked.url)
@@ -3120,11 +3135,18 @@ final class QueueViewModel: ObservableObject {
     /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
     /// leave the previous attempt's failure note, nor a file that reads be called not searchable.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
+        forgetRefusedRead(id)
         guard let note = recompressErrors[id] else { return }
         let nowReads = versionStore.versions(for: id)?.searchableByCard[.shipped] == true
         if note == failedSwitchNotes[id] || (nowReads && note.hasPrefix(Self.notSearchablePrefix)) {
             recompressErrors[id] = nil
         }
+    }
+
+    /// A read refused because the original had changed says nothing about another version, which may
+    /// have been made from the original as it is now: Start may offer to read that one.
+    private func forgetRefusedRead(_ id: ToolJob.ID) {
+        if case .failed(OriginalChangedError.message) = readOutcomes[id]?.ocr { readOutcomes[id] = nil }
     }
 
     /// Record a switch that could not be honoured, so the row reports it instead of continuing to
@@ -3274,7 +3296,6 @@ final class QueueViewModel: ObservableObject {
             return
         }
         versionStore.noteDelivered(landing)
-        sourceStamps[id] = source
         versionStore.setOriginalBytes(outcome.originalBytes, for: id)
         if landing != shipped { recompressErrors[id] = Self.keptNote(shipped, landing) }
         // The regenerated pair, described from the DESCRIPTOR on both sides: which variant won is
@@ -3284,10 +3305,12 @@ final class QueueViewModel: ObservableObject {
         // discards nothing (`VersionStore`'s documented exception).
         let shippedVariant = outcome.shippedVariant ?? .plain
         versionStore.setShipped(FileVersion(url: landing, bytes: outcome.finalBytes,
-                                            preset: preset, variant: shippedVariant), for: id)
+                                            preset: preset, variant: shippedVariant,
+                                            source: source), for: id)
         versionStore.setSlot(.runnerUp,
                              to: FileVersion(url: runnerUp, bytes: retained.bytes,
-                                             preset: preset, variant: retained.kind),
+                                             preset: preset, variant: retained.kind,
+                                             source: source),
                              for: id)
         // Each regenerated file is labelled from its own append; a file this run read nothing about
         // makes no claim at all (spec §6.4, `rerunOCRLeg`'s note).
@@ -3366,9 +3389,8 @@ struct DeliveredFileChangedError: LocalizedError {
 /// The original is no longer the document the compressed file was made from, so its text is not
 /// added to that file.
 struct OriginalChangedError: LocalizedError {
-    var errorDescription: String? {
-        "The original has changed since. Add it again to use the new one."
-    }
+    static let message = "The original has changed since. Add it again to use the new one."
+    var errorDescription: String? { Self.message }
 }
 
 /// The OCR verb was on for a row but no OCR engine was injected. Only reachable through the test

@@ -440,6 +440,54 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(outcome.ocr, .added(pages: 1, skipped: 0))
     }
 
+    /// A row whose two quality levels were made from different originals, with the older in use and
+    /// neither read.
+    private func olderVersionInUse() async throws
+        -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
+        let (env, ocr, job) = try await deliveredUnread()
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        env.model.ocrOn = false
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        await env.model.useVersion(.previous, for: job)
+        return (env, ocr, job)
+    }
+
+    private func read(_ env: HeavyEnv) async throws {
+        env.model.ocrOn = true
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+    }
+
+    func testTheTextOfAReplacedOriginalIsNotAddedToAnOlderVersion() async throws {
+        let (env, ocr, job) = try await olderVersionInUse()
+        env.model.preset = .balanced
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+
+        try await read(env)
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+
+        // The newer version was made from the original as it is now.
+        await env.model.useVersion(.previous, for: job)
+        env.model.preset = .smallestSize
+        try await read(env)
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        XCTAssertEqual(env.model.versions(for: job)?.searchableByCard[.shipped], true)
+    }
+
+    func testTheTextOfAReplacedOriginalIsNotAddedToAnOlderParkedVersion() async throws {
+        let (env, ocr, job) = try await olderVersionInUse()
+        await env.model.useVersion(.runnerUp, for: job)
+        let row = try XCTUnwrap(env.model.versions(for: job))
+
+        try await read(env)
+
+        XCTAssertEqual(ocr.appendTargets, [try XCTUnwrap(row.shipped?.url)])
+        XCTAssertNil(env.model.versions(for: job)?.searchableByCard[.runnerUp])
+    }
+
     func testARowSetBackToTheOriginalIsNotRead() async throws {
         let (env, _, job) = try await deliveredUnread()
         XCTAssertTrue(env.model.canStart)
