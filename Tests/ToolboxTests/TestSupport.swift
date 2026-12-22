@@ -382,7 +382,8 @@ struct HeavyEnv {
          sampleEngine: any Compressing = RatioEngine(),
          ocrEngine: (any OCRing)? = nil,
          defaults: UserDefaults = .standard,
-         isUpdating: @escaping () -> Bool = { false }) throws {
+         isUpdating: @escaping () -> Bool = { false },
+         lanes: Int = SystemInfo.performanceCoreCount) throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-track-b-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -419,7 +420,8 @@ struct HeavyEnv {
                                store: RunnerUpStore(rootOverride: storeRoot),
                                history: history,
                                defaults: defaults,
-                               isUpdating: isUpdating)
+                               isUpdating: isUpdating,
+                               lanes: lanes)
         model.outputFolder = outputFolder
     }
 

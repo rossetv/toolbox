@@ -143,6 +143,8 @@ final class QueueViewModel: ObservableObject {
     /// the run killed unannounced. Wired from `updater.phase`'s active states in `RootView`;
     /// defaults closed so every other construction site (tests, previews) is unaffected.
     private let isUpdating: () -> Bool
+    /// How much the run works at once.
+    private let lanes: Int
 
     /// The preset each in-flight queue job was dispatched at, consumed once when the job's outcome
     /// is ingested into the store. Not display state — the store owns that.
@@ -497,7 +499,9 @@ final class QueueViewModel: ObservableObject {
          store: RunnerUpStore? = nil,
          history: HistoryStore? = nil,
          defaults: UserDefaults = .standard,
-         isUpdating: @escaping () -> Bool = { false }) {
+         isUpdating: @escaping () -> Bool = { false },
+         lanes: Int = SystemInfo.performanceCoreCount) {
+        self.lanes = lanes
         self.engine = engine
         self.ocrEngine = ocrEngine
         self.estimator = estimator
@@ -1846,6 +1850,7 @@ final class QueueViewModel: ObservableObject {
         isRunning = true
         holdEstimates()
         // Each read takes a place of the run's width, so that no more runs at once than without them.
+        // With a single place, one read and one file still run side by side.
         holdLanes(forReads: unread.count)
         // From the start, or a row would read as given up on until its read begins.
         for id in unread {
@@ -1861,7 +1866,7 @@ final class QueueViewModel: ObservableObject {
             }
             // The reads owed are not kept waiting by the rest.
             async let reads: Void = runReadPhase(unread)
-            await queue.run(pass, skipping: runSkipped)
+            await queue.run(pass, maxConcurrent: lanes, skipping: runSkipped)
             // Phase 2 — the armed rows, through the engine directly. SERIALISED after phase 1, not
             // alongside it: running both mechanisms at once would put 2 × the batch width of gs
             // processes on the machine, and the spec bounds the total to one normal batch. One
@@ -1876,7 +1881,7 @@ final class QueueViewModel: ObservableObject {
             while true {
                 if !runCancelled,
                    queue.jobs.contains(where: { isStillQueued($0) && !runSkipped.contains($0.id) }) {
-                    await queue.run(pass, skipping: runSkipped)
+                    await queue.run(pass, maxConcurrent: lanes, skipping: runSkipped)
                 } else if let id = runIDs.first(where: switchesInFlight.contains) {
                     await waitToSwitch(id)
                     endSwitch(id)
@@ -2515,21 +2520,28 @@ final class QueueViewModel: ObservableObject {
         recompressTask = nil
     }
 
-    private var freeLanes: Int { max(1, SystemInfo.performanceCoreCount - queue.lanesHeld) }
+    private var freeLanes: Int { max(1, lanes - queue.lanesHeld) }
+
+    /// How many of the reads still owed run at once: one place is left for a file where there is one.
+    private var readsAtOnce: Int { min(Self.ocrConcurrency, max(1, lanes - 1)) }
 
     private func holdLanes(forReads count: Int) {
-        queue.lanesHeld = min(count, Self.ocrConcurrency)
+        queue.lanesHeld = min(count, readsAtOnce)
     }
 
     /// The rows whose read was cancelled: the OCR leg alone, onto the files they already delivered.
     private func runReadPhase(_ ids: [ToolJob.ID]) async {
         defer { holdLanes(forReads: 0) }
         guard !runCancelled, !ids.isEmpty else { return }
+        let atOnce = readsAtOnce
         let task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
-                for id in ids { group.addTask { await self?.readText(id) } }
+                for id in ids.prefix(atOnce) { group.addTask { await self?.readText(id) } }
+                var waiting = ids.dropFirst(atOnce).makeIterator()
                 var left = ids.count
                 while await group.next() != nil {
+                    // After a cancel too: each returns at once, and takes down its row's progress.
+                    if let id = waiting.next() { group.addTask { await self?.readText(id) } }
                     left -= 1
                     await self?.holdLanes(forReads: left)
                 }

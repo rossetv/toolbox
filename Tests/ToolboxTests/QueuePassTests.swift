@@ -1918,6 +1918,73 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 30) { !model.isRunning }
     }
 
+    /// A model that owes a read for each of three files, with every read from now on held.
+    private func owingReads(_ ocr: ResumedReads, lanes: Int) async throws -> HeavyEnv {
+        let env = try HeavyEnv(ocrEngine: ocr, lanes: lanes)
+        env.model.ocrOn = true
+        env.model.add(try copies(of: env.input, count: 3))
+        try await waitUntil(timeout: 10) { env.model.jobs.count == 3 }
+        env.model.compress()
+        try await waitUntil(timeout: 30) { !env.model.isRunning }
+        return env
+    }
+
+    /// With a single place, one file and one read still run side by side.
+    func testReadsAndFilesTogetherStayWithinTheWidth() async throws {
+        for (width, files, reads) in [(1, 1, 1), (2, 1, 1), (10, 8, 2)] {
+            let ocr = ResumedReads(base: StubOCREngine(document: added))
+            let env = try await owingReads(ocr, lanes: width)
+            let model = env.model
+            model.add(try copies(of: env.input, count: width + 1))
+            try await waitUntil(timeout: 20) { model.jobs.count == width + 4 }
+            let gate = Gate()
+            env.stub.gate = gate
+            ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+            let before = env.stub.callCount
+
+            model.compress()
+            try await waitUntil(timeout: 20) { ocr.heldCount >= reads && env.stub.callCount - before >= files }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(ocr.heldCount, reads, "reads at width \(width)")
+            XCTAssertEqual(env.stub.callCount - before, files, "files at width \(width)")
+
+            await ocr.gate.open()
+            await gate.open()
+            try await waitUntil(timeout: 30) { !model.isRunning }
+            XCTAssertEqual(ocr.heldCount, width + 4, "every file is read in the end, at width \(width)")
+        }
+    }
+
+    func testReadsStillOwedDoNotHoldUpANewFile() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        let new = try copies(of: env.input, count: 1)[0]
+        ocr.hold(allBut: new)
+        let id = try await env.addRow(new)
+
+        model.compress()
+
+        try await waitUntil(timeout: 20) { self.outcome(model, id)?.ocr == .added(pages: 1, skipped: 0) }
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+    }
+
+    func testCancelLeavesTheReadsNotYetBegunStillOwed() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount == 1 }
+        model.cancel()
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        XCTAssertEqual(model.jobs.map { outcome(model, $0.id)?.ocr }, [.cancelled, .cancelled, .cancelled])
+    }
+
     func testARedoMakesRoomForAReadBesideIt() async throws {
         let width = SystemInfo.performanceCoreCount
         let ocr = ResumedReads(base: StubOCREngine(document: added))
