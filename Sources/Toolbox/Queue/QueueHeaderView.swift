@@ -271,36 +271,6 @@ struct QueueHeaderView: View {
         return "\(percent)% \u{00B7} about \(DurationText.short(etaSeconds)) left"
     }
 
-    /// Delivered-of-total (spec §7): the numerator counts only rows that actually delivered
-    /// (terminal `.done`) — a `.failed` row never ran to completion and an unresolved problem row
-    /// never joined the run at all, so neither counts as "done" even though the batch is over.
-    /// Threads the real `inspections`/`skipped` through `QueueRowPartition.classify` — the shared
-    /// predicate, not synthesised empty state — even though `.delivered` ignores both today: a
-    /// future change to what "delivered" means only has this one call site to get right.
-    static func problemsHeadline(jobs: [ToolJob], inspections: [ToolJob.ID: RowInspection] = [:],
-                                 skipped: Set<ToolJob.ID> = []) -> String {
-        let done = jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skipped) == .delivered }.count
-        return "\(done) of \(jobs.count) files done"
-    }
-
-    /// Rows needing the user's attention: a run-time failure, or an add-time problem
-    /// (locked/missing/unreadable), that was never skipped or fixed — mirrors
-    /// `QueueView.screenState`'s own `hasFailed`/`hasUnresolvedProblem` via the same shared
-    /// `QueueRowPartition.classify`, so a skipped failed/problem row (resolved-by-skip) drops out
-    /// of this count exactly as it drops out of `.problems`, never stranding the header's claim.
-    static func problemsSubtitle(jobs: [ToolJob], inspections: [ToolJob.ID: RowInspection],
-                                 skipped: Set<ToolJob.ID> = [], savedSoFarBytes: Int) -> String {
-        let needAttention = jobs.filter { job in
-            switch QueueRowPartition.classify(job: job, inspections: inspections, skipped: skipped) {
-            case .failedActionable, .problemUnresolved: return true
-            case .delivered, .failedSkipped, .problemSkipped, .cleanPending, .cleanSkipped, .transient: return false
-            }
-        }.count
-        let savedPart = savedSoFarBytes > 0 ? "\(QueueByteFormat.string(savedSoFarBytes)) saved. " : ""
-        return needAttention == 1 ? "\(savedPart)One file needs something from you."
-                                  : "\(savedPart)\(needAttention) files need something from you."
-    }
-
     private var ellipsisMenu: some View {
         Menu {
             Button("Recent batches…", action: onRecentBatches)

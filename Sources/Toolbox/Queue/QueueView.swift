@@ -222,20 +222,10 @@ struct QueueView: View {
                 model: model, state: screenState,
                 onStart: { model.compress() },
                 onCancel: { model.cancel() },
-                onShowInFinder: { revealShipped() },
                 onChangeQuality: { activeSheet = .changeQuality },
                 onAddMore: { model.add(FilePicker.choosePDFs()) }
             )
         }
-    }
-
-    /// Reveals every row's delivered file, falling back to the originals when nothing shipped
-    /// (every row was already optimised) — mirrors the pre-redesign `CompressView`'s own fallback.
-    private func revealShipped() {
-        let outputs = model.jobs.compactMap { model.versions(for: $0)?.shipped?.url ?? $0.resultURL }
-        let urls = outputs.isEmpty ? model.jobs.map(\.url) : outputs
-        guard !urls.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     /// Drop is accepted in EVERY screen state, including mid-run (spec §6.5) — a thin, directly
@@ -272,8 +262,8 @@ struct QueueView: View {
     /// problem row (a locked/missing/unreadable file, or a run-time failure, the user has neither
     /// fixed nor skipped past) is left behind once the rest of the batch has finished. Every row
     /// is classified once via `QueueRowPartition.classify` — the one shared predicate
-    /// `QueueViewModel.healthyQueuedCount` and `QueueHeaderView.problemsSubtitle`/
-    /// `problemsHeadline` also derive from, so a skip resolves a row identically everywhere. A
+    /// `QueueViewModel.healthyQueuedCount` also derives from, so a skip resolves a row
+    /// identically everywhere. A
     /// skipped failed row or skipped problem row is resolved-by-skip and excluded from both
     /// `hasFailed` and `hasUnresolvedProblem`.
     ///

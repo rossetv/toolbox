@@ -166,33 +166,6 @@ final class QueueViewStateTests: XCTestCase {
                                              inspections: [:], skipped: [skippedFailed.id]), .ready)
     }
 
-    /// The other half of the two tests above: an unresolved failure correctly PINS the screen on
-    /// `.problems`, so that footer must itself carry Start — otherwise the clean pending row beside
-    /// it has an estimate, `canStart` is true, and no control on screen calls `compress()`. Screen
-    /// 10 keeps its own shape when nothing is runnable, and Start never leaks onto screen 06.
-    func testProblemsFooterOffersStartWhenCleanWorkRemains() async throws {
-        var failed = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
-        failed.state = .failed("Couldn't be compressed")
-        let added = ToolJob(url: URL(fileURLWithPath: "/tmp/added.pdf"))
-        let state = QueueView.screenState(jobs: [failed, added], isRunning: false, inspections: [:])
-        XCTAssertEqual(state, .problems, "sanity: the unresolved failure still owns the screen")
-
-        // `canStart` comes from a REAL model holding the same scenario — feeding a literal here
-        // proved nothing about the premise (r7 finding: the doc comment asserted "canStart is
-        // true" while the test never derived it). HeavyEnv supplies a working stub engine, so
-        // the derived value is the production predicate, not an assumption.
-        let env = try HeavyEnv()
-        env.model.add([try Fixtures.bornDigitalPDF()])
-        try await waitUntil(timeout: 5) { !env.model.jobs.isEmpty }
-        XCTAssertTrue(env.model.canStart, "sanity: the model sees runnable work in this scenario")
-        XCTAssertTrue(QueueFooterView.showsStart(state: state, canStart: env.model.canStart),
-                      "runnable work on a problems screen must have a Start to press")
-        XCTAssertFalse(QueueFooterView.showsStart(state: state, canStart: false),
-                       "nothing runnable ⇒ screen 10 renders exactly as designed, no dead control")
-        XCTAssertFalse(QueueFooterView.showsStart(state: .finished, canStart: true),
-                       "screen 06 offers Add More, never Start")
-    }
-
     // MARK: rows dim while Quality/OCR popover is open (spec §7, DESIGN.md §9 04/04b)
 
     func testRowsDimOpacityFullWhenNeitherPopoverIsOpen() {
@@ -1018,67 +991,6 @@ final class QueueViewStateTests: XCTestCase {
         let choosing = QueueRowsView.choosingVersion(descriptor)
         XCTAssertEqual(choosing.meta, "Choosing a version")
         XCTAssertNil(choosing.metaAccent)
-    }
-
-    // MARK: problems header count (spec §7) — delivered-of-total, never problem/failed rows counted as done
-
-    /// The exact repro: a `.failed` row and an unresolved `.locked` row must not inflate the
-    /// numerator — only the one row that actually delivered counts as "done".
-    func testProblemsHeadlineCountsOnlyDeliveredRowsNeverFailedOrUnresolved() {
-        var delivered = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
-        delivered.state = .done(RowOutcome(originalBytes: 100, finalBytes: 50, compress: .compressed(before: 100, after: 50)))
-        var failed = ToolJob(url: URL(fileURLWithPath: "/tmp/b.pdf"))
-        failed.state = .failed("Couldn't be compressed")
-        let locked = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
-        XCTAssertEqual(QueueHeaderView.problemsHeadline(jobs: [delivered, failed, locked]),
-                       "1 of 3 files done")
-    }
-
-    /// Screen 10's own render: five rows, three actually delivered — never "3 of 3" (row count),
-    /// always delivered-of-total.
-    func testProblemsHeadlineReadsDeliveredOfTotalNotRowCountOfRowCount() {
-        var jobs: [ToolJob] = []
-        for i in 0..<3 {
-            var job = ToolJob(url: URL(fileURLWithPath: "/tmp/done\(i).pdf"))
-            job.state = .done(RowOutcome(originalBytes: 100, finalBytes: 50, compress: .compressed(before: 100, after: 50)))
-            jobs.append(job)
-        }
-        jobs.append(ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf")))
-        jobs.append(ToolJob(url: URL(fileURLWithPath: "/tmp/missing.pdf")))
-        XCTAssertEqual(QueueHeaderView.problemsHeadline(jobs: jobs), "3 of 5 files done")
-    }
-
-    /// The paired sub-line partitions the SAME rows: 1 delivered, 1 locked-unresolved, 1
-    /// moved-unresolved (missing) ⇒ "1 of 3 files done" + "2 files need something from you".
-    func testProblemsHeadlineAndSubtitleAgreeOnTheSameRowPartition() {
-        var delivered = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
-        delivered.state = .done(RowOutcome(originalBytes: 100, finalBytes: 50, compress: .compressed(before: 100, after: 50)))
-        let locked = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
-        let moved = ToolJob(url: URL(fileURLWithPath: "/tmp/moved.pdf"))
-        let inspections = [locked.id: RowInspection(problem: .locked), moved.id: RowInspection(problem: .missing)]
-        let jobs = [delivered, locked, moved]
-
-        XCTAssertEqual(QueueHeaderView.problemsHeadline(jobs: jobs), "1 of 3 files done")
-        XCTAssertEqual(QueueHeaderView.problemsSubtitle(jobs: jobs, inspections: inspections, savedSoFarBytes: 0),
-                       "2 files need something from you.")
-    }
-
-    /// Finding C repro: a skipped `.failed` row and a skipped problem row are both
-    /// resolved-by-skip — the subtitle must drop them from "needs something from you", mirroring
-    /// `screenState`'s own skip semantics via the shared `QueueRowPartition`.
-    func testProblemsSubtitleDropsSkippedFailedAndSkippedProblemRows() {
-        var delivered = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
-        delivered.state = .done(RowOutcome(originalBytes: 100, finalBytes: 50, compress: .compressed(before: 100, after: 50)))
-        var skippedFailed = ToolJob(url: URL(fileURLWithPath: "/tmp/b.pdf"))
-        skippedFailed.state = .failed("Couldn't be compressed")
-        let skippedProblem = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
-        let inspections = [skippedProblem.id: RowInspection(problem: .locked)]
-        let jobs = [delivered, skippedFailed, skippedProblem]
-
-        XCTAssertEqual(QueueHeaderView.problemsSubtitle(jobs: jobs, inspections: inspections,
-                                                        skipped: [skippedFailed.id, skippedProblem.id],
-                                                        savedSoFarBytes: 0),
-                       "0 files need something from you.")
     }
 
     // MARK: words on a row

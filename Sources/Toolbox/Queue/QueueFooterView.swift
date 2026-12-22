@@ -15,11 +15,11 @@ struct QueueFooterView: View {
     let state: QueueScreenState
     let onStart: () -> Void
     let onCancel: () -> Void
-    let onShowInFinder: () -> Void
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var folderMenu = PopUpMenu.Anchor()
     /// The last estimate that covered every file then ready.
     @State private var held: Estimate?
 
@@ -107,7 +107,7 @@ struct QueueFooterView: View {
     private func finderButton(_ folders: [SettledList.DeliveredFolder], primary: Bool) -> some View {
         let several = folders.count > 1
         let title = several ? "Show in Finder \u{25BE}" : "Show in Finder"
-        let action = { several ? Self.chooseFolder(folders) : folders.first.map(Self.show) ?? () }
+        let action = { several ? chooseFolder(folders) : folders.first.map(Self.show) ?? () }
         Group {
             if primary {
                 PrimaryButton(title: title, action: action)
@@ -115,18 +115,17 @@ struct QueueFooterView: View {
                 SecondaryButton(title: title, action: action)
             }
         }
+        .background(folderMenu.marker)
         .accessibilityLabel("Show in Finder")
         .accessibilityHint(several ? "Opens a menu of folders" : "")
     }
 
     // MARK: Show in Finder
 
-    private static func chooseFolder(_ folders: [SettledList.DeliveredFolder]) {
-        let menu = NSMenu()
-        for (title, folder) in zip(folderTitles(folders), folders) {
-            menu.addItem(ActionMenuItem(title: title) { show(folder) })
-        }
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    private func chooseFolder(_ folders: [SettledList.DeliveredFolder]) {
+        PopUpMenu.show(zip(Self.folderTitles(folders), folders).map { title, folder in
+            .action(title: title, run: { Self.show(folder) })
+        }, below: folderMenu)
     }
 
     /// Looked at only when asked for, so drawing never touches the disk.
@@ -209,14 +208,6 @@ struct QueueFooterView: View {
         return Estimate(line: model.settled.place, ids: readyIDs)
     }
 
-    /// Whether the problems screen still has work that Start could run.
-    static func showsStart(state: QueueScreenState, canStart: Bool) -> Bool {
-        switch state {
-        case .problems: return canStart
-        default: return false
-        }
-    }
-
     // MARK: pure, testable copy
 
     /// Screen 03's subline: the divergence note (DESIGN.md §9 04c) whenever any row has its
@@ -268,24 +259,8 @@ struct QueueFooterView: View {
     }
 }
 
-/// A menu entry that runs a closure.
-private final class ActionMenuItem: NSMenuItem {
-    private let run: () -> Void
-
-    init(title: String, run: @escaping () -> Void) {
-        self.run = run
-        super.init(title: title, action: #selector(fire), keyEquivalent: "")
-        target = self
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) { fatalError("not decoded") }
-
-    @objc private func fire() { run() }
-}
-
 #Preview("Footer – Ready") {
     QueueFooterView(model: QueueViewModel(), state: .ready,
-                    onStart: {}, onCancel: {}, onShowInFinder: {}, onChangeQuality: {}, onAddMore: {})
+                    onStart: {}, onCancel: {}, onChangeQuality: {}, onAddMore: {})
         .frame(width: 900)
 }
