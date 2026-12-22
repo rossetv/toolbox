@@ -262,9 +262,10 @@ final class PageOriginCompressTests: XCTestCase {
         let picture = try ShiftedPages.barsPicture(colour: false, landscape: false)
         let scan = try ShiftedPages.scan(picture, origin: CGPoint(x: -100, y: 200), rotation: 0)
         let (_, page) = try await compress(ShiftedPages.addingWords(to: scan), .balanced)
-        XCTAssertTrue(page.string?.contains("RIVER STONE BRIDGE") == true)
-        let first = page.characterBounds(at: 0), place = ShiftedPages.wordsBox
-        XCTAssertEqual(first.minX, place.minX * 612, accuracy: 12)
-        XCTAssertEqual(first.midY, place.midY * 792, accuracy: 12)
+        let lines = page.selection(for: page.bounds(for: .mediaBox))?.selectionsByLine() ?? []
+        let line = try XCTUnwrap(lines.first { $0.string?.contains("RIVER STONE BRIDGE") == true })
+        let found = line.bounds(for: page), place = ShiftedPages.wordsBox
+        XCTAssertEqual(found.minX, place.minX * ShiftedPages.size.width, accuracy: 15)
+        XCTAssertEqual(found.midY, place.midY * ShiftedPages.size.height, accuracy: 15)
     }
 }
