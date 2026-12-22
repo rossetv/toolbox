@@ -38,12 +38,12 @@ enum PDFWriterError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .cannotRead: return "The PDF could not be read."
+        case .cannotRead: return "Toolbox couldn't open this PDF, so no text was added."
         case .sameFile: return "The output path would overwrite the input."
-        case .malformedPDF: return "The PDF structure could not be parsed."
+        case .malformedPDF: return "Toolbox can't add text to this PDF."
         case .unsupportedStructure:
-            return "This PDF uses a compressed object layout that OCR cannot amend."
-        case .inputTooLarge: return "The PDF is too large for OCR to process safely."
+            return "Toolbox can't add text to this kind of PDF."
+        case .inputTooLarge: return "Too large to make searchable. Split it and try again."
         }
     }
 }
@@ -151,26 +151,30 @@ struct PDFWriter {
 
     /// Write the mapped original to `output` in bounded chunks, then `extra`.
     private static func stream(_ data: Data, to output: URL, appending extra: Data = Data()) throws {
-        let manager = FileManager.default
-        if manager.fileExists(atPath: output.path) { try manager.removeItem(at: output) }
-        _ = manager.createFile(atPath: output.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: output)
-        var closed = false
-        // Best-effort cleanup for the early-throw paths only; the success path closes loudly
-        // below — a failed close can mean unflushed bytes, which must surface as an error,
-        // not vanish into a `try?`.
-        defer { if !closed { try? handle.close() } }
+        do {
+            let manager = FileManager.default
+            if manager.fileExists(atPath: output.path) { try manager.removeItem(at: output) }
+            try Data().write(to: output)
+            let handle = try FileHandle(forWritingTo: output)
+            var closed = false
+            // Best-effort cleanup for the early-throw paths only; the success path closes loudly
+            // below — a failed close can mean unflushed bytes, which must surface as an error,
+            // not vanish into a `try?`.
+            defer { if !closed { try? handle.close() } }
 
-        let chunk = 1 << 22                            // 4 MiB
-        var offset = data.startIndex
-        while offset < data.endIndex {
-            let end = min(offset + chunk, data.endIndex)
-            try handle.write(contentsOf: data[offset..<end])
-            offset = end
+            let chunk = 1 << 22                            // 4 MiB
+            var offset = data.startIndex
+            while offset < data.endIndex {
+                let end = min(offset + chunk, data.endIndex)
+                try handle.write(contentsOf: data[offset..<end])
+                offset = end
+            }
+            if !extra.isEmpty { try handle.write(contentsOf: extra) }
+            try handle.close()
+            closed = true
+        } catch {
+            throw SaveFailure(error, saving: output)
         }
-        if !extra.isEmpty { try handle.write(contentsOf: extra) }
-        try handle.close()
-        closed = true
     }
 
     /// Everything appended after the original bytes: the new objects, the new xref section and

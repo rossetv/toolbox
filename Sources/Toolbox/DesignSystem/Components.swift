@@ -590,7 +590,7 @@ enum EscapeDepth {
 }
 
 @MainActor
-private enum EscapeResponders {
+enum EscapeResponders {
     private struct Entry {
         let id: UUID
         let depth: EscapeDepth
@@ -604,11 +604,16 @@ private enum EscapeResponders {
         stack.append(Entry(id: id, depth: depth, action: action))
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return event }   // Escape
+            guard takes(keyCode: event.keyCode, under: NSApp.modalWindow) else { return event }
             guard let top = frontmost else { return event }
             top.action()
             return nil                                        // handled: stop dispatch
         }
+    }
+
+    /// Escape, unless a modal window such as the quit question is up: that one answers it itself.
+    static func takes(keyCode: UInt16, under modalWindow: NSWindow?) -> Bool {
+        keyCode == 53 && modalWindow == nil
     }
 
     /// The last-registered popover if any is open, else the last-registered anything. `stack` is

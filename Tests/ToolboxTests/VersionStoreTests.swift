@@ -344,4 +344,17 @@ final class VersionStoreTests: XCTestCase {
                        [.shipped: true, .originalReference: false],
                        "an unknown row is a no-op and no card is written by implication")
     }
+
+    /// Anything that cannot be shown to be the file as written counts as changed.
+    func testOnlyTheFileExactlyAsWrittenCountsAsDelivered() throws {
+        let (store, _, root) = try makeStore()
+        let url = try file(root, "out.pdf", bytes: 100)
+        XCTAssertFalse(store.isAsDelivered(url), "nothing is known about a file never noted")
+
+        store.noteDelivered(url)
+        XCTAssertTrue(store.isAsDelivered(url))
+
+        try Data(repeating: 0x42, count: 100).write(to: url, options: .atomic)
+        XCTAssertFalse(store.isAsDelivered(url), "a same-size save is still a change")
+    }
 }

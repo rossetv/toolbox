@@ -38,10 +38,30 @@ final class WindowSetupFocusTests: XCTestCase {
 
     private var windows: [NSWindow] = []
 
+    private static let frameName = "ToolboxMainWindow"
+    private static let frameKey = "NSWindow Frame \(frameName)"
+    private var savedFrameBefore: String?
+
+    override func setUp() {
+        super.setUp()
+        savedFrameBefore = UserDefaults.standard.string(forKey: Self.frameKey)
+        // The test host's own window holds the name, and only one window can.
+        for window in NSApp.windows where window.frameAutosaveName == Self.frameName {
+            window.setFrameAutosaveName("")
+        }
+    }
+
     override func tearDown() {
-        for window in windows { window.close() }
+        for window in windows { release(window) }
         windows = []
+        UserDefaults.standard.set(savedFrameBefore, forKey: Self.frameKey)
         super.tearDown()
+    }
+
+    /// Only one window can own an autosave name, so give it up before closing.
+    private func release(_ window: NSWindow) {
+        window.setFrameAutosaveName("")
+        window.close()
     }
 
     private func makeWindow(content: NSView) -> NSWindow {
@@ -81,6 +101,43 @@ final class WindowSetupFocusTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         } while Date() < deadline
         return condition()
+    }
+
+    // MARK: - The window's size
+
+    /// One launch: SwiftUI hands over a window with a full-size content view, which is then
+    /// configured and, at quit, closed.
+    private func launch(minSize: NSSize) -> (frame: NSRect, content: NSSize) {
+        let window = makeWindow(content: NSView())
+        window.styleMask.insert(.fullSizeContentView)
+        WindowSetup.configure(window, minSize: minSize)
+        XCTAssertEqual(window.frameAutosaveName, Self.frameName)
+        let result = (window.frame, window.contentRect(forFrameRect: window.frame).size)
+        release(window)
+        return result
+    }
+
+    func testTheFrameThePersonLeftComesBackLaunchAfterLaunch() {
+        let left = NSRect(x: 60, y: 80, width: 640, height: 480)
+        let donor = NSWindow(contentRect: .zero, styleMask: [.titled, .resizable],
+                             backing: .buffered, defer: false)
+        donor.isReleasedWhenClosed = false
+        donor.setFrame(left, display: false)
+        donor.saveFrame(usingName: Self.frameName)
+
+        for _ in 1...3 {
+            XCTAssertEqual(launch(minSize: NSSize(width: 400, height: 300)).frame, left)
+        }
+    }
+
+    func testAFirstLaunchOpensAtThePreferredSizeAndStaysThere() {
+        UserDefaults.standard.removeObject(forKey: Self.frameKey)
+
+        let first = launch(minSize: NSSize(width: 400, height: 300))
+        let second = launch(minSize: NSSize(width: 400, height: 300))
+
+        XCTAssertEqual(first.content, WindowSetup.preferredSize)
+        XCTAssertEqual(second.frame.size, first.frame.size)
     }
 
     // MARK: - The arming observer

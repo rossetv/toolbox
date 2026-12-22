@@ -177,7 +177,7 @@ final class HistoryStoreTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: envelope).write(to: fileURL)
 
         let store = HistoryStore(directory: root)
-        XCTAssertTrue(store.batches.isEmpty, "a non-file folderURL must fail the whole envelope, not be adopted")
+        XCTAssertTrue(store.batches.isEmpty, "a non-file folderURL must be dropped, not adopted")
     }
 
     // MARK: day grouping
@@ -240,6 +240,48 @@ final class HistoryStoreTests: XCTestCase {
                           "a record after the foreign read now owns the file")
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: afterRecord) as? [String: Any])
         XCTAssertEqual(object["version"] as? Int, 1)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("history-backup-1.json")),
+                       originalBytes, "the foreign file is kept beside the new one")
+    }
+
+    // MARK: damaged files
+
+    func testOneBadEntryIsDroppedAndTheRestAndTheLifetimeTotalSurvive() throws {
+        let root = try tempRoot()
+        let fileURL = root.appendingPathComponent("history.json")
+        let store = HistoryStore(directory: root)
+        let good = batch(savedBytes: 100)
+        store.record(good)
+        store.record(batch(savedBytes: 200))
+        var envelope = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        var batches = try XCTUnwrap(envelope["batches"] as? [[String: Any]])
+        batches[0]["fileCount"] = "three"
+        envelope["batches"] = batches
+        try JSONSerialization.data(withJSONObject: envelope).write(to: fileURL)
+        let damaged = try Data(contentsOf: fileURL)
+
+        let reloaded = HistoryStore(directory: root)
+        XCTAssertEqual(reloaded.batches, [good])
+        XCTAssertEqual(reloaded.lifetimeSavedBytes, 300)
+
+        reloaded.clearList()
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("history-backup-1.json")),
+                       damaged)
+    }
+
+    func testEveryUnreadableFileIsKeptUnderItsOwnName() throws {
+        let root = try tempRoot()
+        for text in ["first damage", "second damage"] {
+            try Data(text.utf8).write(to: root.appendingPathComponent("history.json"))
+            HistoryStore(directory: root).record(batch())
+        }
+
+        for (name, text) in [("history-backup-1.json", "first damage"),
+                             ("history-backup-2.json", "second damage")] {
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8),
+                           text)
+        }
     }
 
     func testMissingFileStartsEmpty() throws {
@@ -247,5 +289,169 @@ final class HistoryStoreTests: XCTestCase {
         let store = HistoryStore(directory: root)
         XCTAssertTrue(store.batches.isEmpty)
         XCTAssertEqual(store.lifetimeSavedBytes, 0)
+    }
+
+    // MARK: what a run records
+
+    private func add(_ urls: [URL], to model: QueueViewModel) async throws {
+        let expected = model.jobs.count + urls.count
+        model.add(urls)
+        try await waitUntil(timeout: 10) { model.jobs.count == expected }
+    }
+
+    private func run(_ model: QueueViewModel) async throws {
+        model.compress()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+    }
+
+    func testAFileWithNothingToGainCountsAsDone() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in
+            .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)
+        }
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+
+        let entry = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, 1])
+        XCTAssertNil(entry.failureNote)
+    }
+
+    func testARedoneFileCountsAsDoneBesideANewOne() async throws {
+        let env = try HeavyEnv()
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
+        let entry = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual([entry.successCount, entry.fileCount], [2, 2])
+    }
+
+    func testTheNoteCountsFailuresAndSaysTheirRealCause() async throws {
+        let engine = HeldEngine()
+        engine.failure = CocoaError(.fileWriteNoPermission)
+        let history = HistoryStore(directory: try tempRoot())
+        let gone = try Fixtures.imagePDF()
+        for (files, moved, note) in [([try Fixtures.imagePDF(), try Fixtures.imagePDF()], nil, "2 failed"),
+                                     ([gone], gone, "one had moved")] as [([URL], URL?, String)] {
+            let model = try heldModel(engine, history: history)
+            try await add(files, to: model)
+            if let moved { try FileManager.default.removeItem(at: moved) }
+            try await run(model)
+            XCTAssertEqual(history.batches.first?.failureNote, note)
+        }
+    }
+
+    func testACancelledRunSaysWhatWasSkippedAndNeverStarted() async throws {
+        let width = SystemInfo.performanceCoreCount
+        // One file finishes, `width` are held, two never get a turn; one more is skipped.
+        let files = try (0..<(width + 4)).map { _ in try Fixtures.bornDigitalPDF(pages: 1, lines: 2) }
+        let engine = HeldEngine { $0 != files[0] }
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(engine, history: history)
+        try await add(files, to: model)
+        model.setSkipped(true, for: model.jobs[width + 3].id)
+        model.compress()
+        try await waitUntil(timeout: 20) {
+            model.runFinishedCount == 1
+                && model.jobs.filter { if case .running = $0.state { return true }; return false }.count == width
+        }
+        model.cancel()
+        await engine.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        let entry = try XCTUnwrap(history.batches.first)
+        XCTAssertTrue(entry.cancelled)
+        XCTAssertEqual(entry.successCount, 1)
+        XCTAssertEqual(entry.failureNote, "cancelled, one skipped, 2 not started")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, width + 3])
+    }
+
+    func testTheSavingRecordedIsTheDeliveredVersions() async throws {
+        let suite = "history-saving-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let env = try HeavyEnv(defaults: defaults)
+        env.model.rebuildWithoutAsking = true
+        // The photographs are delivered first and the rebuilt scan parked beside them.
+        env.stub.script = { _, _ in
+            .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 3_000,
+                                      compress: .compressed(before: 9_000, after: 3_000),
+                                      shippedVariant: .plain,
+                                      runnerUp: RetainedVariant(kind: .mrc, bytes: 4_000,
+                                                                searchable: false)),
+                  shippedBytes: 3_000, runnerUpBytes: 4_000)
+        }
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        try await waitUntil(timeout: 10) {
+            env.model.jobs.first.flatMap { env.model.displayedSizes(for: $0) }?.after == 4_000
+        }
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
+    }
+
+    func testANoteAboutAFileThatWasDeliveredIsNotAFailure() async throws {
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(HeldEngine(), history: history)
+        model.preset = .balanced
+        let gone = try Fixtures.imagePDF()
+        try await add([try Fixtures.imagePDF(), gone], to: model)
+        try await run(model)
+        // Edited since delivery: the redo keeps it, says so, and writes beside it.
+        let edited = try XCTUnwrap(model.jobs.first?.resultURL)
+        try Data("edited".utf8).write(to: edited)
+        try FileManager.default.removeItem(at: gone)
+
+        model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+
+        let entry = try XCTUnwrap(history.batches.first)
+        XCTAssertEqual(entry.failureNote, "one had moved")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [2, 3])
+    }
+
+    func testAFileThatFailedEarlierAndWasSkippedIsNotReportedAgain() async throws {
+        let engine = HeldEngine()
+        engine.failure = CocoaError(.fileWriteNoPermission)
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(engine, history: history)
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+        model.setSkipped(true, for: model.jobs[0].id)
+
+        engine.failure = nil
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+
+        XCTAssertEqual(history.batches.count, 2)
+        XCTAssertNil(history.batches.first?.failureNote)
+    }
+
+    func testACancelledRunCountsARedoThatNeverStarted() async throws {
+        let files = try (0..<3).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[2] }
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(engine, history: history)
+        model.preset = .balanced
+        try await add([files[0]], to: model)
+        try await run(model)
+
+        model.preset = .smallestSize
+        try await add([files[1], files[2]], to: model)
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+        model.cancel()
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let entry = try XCTUnwrap(history.batches.first)
+        XCTAssertEqual(entry.failureNote, "cancelled, one not started")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, 3])
     }
 }

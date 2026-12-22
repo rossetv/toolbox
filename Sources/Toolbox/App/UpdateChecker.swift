@@ -11,12 +11,12 @@ import Foundation
 /// exception to the no-network posture; see README "Good to know").
 ///
 /// On launch, fetches the latest GitHub release tag and compares it against the running
-/// version. If newer, the UI shows an update banner. The banner's button is user-initiated
-/// and performs a full self-update through `SelfUpdater` (spec §6.10) — download, checksum
-/// verification, mount, aside-swap, relaunch — mirroring `scripts/install.sh` step for step.
+/// version. If newer, the UI shows an update banner. Updating is the person's choice, in two
+/// steps through `SelfUpdater` (spec §6.10): one press downloads and checks the release, and a
+/// second, "Restart to update", swaps the app and relaunches.
 ///
-/// The trust anchor is HTTPS to GitHub and nothing else: the DMG is self-signed, so no code
-/// signature can be verified. Both URLs this type hands on — the release page and the DMG
+/// The trust anchor is HTTPS to GitHub and nothing else. The app is self-signed: verifying its
+/// signature proves the copy is whole, not who made it. Both URLs this type hands on — the release page and the DMG
 /// asset — are therefore pinned to `https` + `github.com` exactly, here, at the one place a
 /// hostile API response could redirect the user or the downloader. (`pinnedDMGURL` carries a
 /// DEBUG-only, env-gated loopback carve-out for spec §11's empirical relaunch verification —
@@ -36,6 +36,13 @@ final class UpdateChecker: ObservableObject {
     }
 
     @Published private(set) var available: Release?
+    /// A version whose banner was closed after a failed update: hidden until the app is next
+    /// opened, not for good.
+    @Published var hiddenForNow: String?
+
+    enum Outcome: Equatable {
+        case available, upToDate, failed
+    }
 
     /// Injected so tests can stub the network; the default performs the real request.
     private let fetchLatest: () async throws -> Data
@@ -64,14 +71,31 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
+    /// The launch check: silent unless there is something newer.
     func check(currentVersion: String? = nil) async {
+        _ = await fetch(currentVersion: currentVersion)
+    }
+
+    /// A check the person asked for: it answers, and brings back a banner dismissed earlier.
+    func checkNow(currentVersion: String? = nil, store: UserDefaults = .standard) async -> Outcome {
+        let outcome = await fetch(currentVersion: currentVersion)
+        // The key `UpdateBannerView` records the dismissed version under.
+        if outcome == .available {
+            store.removeObject(forKey: "bannerDismissed")
+            hiddenForNow = nil
+        }
+        return outcome
+    }
+
+    private func fetch(currentVersion: String?) async -> Outcome {
         let current = currentVersion
             ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             ?? "0"
         guard let data = try? await fetchLatest(),
-              let release = Self.parseRelease(data),
-              Self.isNewer(release.version, than: current) else { return }
+              let release = Self.parseRelease(data) else { return .failed }
+        guard Self.isNewer(release.version, than: current) else { return .upToDate }
         available = release
+        return .available
     }
 
     /// Extract the tag, page URL and DMG asset from a GitHub `releases/latest` payload.
