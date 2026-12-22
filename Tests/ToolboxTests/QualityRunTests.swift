@@ -108,6 +108,19 @@ final class QualityRunTests: XCTestCase {
         return files
     }
 
+    /// `count` files at Smallest, each with its Balanced version kept, but for those at `lost`.
+    private func changedOnce(_ count: Int, lost: Set<Int> = [], _ env: Env) async throws -> [URL] {
+        let files = try await finished(count, env), model = env.model
+        await model.changeQuality(to: .smallestSize, ids: Set(model.jobs.map(\.id)))
+        try await finish(model)
+        for index in lost {
+            try FileManager.default.removeItem(
+                at: try XCTUnwrap(model.versions(for: model.jobs[index])?.previous?.url))
+        }
+        env.engine.inputs = []
+        return files
+    }
+
     private func id(_ index: Int, _ model: QueueViewModel) -> ToolJob.ID { model.jobs[index].id }
 
     private func shipped(_ index: Int, _ model: QueueViewModel) throws -> FileVersion {
@@ -364,6 +377,25 @@ final class QualityRunTests: XCTestCase {
         XCTAssertEqual(try (0...3).map { try delivered($0, model) }, Array(repeating: balanced, count: 4))
         XCTAssertEqual(model.jobs.map { model.qualityStanding(of: $0.id) },
                        Array(repeating: .changed, count: 4))
+    }
+
+    func testAKeptVersionOfAnotherDocumentIsNotPutBackOnceTheOriginalHasGone() async throws {
+        let env = try env(), model = env.model
+        let files = try await changedOnce(1, env)
+        try Data(contentsOf: try Fixtures.bornDigitalPDF(pages: 2, lines: 5)).write(to: files[0])
+        await model.changeQuality(to: .maximumQuality, ids: [id(0, model)])
+        try await finish(model)
+        let inUse = try shipped(0, model)
+        XCTAssertEqual(inUse.preset, .maximumQuality, "precondition")
+        XCTAssertEqual(model.versions(for: model.jobs[0])?.previous?.preset, .balanced, "precondition")
+        try FileManager.default.removeItem(at: files[0])
+
+        XCTAssertNil(model.qualityFiles().first?.held)
+        await model.changeQuality(to: .balanced, ids: [id(0, model)])
+        XCTAssertEqual(try shipped(0, model), inUse)
+
+        model.preset = .balanced
+        XCTAssertNotEqual(model.recompressState(for: model.jobs[0]), .instantSwitch(.balanced))
     }
 
     func testAFileWhoseOriginalHasGoneIsNotSentToTheRun() async throws {

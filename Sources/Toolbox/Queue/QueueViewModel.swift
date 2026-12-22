@@ -3582,12 +3582,8 @@ final class QueueViewModel: ObservableObject {
         // version can only come back by being made again. Checked on every read rather than cached,
         // exactly as `isOriginalMissing` is and for the same reason — there is no file watcher, so
         // a stored answer would go stale silently — and reached only by a row whose parked preset
-        // already matches the target. Nor is the version of another document this one at that
-        // quality.
-        // A copy of the original carries the row's quality but was never compressed at it.
-        if let previous = row.previous, previous.preset == target, previous.variant != .original,
-           FileManager.default.fileExists(atPath: previous.url.path),
-           !Self.isFromAnotherOriginal(previous, now: FileStamp(job.url)) {
+        // already matches the target.
+        if row.previous?.preset == target, keptVersion(of: row, original: job.url) != nil {
             return .instantSwitch(target)
         }
         return .armed(target)

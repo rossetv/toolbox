@@ -90,12 +90,21 @@ extension QueueViewModel {
         return file
     }
 
-    /// The version kept from earlier, while it can still be swapped with the delivered file.
-    private func held(_ row: RowVersions, original: URL) -> QualityChange.Held? {
-        guard let kept = row.previous, kept.variant != .original, let shipped = row.shipped,
+    /// The version kept from earlier, while it is on disk and of the same document as the file in use.
+    func keptVersion(of row: RowVersions, original: URL) -> FileVersion? {
+        // A copy of the original carries the row's quality but was never compressed at it.
+        guard let kept = row.previous, kept.variant != .original,
               FileManager.default.fileExists(atPath: kept.url.path),
-              FileManager.default.fileExists(atPath: shipped.url.path),
-              !kept.isFromAnotherOriginal(than: FileStamp(original)) else { return nil }
+              !kept.isFromAnotherOriginal(than: FileStamp(original)),
+              // Which still shows when the original itself has gone.
+              !kept.isFromAnotherOriginal(than: row.shipped?.source) else { return nil }
+        return kept
+    }
+
+    /// The same, while there is a delivered file to swap it with.
+    private func held(_ row: RowVersions, original: URL) -> QualityChange.Held? {
+        guard let shipped = row.shipped, FileManager.default.fileExists(atPath: shipped.url.path),
+              let kept = keptVersion(of: row, original: original) else { return nil }
         return QualityChange.Held(quality: kept.preset, bytes: kept.bytes)
     }
 }

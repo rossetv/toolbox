@@ -57,7 +57,8 @@ struct VersionFact: Equatable {
     /// The quality, where the name does not already say it.
     let quality: String?
     let state: State
-    /// Made from the original before it changed. For the original itself: the file in its place is
+    /// Made from the original before it changed, or, once that has gone, from another document than
+    /// the version in use. For the original itself: the file in its place is
     /// no longer the one the version in use was made from.
     let isFromAnotherOriginal: Bool
 }
@@ -76,7 +77,7 @@ extension QueueViewModel {
             let madeFrom = key == .originalReference ? row.shipped : version
             return VersionFact(key: key, version: version, name: name, quality: quality,
                                state: state(of: key, version, in: row, job: job, original: original),
-                               isFromAnotherOriginal: madeFrom?.isFromAnotherOriginal(than: original) ?? false)
+                               isFromAnotherOriginal: madeFrom?.isFromAnotherOriginal(than: original ?? row.shipped?.source) ?? false)
         }
     }
 

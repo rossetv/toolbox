@@ -266,6 +266,24 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertEqual(try facts(model, id)[.runnerUp]?.state, .lost(remakeAt: nil))
     }
 
+    func testAVersionOfAnotherDocumentIsStillToldAsOneOnceTheOriginalHasGone() async throws {
+        let env = try env()
+        let model = env.model
+        model.preset = .balanced
+        let id = try await finishedRow(env)
+        model.preset = .smallestSize
+        try await finish(model)
+        try Data(contentsOf: try Fixtures.bornDigitalPDF(pages: 2)).write(to: env.input)
+        model.preset = .maximumQuality
+        try await finish(model)
+        try FileManager.default.removeItem(at: env.input)
+
+        let facts = try facts(model, id)
+
+        XCTAssertEqual(facts[.previous]?.isFromAnotherOriginal, true)
+        XCTAssertEqual(facts[.shipped]?.isFromAnotherOriginal, false)
+    }
+
     func testALostPreviousVersionNamesTheQualityThatWouldMakeItAgain() async throws {
         let env = try env()
         let model = env.model
