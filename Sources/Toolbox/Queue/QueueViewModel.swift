@@ -110,6 +110,13 @@ final class QueueViewModel: ObservableObject {
     /// The waiting questions the person has put off: the rows still offer them.
     @Published private(set) var postponedScans: Set<ToolJob.ID> = []
 
+    /// The waiting questions with a version gone from the disk when it was last looked at.
+    @Published private var scansMissingAVersion: Set<ToolJob.ID> = []
+    /// Rows whose question the person has answered, until that answer has taken effect.
+    private var answersUnderWay: Set<ToolJob.ID> = []
+    /// Rows a saved preference is switching.
+    private var settlingByPreference: Set<ToolJob.ID> = []
+
     /// What a scan that came out two ways keeps, remembered between launches. Choose with
     /// `setScanPreference`, which also answers the questions already waiting.
     @Published private(set) var scanPreference: ScanPreference {
@@ -678,9 +685,19 @@ final class QueueViewModel: ObservableObject {
     // MARK: the scan-rebuild consent (spec §7 Scan choice)
 
     /// The scans still to be asked about, oldest first: those not put off whose two versions are
-    /// both still the choice.
+    /// both still the choice, and were on disk when last looked for.
     var waitingScans: [ToolJob.ID] {
-        pendingConsents.filter { !postponedScans.contains($0) && isScanUnanswered($0) }
+        pendingConsents.filter {
+            !postponedScans.contains($0) && !scansMissingAVersion.contains($0) && isScanUnanswered($0)
+        }
+    }
+
+    private func lookForWaitingScans() {
+        let missing = Set(pendingConsents.filter { id in
+            guard let pair = versionStore.versions(for: id)?.scanPair else { return false }
+            return [pair.sharp, pair.paper].contains { !FileManager.default.fileExists(atPath: $0.url.path) }
+        })
+        if missing != scansMissingAVersion { scansMissingAVersion = missing }
     }
 
     /// Whether this row still has its question to answer, put off or not.
@@ -693,20 +710,50 @@ final class QueueViewModel: ObservableObject {
         if pendingConsents.contains(id) { postponedScans.insert(id) }
     }
 
-    /// Remember what to do with such scans. Anything but asking also answers every waiting one.
+    /// Remember what to do with such scans. Anything but asking also answers every waiting one
+    /// whose versions are there. What the person chose for a file is never taken back.
     func setScanPreference(_ preference: ScanPreference) async {
         scanPreference = preference
         guard let kept = preference.variant, !isUpdating() else { return }
-        for id in pendingConsents {
+        defer { lookForWaitingScans() }
+        // A file being read or made again can take minutes, which the others need not wait for.
+        let busy = switchesInFlight
+        let waiting = pendingConsents
+        for id in waiting.filter({ !busy.contains($0) }) + waiting.filter(busy.contains) {
             // Chosen again while an earlier file waited its turn.
             guard scanPreference == preference else { return }
             if isScanUnanswered(id) {
-                await resolveConsent(id, keeping: kept)
+                await settle(id, keeping: kept)
             } else {
                 // Another version is in use by now, which no preference takes away.
                 pendingConsents.removeAll { $0 == id }
             }
         }
+    }
+
+    /// Answers a waiting question by the saved preference. The question stays until that is done, so
+    /// that a version chosen by hand meanwhile can answer it first.
+    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async {
+        await waitToSwitch(id)
+        guard pendingConsents.contains(id), scanPreference.variant == kept, isFinishedFileThere(id),
+              let pair = versionStore.versions(for: id)?.scanPair,
+              pair.shipped.variant == kept || FileManager.default.fileExists(
+                atPath: (kept == .mrc ? pair.sharp : pair.paper).url.path) else {
+            endSwitch(id)
+            return
+        }
+        settlingByPreference.insert(id)
+        _ = await keep(kept, for: id)
+        settlingByPreference.remove(id)
+    }
+
+    /// Puts back a question whose answer did not take effect, while there is still a choice.
+    private func askAgain(_ id: ToolJob.ID, at place: Int) {
+        guard switchFailures[id] == nil, versionStore.versions(for: id)?.scanPair != nil else { return }
+        if !pendingConsents.contains(id) {
+            pendingConsents.insert(id, at: min(place, pendingConsents.count))
+        }
+        lookForWaitingScans()
     }
 
     /// Ask about this row's scan, or, where the person has chosen for every scan, settle it.
@@ -716,16 +763,32 @@ final class QueueViewModel: ObservableObject {
         guard let pair = versionStore.versions(for: id)?.scanPair else { return }
         // A new pair is a new question, whatever was put off about the last one.
         postponedScans.remove(id)
+        scansMissingAVersion.remove(id)
         guard let kept = scanPreference.variant else {
             // One entry per row: the question reads the row's CURRENT versions.
             if !pendingConsents.contains(id) { pendingConsents.append(id) }
             return
         }
         pendingConsents.removeAll { $0 == id }
+        // An answer still waiting its turn is about to choose between these two.
+        guard pair.shipped.variant != kept, !answersUnderWay.contains(id) else { return }
         // The guard is taken HERE, synchronously, and never inside the task: a switch or a Clear
         // could otherwise get between.
-        guard pair.shipped.variant != kept, beginSwitch(id) else { return }
-        Task { await keep(kept, for: id) }
+        guard beginSwitch(id) else {
+            // Something else was already waiting for the row: look again after it.
+            Task {
+                await waitToSwitch(id)
+                endSwitch(id)
+                surfaceConsent(for: id)
+            }
+            return
+        }
+        settlingByPreference.insert(id)
+        Task {
+            let isKept = await keep(kept, for: id)
+            settlingByPreference.remove(id)
+            if !isKept { askAgain(id, at: .max) }
+        }
     }
 
     /// Take the row's switch guard, or refuse because something else already holds it. Every
@@ -735,6 +798,15 @@ final class QueueViewModel: ObservableObject {
     private func beginSwitch(_ id: ToolJob.ID) -> Bool {
         guard !switchesInFlight.contains(id) else { return false }
         switchesInFlight.insert(id)
+        return true
+    }
+
+    /// Take the row's switch guard for a version chosen by hand. The person's choice comes after a
+    /// preference that is switching the row, so it waits for that; anything else refuses it, and so
+    /// does a choice already waiting.
+    private func beginSwitchByHand(_ id: ToolJob.ID) async -> Bool {
+        guard settlingByPreference.remove(id) != nil else { return beginSwitch(id) }
+        await waitToSwitch(id)
         return true
     }
 
@@ -764,16 +836,19 @@ final class QueueViewModel: ObservableObject {
     /// The person's answer to a scan's question. Both files are already on disk, so the choice is
     /// an instant version switch.
     ///
-    /// The row leaves the queue before the switch is attempted: a choice the user has just made
-    /// must not be asked again if the swap fails. A failure is reported beside the row instead.
+    /// The row leaves the queue before the switch is attempted, so that no preference answers it
+    /// meanwhile. A failure is reported beside the row and puts the question back.
     func resolveConsent(_ id: ToolJob.ID, keeping kind: EngineVariant) async {
         // Ahead of the removal: a choice refused here is still the user's to make. A question
         // already answered is not: two taps on the buttons must land one switch.
-        guard !isUpdating(), pendingConsents.contains(id) else { return }
-        pendingConsents.removeAll { $0 == id }
+        guard !isUpdating(), let place = pendingConsents.firstIndex(of: id) else { return }
+        pendingConsents.remove(at: place)
+        answersUnderWay.insert(id)
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
-        await keep(kind, for: id)
+        let isKept = await keep(kind, for: id)
+        answersUnderWay.remove(id)
+        if !isKept { askAgain(id, at: place) }
     }
 
     /// The consent sheet's form of the same answer.
@@ -781,9 +856,11 @@ final class QueueViewModel: ObservableObject {
         await resolveConsent(id, keeping: keepRebuilt ? .mrc : .plain)
     }
 
-    /// Put `kind` in use and record what that changes. The caller holds the row's guard.
-    private func keep(_ kind: EngineVariant, for id: ToolJob.ID) async {
-        await keepVariant(kind, for: id)
+    /// Put `kind` in use and record what that changes. The caller holds the row's guard, which this
+    /// releases. Returns whether `kind` is in use, which answers the row's question.
+    private func keep(_ kind: EngineVariant, for id: ToolJob.ID) async -> Bool {
+        let isKept = await keepVariant(kind, for: id)
+        if isKept { pendingConsents.removeAll { $0 == id } }
         // A run still on records what was chosen, or corrects the earlier entry when it ends.
         if runIDs.contains(id) {
             runAnswered.insert(id)
@@ -791,6 +868,7 @@ final class QueueViewModel: ObservableObject {
             settleTotal([id])
             correctHistory(for: id)
         }
+        return isKept
     }
 
     /// Make `kind` the delivered file, when the row is not already shipping it. The caller holds
@@ -800,12 +878,12 @@ final class QueueViewModel: ObservableObject {
     /// membership rather than `useVersion`'s `!isRunning` guard: that guard exists to keep a switch
     /// away from a recompress commit for the same row, and this row's work is over. Membership is
     /// also what keeps a later popover switch, and `⊗ Clear`, from interleaving with this one.
-    private func keepVariant(_ kind: EngineVariant, for id: ToolJob.ID) async {
+    private func keepVariant(_ kind: EngineVariant, for id: ToolJob.ID) async -> Bool {
         defer { endSwitch(id) }
         guard let job = jobs.first(where: { $0.id == id }),
-              let row = versions(for: job),
-              let shipped = row.shipped, shipped.variant != kind,
-              let parked = row.runnerUp, parked.variant == kind else { return }
+              let row = versions(for: job), let shipped = row.shipped else { return false }
+        if shipped.variant == kind { return true }
+        guard let parked = row.runnerUp, parked.variant == kind else { return false }
 
         do {
             try await makeShipped(.runnerUp, for: job)
@@ -814,9 +892,10 @@ final class QueueViewModel: ObservableObject {
             // report. An explicit choice never fails silently, and the version they still
             // have is named so the message is actionable.
             reportKeptVersion(id, error)
-            return
+            return false
         }
         publishJobs()
+        return true
     }
 
     /// Every QUEUED row of this run that has reached a terminal state. Separate from
@@ -1696,6 +1775,7 @@ final class QueueViewModel: ObservableObject {
     /// Nothing watches the disk, so files that were away are looked for again when the app comes
     /// forward.
     func lookForReturnedFiles() {
+        lookForWaitingScans()
         for job in queue.jobs where isStillQueued(job) && inspections[job.id]?.problem == .missing
             && FileManager.default.fileExists(atPath: job.url.path) {
             scheduleEstimate(for: job)
@@ -3828,9 +3908,10 @@ final class QueueViewModel: ObservableObject {
     /// With no room to keep the version it takes away, the switch is refused and nothing changes.
     private func useOriginalReference(for job: ToolJob) async {
         guard !isRunning, !isUpdating() else { return }
-        // Checked and set in this synchronous prefix, before the first await — a second tap must
-        // observe the guard already taken.
-        guard !switchesInFlight.contains(job.id) else { return }
+        // Checked and set in this synchronous prefix, before anything is waited for — a second tap
+        // must observe the guard already taken.
+        guard await beginSwitchByHand(job.id) else { return }
+        defer { endSwitch(job.id) }
         guard let row = versions(for: job),
               let shipped = row.shipped,
               let originalURL = row.originalURL,
@@ -3839,9 +3920,6 @@ final class QueueViewModel: ObservableObject {
               // changed is not the original.
               shipped.variant != .original
                 || Self.isFromAnotherOriginal(shipped, now: FileStamp(originalURL)) else { return }
-
-        switchesInFlight.insert(job.id)
-        defer { endSwitch(job.id) }
 
         let fm = FileManager.default
         guard fm.fileExists(atPath: shipped.url.path) else {
@@ -3970,9 +4048,24 @@ final class QueueViewModel: ObservableObject {
         // first switch lands would otherwise interleave two swaps on the same paths off-main-actor.
         // `switchesInFlight` is `@Published`, so inserting/removing it already republishes the
         // view on its own — no `publishJobs()` call is needed purely to reflect membership.
-        // Must be checked and set in this synchronous prefix, before the first `await`.
-        guard beginSwitch(job.id) else { return false }
-        return await putInUse(slot, for: job)
+        // Must be checked and set in this synchronous prefix, before anything is waited for.
+        func version(in slot: VersionSlot) -> FileVersion? {
+            slot == .runnerUp ? versions(for: job)?.runnerUp : versions(for: job)?.previous
+        }
+        let wanted = version(in: slot)
+        guard await beginSwitchByHand(job.id) else { return false }
+        // A preference that was switching the row may have moved the version to another place.
+        func isWanted(_ version: FileVersion?) -> Bool {
+            guard let version, let wanted else { return false }
+            return version.variant == wanted.variant && version.preset == wanted.preset
+                && version.bytes == wanted.bytes && version.source == wanted.source
+        }
+        let places: [VersionSlot] = [slot, .runnerUp, .previous]
+        guard let place = places.first(where: { isWanted(version(in: $0)) }) else {
+            endSwitch(job.id)
+            return isWanted(versions(for: job)?.shipped)
+        }
+        return await putInUse(place, for: job)
     }
 
     /// The switch itself. The caller holds the row's guard, which this releases.

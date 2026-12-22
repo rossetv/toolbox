@@ -152,7 +152,134 @@ final class ScanChoiceTests: XCTestCase {
                        "a saved answer never takes back what was chosen by hand")
     }
 
+    // MARK: a choice by hand beside a saved answer
+
+    private func untilSwitching(_ model: QueueViewModel) async {
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+    }
+
+    func testASavedAnswerGivenDuringASwitchByHandLeavesThatChoice() async throws {
+        let env = try env(), model = env.model
+        let id = try await finishedRow(env)
+        let job = try job(model, id)
+
+        let choice = Task { await model.useVersion(.runnerUp, for: job) }
+        await untilSwitching(model)
+        await model.setScanPreference(.sharpText)
+        _ = await choice.value
+
+        XCTAssertEqual(try row(model, id).shipped?.variant, .plain)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
+    func testASavedAnswerGivenWhileTheChosenVersionIsMadeAgainLeavesThatChoice() async throws {
+        let env = try env(), model = env.model
+        let first = try await finishedRow(env)
+        let second = try await finishedRow(env, try Fixtures.blankPDF())
+        try FileManager.default.removeItem(at: try XCTUnwrap(row(model, first).runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+        await model.useVersion(.runnerUp, for: try job(model, first))
+        XCTAssertTrue(model.isRebuildingVersion, "precondition")
+
+        let always = Task { await model.setScanPreference(.sharpText) }
+        try await waitUntil(timeout: 5) { !model.pendingConsents.contains(second) }
+        XCTAssertEqual(model.pendingConsents, [first], "the others are settled without waiting for it")
+        await gate.open()
+        await always.value
+        try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(try row(model, first).shipped?.variant, .plain)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
+    func testAnAnswerByHandDuringASavedOneHasTheLastWord() async throws {
+        let env = try env(), model = env.model
+        let id = try await finishedRow(env)
+
+        let always = Task { await model.setScanPreference(.realPaper) }
+        await untilSwitching(model)
+        await model.resolveConsent(id, keeping: .mrc)
+        await always.value
+
+        XCTAssertEqual(try row(model, id).shipped?.variant, .mrc)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
+    func testAVersionChosenWhileASavedAnswerSwitchesTheRowIsTheOneInUse() async throws {
+        for (key, variant) in [(VersionCardKey.originalReference, EngineVariant.original), (.runnerUp, .plain)] {
+            let env = try env(), model = env.model
+            let id = try await finishedRow(env)
+            let job = try job(model, id)
+
+            let always = Task { await model.setScanPreference(.realPaper) }
+            await untilSwitching(model)
+            await model.useCard(key, for: job)
+            await always.value
+
+            XCTAssertEqual(try row(model, id).shipped?.variant, variant)
+        }
+    }
+
+    func testASavedAnswerGivenAsAFreshPairLandsSettlesThatPair() async throws {
+        let env = try env(), model = env.model
+        model.preset = .balanced
+        let id = try await finishedRow(env)
+        model.preset = .smallestSize
+        model.compress()
+        await untilSwitching(model)
+        await model.setScanPreference(.realPaper)
+        try await waitUntil(timeout: 15) { !model.isRunning && model.switchesInFlight.isEmpty }
+
+        let shipped = try XCTUnwrap(row(model, id).shipped)
+        XCTAssertEqual(shipped.variant, .plain)
+        XCTAssertEqual(shipped.preset, .smallestSize)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
+    func testAnAnswerThatCannotBeCarriedOutLeavesTheQuestion() async throws {
+        let env = try env(), model = env.model
+        let id = try await finishedRow(env)
+        let folder = try XCTUnwrap(row(model, id).shipped?.url).deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        await model.resolveConsent(id, keeping: .plain)
+        XCTAssertNotNil(model.recompressErrors[id])
+        XCTAssertEqual(model.waitingScans, [id])
+        await model.setScanPreference(.realPaper)
+        XCTAssertEqual(model.waitingScans, [id])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        await model.setScanPreference(.realPaper)
+        XCTAssertEqual(try row(model, id).shipped?.variant, .plain)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
     // MARK: which questions wait
+
+    func testAScanWithAVersionGoneFromDiskIsNeitherCountedNorSettledUntilItIsBack() async throws {
+        let env = try env(), model = env.model
+        let id = try await finishedRow(env)
+        let parked = try XCTUnwrap(row(model, id).runnerUp?.url)
+        let shipped = try XCTUnwrap(row(model, id).shipped?.url)
+
+        for url in [parked, shipped] {
+            let away = url.appendingPathExtension("away")
+            try FileManager.default.moveItem(at: url, to: away)
+            model.lookForReturnedFiles()
+            XCTAssertEqual(model.waitingScans, [])
+
+            await model.setScanPreference(.realPaper)
+            XCTAssertEqual(model.pendingConsents, [id])
+            XCTAssertNil(model.recompressErrors[id])
+            XCTAssertEqual(try row(model, id).shipped?.variant, .mrc)
+
+            try FileManager.default.moveItem(at: away, to: url)
+            model.lookForReturnedFiles()
+            XCTAssertEqual(model.waitingScans, [id])
+        }
+    }
 
     func testAPostponedQuestionIsNotCountedUntilTheScanComesOutAgain() async throws {
         let env = try env()

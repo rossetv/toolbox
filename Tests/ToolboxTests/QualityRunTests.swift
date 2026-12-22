@@ -350,6 +350,28 @@ final class QualityRunTests: XCTestCase {
         XCTAssertEqual(try (0...1).map { try delivered($0, model) }, [balanced, balanced])
     }
 
+    func testAnAnswerForEveryScanDuringAChangeLeavesTheNewQualityInUse() async throws {
+        let env = try env(), model = env.model
+        let files = try files(1)
+        env.engine.scans = Set(files)
+        model.preset = .balanced
+        model.add(files)
+        model.compress()
+        try await finish(model)
+        await model.changeQuality(to: .smallestSize, ids: [id(0, model)])
+        try await finish(model)
+        XCTAssertEqual(model.waitingScans, [id(0, model)], "precondition")
+
+        let change = Task { await model.changeQuality(to: .balanced, ids: [id(0, model)]) }
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+        await model.setScanPreference(.realPaper)
+        await change.value
+
+        XCTAssertEqual(try shipped(0, model).preset, .balanced)
+        XCTAssertEqual(try delivered(0, model), balanced)
+        XCTAssertEqual(model.qualityStanding(of: id(0, model)), .changed)
+    }
+
     func testStartPutsBackTheKeptVersionsACancelLeftAlongWithNewFiles() async throws {
         let env = try env(), model = env.model
         _ = try await changedOnce(2, env)
