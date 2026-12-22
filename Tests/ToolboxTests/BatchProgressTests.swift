@@ -312,6 +312,51 @@ final class BatchProgressTests: XCTestCase {
         try await waitUntil(timeout: 15) { !model.isRunning }
     }
 
+    /// Reads the first file it is given in a second and holds the rest.
+    private struct OneReadThenHeld: OCRing {
+        let base: StubOCREngine
+        let gate = Gate()
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            // No progress: a held read must say nothing about how fast reading is.
+            let document = try await base.recognise(input, options: options, progress: { _ in })
+            if base.recogniseCallCount == 1 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } else {
+                await gate.wait()
+                try Task.checkCancellation()
+            }
+            return document
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try base.append(recognised, to: target, output: output)
+        }
+    }
+
+    func testTheTimeLeftCountsTheFilesStillToBeRead() async throws {
+        let ocr = OneReadThenHeld(base: StubOCREngine(document: recognition()))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        model.add(try (0..<8).map { _ in try Fixtures.imagePDF() })
+        try await waitUntil(timeout: 10) {
+            model.jobs.count == 8 && model.jobs.allSatisfy { model.pageCount(for: $0) != nil }
+        }
+
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+
+        // Seven one-page files left, two at a time, at a second a page or more.
+        let left = try XCTUnwrap(model.batchProgress?.etaSeconds)
+        XCTAssertGreaterThanOrEqual(left, 4)
+        model.cancel()
+        await ocr.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertEqual(model.batchProgress?.etaSeconds, left)
+    }
+
     func testCancelHoldsTheBarAndTheTimeLeftWhereTheyWere() async throws {
         let files = try (0..<2).map { _ in try Fixtures.imagePDF() }
         let engine = HeldEngine { $0 == files[1] }

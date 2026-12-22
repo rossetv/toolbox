@@ -296,6 +296,11 @@ final class QueueViewModel: ObservableObject {
     private var runRedoDegraded: Set<ToolJob.ID> = []
     /// The waiting rows this run leaves out, until one is dropped again.
     private var runSkipped: Set<ToolJob.ID> = []
+    /// Rows holding a reading slot, rows whose read is over, and what the finished reads took.
+    private var readingRows: Set<ToolJob.ID> = []
+    private var readRows: Set<ToolJob.ID> = []
+    private var readSeconds = 0.0
+    private var readPages = 0.0
     /// Rows whose read was refused because their files are no longer what it needs.
     private var refusedReads: Set<ToolJob.ID> = []
 
@@ -918,9 +923,42 @@ final class QueueViewModel: ObservableObject {
             guard case .running = job.state else { return nil }
             return rowETASeconds(for: job.id)
         }.max() ?? 0
+        // The rate so far says nothing of reading that has yet to start, which is far slower.
+        let reading = isRunning ? readingSecondsLeft() ?? 0 : 0
         batchProgress = BatchProgress(fraction: lastBatchFraction ?? 0,
-                                      etaSeconds: lastDisplayedETASeconds.map { max($0, slowestRow) },
+                                      etaSeconds: lastDisplayedETASeconds.map {
+                                          max($0, slowestRow, reading)
+                                      },
                                       savedSoFarBytes: savedSoFarBytes)
+    }
+
+    /// How long the run's reading still to come will take at the rate seen so far, or nil when no
+    /// page has been read or none is left.
+    private func readingSecondsLeft() -> Int? {
+        var seconds = readSeconds
+        var done = readPages
+        var left = 0.0
+        var rows = 0
+        for id in runIDs where !runCompleted.contains(id) && !readRows.contains(id)
+            && effectiveVerbs(for: id).ocr {
+            let pages = Double(inspections[id]?.pageCount ?? 1)
+            var read = 0.0
+            if readingRows.contains(id), let span = legSpans[id],
+               case .running(let composed) = jobs.first(where: { $0.id == id })?.state {
+                let raw = min(1, max(0, (composed - span.start) / span.width))
+                // As for a row's own time left, too little of a leg says nothing.
+                if raw >= 0.1 {
+                    seconds += Date().timeIntervalSince(span.began)
+                    done += raw * pages
+                    read = raw
+                }
+            }
+            left += pages * (1 - read)
+            rows += 1
+        }
+        guard done > 0, left > 0 else { return nil }
+        let together = Double(min(Self.ocrConcurrency, rows))
+        return max(1, Int((seconds / done * left / together).rounded(.up)))
     }
 
     /// Whether this row's compress leg attempts the scan rebuild (Rung 2/3) — mirrors
@@ -1608,6 +1646,10 @@ final class QueueViewModel: ObservableObject {
         runRedoStarted = []
         runRedoFailed = []
         runRedoDegraded = []
+        readingRows = []
+        readRows = []
+        readSeconds = 0
+        readPages = 0
         runCancelled = false
         // `batchRowIDs` — unlike `runIDs` — is deliberately NOT reset when this run ends, so
         // `batchProgress` keeps describing it until `clearFinished()` clears the queue. The
@@ -1863,7 +1905,7 @@ final class QueueViewModel: ObservableObject {
         // recognised runs they produce are already hundreds of megabytes at width 2 (the bound
         // `OCRViewModel` pinned, inherited here with its rationale).
         await acquireOCRSlot(for: job.id, start: ocrStart, width: ocrWidth)
-        defer { releaseOCRSlot() }
+        defer { releaseOCRSlot(for: job.id) }
 
         // `delivers: true` means this leg is the ONLY thing the row will ship: a recognise or
         // append failure here must fail the whole job and give back both reserved names, exactly
@@ -2105,6 +2147,7 @@ final class QueueViewModel: ObservableObject {
                 ocrLegWaiters.append(continuation)
             }
         }
+        readingRows.insert(id)
         // Begins with the slot, so the row's time left never counts the wait.
         legSpans[id] = LegSpan(leg: .ocr, start: start, width: width, began: Date())
         publishJobs()
@@ -2112,7 +2155,13 @@ final class QueueViewModel: ObservableObject {
 
     /// Hand the slot straight to the next waiter rather than decrementing and re-incrementing — the
     /// gap between the two would let a third leg in ahead of one already queued.
-    private func releaseOCRSlot() {
+    private func releaseOCRSlot(for id: ToolJob.ID) {
+        readingRows.remove(id)
+        readRows.insert(id)
+        if !Task.isCancelled, let span = legSpans[id], let pages = inspections[id]?.pageCount {
+            readSeconds += Date().timeIntervalSince(span.began)
+            readPages += Double(pages)
+        }
         if ocrLegWaiters.isEmpty {
             ocrLegsInFlight -= 1
         } else {
@@ -2277,7 +2326,7 @@ final class QueueViewModel: ObservableObject {
         // The same width-2 bound the batch leg takes: a re-run phase runs one engine call per
         // performance core, and the recognised runs behind each are hundreds of megabytes.
         await acquireOCRSlot(for: id, start: start, width: width)
-        defer { releaseOCRSlot() }
+        defer { releaseOCRSlot(for: id) }
         // The wait for a slot outlasts a Cancel.
         guard !Task.isCancelled else {
             outcome.ocr = .cancelled
