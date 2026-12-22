@@ -99,7 +99,7 @@ enum OCROutcome: Equatable {
     /// The batch was cancelled between the legs: the compress delivery was atomic and is banked,
     /// so the row keeps its file and says so honestly (spec §6.5).
     case cancelled
-    /// Recognition failed, with the user-facing message.
+    /// The read, or adding its text to the file, failed — with the user-facing reason.
     case failed(String)
 }
 
