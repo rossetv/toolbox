@@ -393,4 +393,64 @@ final class HistoryStoreTests: XCTestCase {
 
         XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
     }
+
+    func testANoteAboutAFileThatWasDeliveredIsNotAFailure() async throws {
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(HeldEngine(), history: history)
+        model.preset = .balanced
+        let gone = try Fixtures.imagePDF()
+        try await add([try Fixtures.imagePDF(), gone], to: model)
+        try await run(model)
+        // Edited since delivery: the redo keeps it, says so, and writes beside it.
+        let edited = try XCTUnwrap(model.jobs.first?.resultURL)
+        try Data("edited".utf8).write(to: edited)
+        try FileManager.default.removeItem(at: gone)
+
+        model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+
+        let entry = try XCTUnwrap(history.batches.first)
+        XCTAssertEqual(entry.failureNote, "one had moved")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [2, 3])
+    }
+
+    func testAFileThatFailedEarlierAndWasSkippedIsNotReportedAgain() async throws {
+        let engine = HeldEngine()
+        engine.failure = CocoaError(.fileWriteNoPermission)
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(engine, history: history)
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+        model.setSkipped(true, for: model.jobs[0].id)
+
+        engine.failure = nil
+        try await add([try Fixtures.imagePDF()], to: model)
+        try await run(model)
+
+        XCTAssertEqual(history.batches.count, 2)
+        XCTAssertNil(history.batches.first?.failureNote)
+    }
+
+    func testACancelledRunCountsARedoThatNeverStarted() async throws {
+        let files = try (0..<3).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[2] }
+        let history = HistoryStore(directory: try tempRoot())
+        let model = try heldModel(engine, history: history)
+        model.preset = .balanced
+        try await add([files[0]], to: model)
+        try await run(model)
+
+        model.preset = .smallestSize
+        try await add([files[1], files[2]], to: model)
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+        model.cancel()
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let entry = try XCTUnwrap(history.batches.first)
+        XCTAssertEqual(entry.failureNote, "cancelled, one not started")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, 2])
+    }
 }

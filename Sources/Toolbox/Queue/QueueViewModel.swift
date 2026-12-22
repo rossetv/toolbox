@@ -286,6 +286,10 @@ final class QueueViewModel: ObservableObject {
     /// progress bar and does NOT re-declare it; this is its single declaration, placed where the
     /// first writer lives.
     private var runCompleted: Set<ToolJob.ID> = []
+    /// The redone and resumed rows the run got to, and those where that work did not come off.
+    /// `recompressErrors` cannot say: it also carries notes about files that were delivered.
+    private var runRedoStarted: Set<ToolJob.ID> = []
+    private var runRedoFailed: Set<ToolJob.ID> = []
 
     /// The rows of the run currently in flight — queued and armed alike. The progress bar's
     /// denominator: a recompress of 2 rows among 5 finished ones must open at 0%, not 60%.
@@ -771,11 +775,12 @@ final class QueueViewModel: ObservableObject {
         guard let settings = lockedRun, let batchStart = batchStartTime else { return }
         let jobsByID = Dictionary(uniqueKeysWithValues: queue.jobs.map { ($0.id, $0) })
         // A row the run was cancelled before reaching is not part of what the batch did.
-        let neverStarted = runQueuedIDs.filter { id in
+        let neverStarted = Set(runIDs.filter { id in
+            guard runQueuedIDs.contains(id) else { return !runRedoStarted.contains(id) }
             guard let job = jobsByID[id], isStillQueued(job) else { return false }
             return (rowStartTimes[id] ?? .distantPast) < batchStart
-        }
-        guard runQueuedIDs.count > neverStarted.count else { return }
+        })
+        guard !runQueuedIDs.isSubset(of: neverStarted) else { return }
         var savedBytes = 0
         var searchableCount = 0
         var successCount = 0
@@ -790,7 +795,8 @@ final class QueueViewModel: ObservableObject {
             }
             // Cancelled before it was done.
             guard runCompleted.contains(id), case .done(let outcome) = job.state else { continue }
-            if recompressErrors[id] != nil {
+            // A switch that lost the delivered file leaves the row done in the queue.
+            if runRedoFailed.contains(id) || switchFailures[id] != nil {
                 failures.append(failureCause(of: job))
                 continue
             }
@@ -1564,6 +1570,8 @@ final class QueueViewModel: ObservableObject {
             reservations[id]?.alternate.map { (id, $0) }
         })
         let skipped = skippedRows
+        // Only those this run would have worked on: not ones that failed or finished before.
+        let skippedWaiting = queue.jobs.filter { isStillQueued($0) && skipped.contains($0.id) }.count
         runIDs = queuedIDs + plans.map(\.id) + unread
         // The queued subset is tracked separately: see `runQueuedIDs`. An armed row is `.done`
         // throughout, so only `recompress` may mark one finished.
@@ -1578,6 +1586,8 @@ final class QueueViewModel: ObservableObject {
         let enteringRunIDs = Set(runIDs)
         recompressErrors = recompressErrors.filter { !enteringRunIDs.contains($0.key) }
         runCompleted = []
+        runRedoStarted = []
+        runRedoFailed = []
         runCancelled = false
         // `batchRowIDs` — unlike `runIDs` — is deliberately NOT reset when this run ends, so
         // `batchProgress` keeps describing it until `clearFinished()` clears the queue. The
@@ -1638,7 +1648,7 @@ final class QueueViewModel: ObservableObject {
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
-            recordBatchHistory(skipped: skipped.count)
+            recordBatchHistory(skipped: skippedWaiting)
             heldNames = []
             lockedRun = nil
             runIDs = []
@@ -2137,6 +2147,7 @@ final class QueueViewModel: ObservableObject {
     private func readText(_ id: ToolJob.ID) async {
         await waitToSwitch(id)
         var interrupted = Task.isCancelled
+        if !interrupted { runRedoStarted.insert(id) }
         defer {
             recompressProgress[id] = nil
             if !interrupted { runCompleted.insert(id) }
@@ -2149,11 +2160,13 @@ final class QueueViewModel: ObservableObject {
               let row = versionStore.versions(for: id), let shipped = row.shipped else { return }
         guard FileManager.default.fileExists(atPath: job.url.path) else {
             recompressErrors[id] = "The original file is no longer where it was"
+            runRedoFailed.insert(id)
             return
         }
         // A file that is not the one delivered is the user's now, and is not written to.
         guard versionStore.isAsDelivered(shipped.url) else {
             recompressErrors[id] = "The compressed file has moved or changed, so no text was added."
+            runRedoFailed.insert(id)
             return
         }
         // What is parked now, which a version switch may have changed since the pass.
@@ -2260,11 +2273,13 @@ final class QueueViewModel: ObservableObject {
 
     private func recompress(_ plan: RecompressPlan, engine: any Compressing) async {
         let fm = FileManager.default
+        runRedoStarted.insert(plan.id)
         // A recompress always reads the ORIGINAL input (D2 — never the compressed output), so a
         // missing original stops this row before it starts; its shipped result and versions stay
         // exactly as they are, and the rest of the batch is unaffected (R10).
         guard fm.fileExists(atPath: plan.url.path) else {
             recompressErrors[plan.id] = "The original file is no longer where it was"
+            runRedoFailed.insert(plan.id)
             runCompleted.insert(plan.id)
             publishJobs()
             return
@@ -2353,6 +2368,7 @@ final class QueueViewModel: ObservableObject {
             reportSwitchFailure(plan.id, stranded.localizedDescription)
         } catch {
             discardArtefacts(of: plan)
+            runRedoFailed.insert(plan.id)
             // An explicit button press NEVER fails silently (R12), and the version they kept is
             // named so the message is actionable. Every error reaching here left the shipped file
             // exactly as it was — `promote`'s contract guarantees it for every throw except
