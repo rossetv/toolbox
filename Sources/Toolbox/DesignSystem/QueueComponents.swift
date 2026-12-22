@@ -833,10 +833,11 @@ struct QueueRow<Trailing: View>: View {
         isActive ? Theme.Colors.accent : Theme.Colors.textTertiary
     }
 
-    /// Without the name, which the row's group already says.
+    /// Names the file although the group does too: VoiceOver's lists show this element on its own.
     private var accessibilityLabel: String {
-        guard let metaAccent else { return meta }
-        return "\(meta), \(metaAccent.text)"
+        var label = "\(name), \(meta)"
+        if let metaAccent { label += ", \(metaAccent.text)" }
+        return label
     }
 }
 
