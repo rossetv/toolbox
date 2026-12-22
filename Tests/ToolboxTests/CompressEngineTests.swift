@@ -705,6 +705,20 @@ extension CompressEngineTests {
             input, engine: CompressEngine(runner: TestSupport.BytesRunner(bytes: candidate)))
     }
 
+    func testAnAttachedFileLostOnAFullDiskBlamesTheDisk() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("kept", to: page)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: page)),
+                                    freeSpace: { _ in 0 })
+        let output = input.deletingLastPathComponent().appendingPathComponent("full.pdf")
+        do {
+            _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual((error as? SaveFailure)?.reason, .startupDiskFull, "\(error)")
+        }
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         let original = try Data(contentsOf: input)
