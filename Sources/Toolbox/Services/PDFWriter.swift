@@ -188,9 +188,7 @@ struct PDFWriter {
         geometry: [Int: PageGeometry]) throws -> Data
     where C.Element == UInt8, C.Index == Int {
 
-        let topLevel = try indexTopLevelObjects(bytes)
-        let index = ObjectIndex(topLevel: topLevel,
-                                packed: indexObjectStreams(bytes, topLevel: topLevel))
+        let index = try indexObjects(bytes)
         let root = try findRoot(bytes, objects: index)
         let pageObjs = try orderedPageObjects(bytes, objects: index, root: root)
 
@@ -705,7 +703,7 @@ struct PDFWriter {
     /// Everything an object number can resolve against — the two places an object can live.
     /// An object lifted out of a compressed object stream.
     struct PackedObject: Equatable {
-        /// The object's dictionary bytes.
+        /// The object's bytes: a dictionary, or a whole number such as a stream's `/Length`.
         let bytes: [UInt8]
         /// Byte position of the containing `/ObjStm`'s own `N G obj` header. This is what makes a
         /// packed definition comparable against a top-level one: recency in a PDF is file order,
@@ -730,6 +728,34 @@ struct PDFWriter {
     private static let streamKW = Array("stream".utf8)
     private static let endstreamKW = Array("endstream".utf8)
 
+    /// Every object of the file, from both places.
+    ///
+    /// A stream's `/Length` may be another object, further on in the file or packed in an object
+    /// stream, so a first pass cannot know it and has to look for `endstream`. The second pass
+    /// has the lengths, so data that holds `endstream` itself cannot end a stream early.
+    static func indexObjects<C: RandomAccessCollection>(_ b: C) throws -> ObjectIndex
+    where C.Element == UInt8, C.Index == Int {
+        func index(_ topLevel: [Int: IndexedObject]) -> ObjectIndex {
+            ObjectIndex(topLevel: topLevel, packed: indexObjectStreams(b, topLevel: topLevel))
+        }
+        let first = index(try indexTopLevelObjects(b))
+
+        var integers: [Int: Int] = [:]
+        for (num, info) in first.topLevel {
+            if let token = PDFSyntax.readToken(b, from: info.bodyStart), token.end <= info.bodyEnd {
+                integers[num] = PDFSyntax.parseInt(token.bytes)
+            }
+        }
+        for (num, object) in first.packed
+        where object.containerStart > first.topLevel[num]?.headerStart ?? -1 {
+            integers[num] = PDFSyntax.parseInt(object.bytes)
+        }
+        guard !integers.isEmpty else { return first }
+
+        let topLevel = try indexTopLevelObjects(b, integers: integers)
+        return topLevel == first.topLevel ? first : index(topLevel)
+    }
+
     /// Index every top-level `N G obj … endobj`, in one forward pass that honours PDF's lexical
     /// rules: comments, literal strings and hex strings are skipped, keywords must sit at token
     /// boundaries, and a stream body is skipped by its dictionary's `/Length`.
@@ -740,8 +766,10 @@ struct PDFWriter {
     /// phantom stream body and swallow the object headers after it. And the body's extent comes
     /// from `/Length` wherever that is a usable direct integer, so an `endstream` byte sequence
     /// occurring *inside* attacker-controlled binary image data cannot end the skip early and let
-    /// a planted `N G obj` override the file's real object of that number.
-    static func indexTopLevelObjects<C: RandomAccessCollection>(_ b: C) throws -> [Int: IndexedObject]
+    /// a planted `N G obj` override the file's real object of that number. `integers` holds the
+    /// objects known to be whole numbers, for a `/Length` that is a reference.
+    static func indexTopLevelObjects<C: RandomAccessCollection>(
+        _ b: C, integers: [Int: Int] = [:]) throws -> [Int: IndexedObject]
     where C.Element == UInt8, C.Index == Int {
         var result: [Int: IndexedObject] = [:]
         var open: (num: Int, gen: Int, headerStart: Int, bodyStart: Int)?
@@ -771,7 +799,8 @@ struct PDFWriter {
                 if depth == 0, let s = dictStart { lastDict = s..<i; dictStart = nil }
             case 0x73 where PDFSyntax.isKeyword(b, at: i, streamKW):
                 if let d = lastDict, PDFSyntax.skipSpace(b, from: d.upperBound) == i,
-                   let end = streamExtentEnd(b, dictAt: d.lowerBound, keywordEnd: i + streamKW.count) {
+                   let end = streamExtentEnd(b, dictAt: d.lowerBound, keywordEnd: i + streamKW.count,
+                                             integers: integers) {
                     i = end
                 } else {
                     i += streamKW.count
@@ -805,9 +834,9 @@ struct PDFWriter {
     ///
     /// `/Length` is preferred and verified — if `endstream` really is where `/Length` says the
     /// body ends, the extent is trustworthy even for binary payloads. Files with a wrong or
-    /// indirect `/Length` do exist, so the fallback is a *token-bounded* search for `endstream`.
+    /// unresolvable `/Length` do exist, so the fallback is a search: see `isSearchedEndstream`.
     private static func streamExtentEnd<C: RandomAccessCollection>(
-        _ b: C, dictAt: Int, keywordEnd: Int) -> Int?
+        _ b: C, dictAt: Int, keywordEnd: Int, integers: [Int: Int]) -> Int?
     where C.Element == UInt8, C.Index == Int {
         // PDF 32000-1 §7.3.8.1: the keyword is followed by CRLF or LF (a lone CR is tolerated).
         var bodyStart = keywordEnd
@@ -815,17 +844,38 @@ struct PDFWriter {
         if b[bodyStart] == 0x0D { bodyStart += 1 }
         if bodyStart < b.endIndex, b[bodyStart] == 0x0A { bodyStart += 1 }
 
-        if let length = PDFSyntax.dictInt(of: "Length", in: b, dictAt: dictAt),
+        let length = PDFSyntax.dictInt(of: "Length", in: b, dictAt: dictAt)
+            ?? PDFSyntax.dictRef(of: "Length", in: b, dictAt: dictAt).flatMap { integers[$0.num] }
+        if let length,
            let bodyEnd = addingWithinBounds(bodyStart, length, limit: b.endIndex) {
             let after = PDFSyntax.skipSpace(b, from: bodyEnd)
-            if PDFSyntax.isKeyword(b, at: after, endstreamKW) { return after + endstreamKW.count }
+            if endsWithEndstream(b, at: after) { return after + endstreamKW.count }
         }
         var j = bodyStart
         while j < b.endIndex {
-            if b[j] == 0x65, PDFSyntax.isKeyword(b, at: j, endstreamKW) { return j + endstreamKW.count }
+            if b[j] == 0x65, isSearchedEndstream(b, at: j) { return j + endstreamKW.count }
             j += 1
         }
         return nil
+    }
+
+    /// Whether `endstream` sits at `i`, where the data is known to end. The line break before it
+    /// is only a "should" (PDF 32000-1 §7.3.8.1), and Ghostscript leaves it out, so the data's
+    /// last byte may touch it.
+    private static func endsWithEndstream<C: RandomAccessCollection>(_ b: C, at i: Int) -> Bool
+    where C.Element == UInt8, C.Index == Int {
+        guard PDFSyntax.matches(b, at: i, endstreamKW) else { return false }
+        let after = i + endstreamKW.count
+        return after == b.endIndex || !PDFSyntax.isRegular(b[after])
+    }
+
+    /// Whether an `endstream` found by searching ends the stream. Without a break before it, it
+    /// could as well be data, so then `endobj` must follow, as it does after every stream.
+    private static func isSearchedEndstream<C: RandomAccessCollection>(_ b: C, at i: Int) -> Bool
+    where C.Element == UInt8, C.Index == Int {
+        if PDFSyntax.isKeyword(b, at: i, endstreamKW) { return true }
+        return endsWithEndstream(b, at: i)
+            && PDFSyntax.isKeyword(b, at: PDFSyntax.skipSpace(b, from: i + endstreamKW.count), endobjKW)
     }
 
     private static func addingWithinBounds(_ a: Int, _ b: Int, limit: Int) -> Int? {
@@ -884,6 +934,9 @@ struct PDFWriter {
         _ b: C, objects: ObjectIndex, objNum: Int) -> (bytes: [UInt8], gen: Int)?
     where C.Element == UInt8, C.Index == Int {
         let packed = objects.packed[objNum]
+        func packedDict(_ object: PackedObject) -> [UInt8]? {
+            object.bytes.first == 0x3C ? object.bytes : nil
+        }
         if let info = objects.topLevel[objNum] {
             // Only when the top-level copy is genuinely the later of the two. The generation
             // stays the top-level one: a packed object is always generation 0 (§7.5.7), but
@@ -891,7 +944,7 @@ struct PDFWriter {
             // caller re-emit it as `N 0 obj`, and every `N G R` reference in the untouched prefix
             // would stop resolving.
             if let packed, packed.containerStart > info.headerStart {
-                return (packed.bytes, info.gen)
+                return packedDict(packed).map { ($0, info.gen) }
             }
             let start = PDFSyntax.skipSpace(b, from: info.bodyStart)
             guard start + 1 < info.bodyEnd, b[start] == 0x3C, b[start + 1] == 0x3C,
@@ -900,8 +953,7 @@ struct PDFWriter {
             }
             return (Array(b[start..<end]), info.gen)
         }
-        guard let packed else { return nil }
-        return (packed.bytes, 0)
+        return packed.flatMap(packedDict).map { ($0, 0) }
     }
 
     // MARK: - Compressed object streams
@@ -977,13 +1029,21 @@ struct PDFWriter {
             for (i, entry) in entries.enumerated() {
                 let end = i + 1 < entries.count ? entries[i + 1].offset : inflated.count
                 let start = PDFSyntax.skipSpace(inflated, from: entry.offset)
-                guard start + 1 < end, inflated[start] == 0x3C, inflated[start + 1] == 0x3C,
-                      let dictEnd = PDFSyntax.endOfDictionary(inflated, from: start),
-                      dictEnd <= end else { continue }        // not a dictionary — nothing to use
+                let objectEnd: Int
+                if start + 1 < end, inflated[start] == 0x3C, inflated[start + 1] == 0x3C,
+                   let dictEnd = PDFSyntax.endOfDictionary(inflated, from: start) {
+                    objectEnd = dictEnd
+                } else if let token = PDFSyntax.readToken(inflated, from: start),
+                          PDFSyntax.parseInt(token.bytes) != nil {
+                    objectEnd = token.end
+                } else {
+                    continue                                  // neither — nothing to use
+                }
+                guard objectEnd <= end else { continue }
                 // First seen wins: containers are walked newest-first, so an earlier revision's
                 // copy must not overwrite the one already taken from a later revision.
                 if packed[entry.num] == nil {
-                    packed[entry.num] = PackedObject(bytes: Array(inflated[start..<dictEnd]),
+                    packed[entry.num] = PackedObject(bytes: Array(inflated[start..<objectEnd]),
                                                      containerStart: container.headerStart)
                 }
             }
@@ -1020,14 +1080,14 @@ struct PDFWriter {
 
         if let length = resolveLength(b, topLevel: topLevel, dictAt: dictStart),
            let end = addingWithinBounds(start, length, limit: b.endIndex),
-           PDFSyntax.isKeyword(b, at: PDFSyntax.skipSpace(b, from: end), endstreamKW) {
+           endsWithEndstream(b, at: PDFSyntax.skipSpace(b, from: end)) {
             return start..<end
         }
         // A wrong or indirect-and-unresolvable `/Length` happens in the wild; recover by finding
         // the keyword, and drop the EOL the producer put before it.
         var j = start
         while j < b.endIndex {
-            if b[j] == 0x65, PDFSyntax.isKeyword(b, at: j, endstreamKW) {
+            if b[j] == 0x65, isSearchedEndstream(b, at: j) {
                 var end = j
                 if end > start, b[end - 1] == 0x0A { end -= 1 }
                 if end > start, b[end - 1] == 0x0D { end -= 1 }

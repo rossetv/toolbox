@@ -84,6 +84,13 @@ final class PDFServiceTests: XCTestCase {
         }
     }
 
+    /// Page 5 is the only one PDFKit misplaces in this file, and it is 550 points wide.
+    func testCheckingOnlyThePageThatIsReadStillFindsItMisplaced() throws {
+        let url = try Fixtures.wrongPageOrderPDF()
+        let page = PDFDocument.inPageOrder(url, page: 4)?.page(at: 4)
+        XCTAssertEqual(page?.bounds(for: .mediaBox).width, 550)
+    }
+
     /// `render` sizes its canvas with `Int(_:)`, which **traps** on a non-finite Double — so
     /// without the finiteness guard this test does not fail, it takes the test process down with
     /// it (verified: the unguarded conversion crashes on a NaN media box). PDFKit was not observed

@@ -272,6 +272,37 @@ final class CompressEngineRoutingTests: XCTestCase {
         }
     }
 
+    /// The rebuilt pages could not carry the attached file, so there is no rebuilt version at all,
+    /// neither delivered nor offered.
+    func testAColourScanWithAnAttachedFileIsNotRebuilt() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.colourTextScanPDF(pages: 1))
+        let engine = CompressEngine(runner: try GhostscriptRunner())
+        let (output, alternate) = try makeOutputURLs()
+
+        let outcome = try await engine.compress(input, preset: .balanced, to: output,
+                                                alternateOutput: alternate) { _ in }
+
+        XCTAssertEqual(outcome.shippedVariant, .plain)
+        XCTAssertNil(outcome.runnerUp)
+        XCTAssertEqual(Fixtures.attachedText(in: output), "kept")
+    }
+
+    /// The parked version can become the user's file, so a gs output that would not be delivered is
+    /// not offered either.
+    func testADamagedGsOutputIsNotOfferedBesideTheHybrid() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 1)
+        var gsBytes = try Data(contentsOf: Fixtures.blankPDF(pages: 1))
+        gsBytes.append(Data(count: TestSupport.fileSize(input) - 1 - gsBytes.count))
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: gsBytes))
+        let (output, alternate) = try makeOutputURLs()
+
+        let outcome = try await engine.compress(input, preset: .balanced, to: output,
+                                                alternateOutput: alternate) { _ in }
+
+        XCTAssertEqual(outcome.shippedVariant, .mrc)
+        XCTAssertEqual(outcome.runnerUp?.kind, .original)
+    }
+
     /// **The R7-asymmetry reversal** (spec §5's change table; supersedes the old
     /// `testHybridLargerThanGsShipsGsOutput`, which asserted that a losing hybrid was discarded).
     /// The hybrid loses to a tiny gs candidate, so gs ships — and the LOSING HYBRID is now retained

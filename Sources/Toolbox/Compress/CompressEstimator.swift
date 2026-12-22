@@ -179,7 +179,7 @@ struct CompressEstimator {
         if size < smallFileBytes, !isRebuilt { return input }
 
         let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
-        guard pages.count == document.pageCount else { return nil }
+        guard pages.count == document.pageCount, !document.holdsUncountedPages else { return nil }
         // Attached files belong to no page, so a sample's ratio says nothing about them.
         if hasAttachments(document, pages: pages) { return size < smallFileBytes ? input : nil }
 
@@ -228,16 +228,7 @@ struct CompressEstimator {
 
     /// Whether files are attached, to the document itself or as a note on a page.
     private static func hasAttachments(_ document: PDFDocument, pages: [PDFPage]) -> Bool {
-        var names: CGPDFDictionaryRef?, files: CGPDFDictionaryRef?
-        if let catalog = document.documentRef?.catalog,
-           CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
-           CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files {
-            for key in ["Names", "Kids"] {
-                var entries: CGPDFArrayRef?
-                if CGPDFDictionaryGetArray(files, key, &entries), let entries,
-                   CGPDFArrayGetCount(entries) > 0 { return true }
-            }
-        }
+        if document.attachedFileCount > 0 { return true }
         return pages.contains { page in
             var notes: CGPDFArrayRef?
             guard let dictionary = page.pageRef?.dictionary,

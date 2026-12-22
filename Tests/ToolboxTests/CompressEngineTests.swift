@@ -661,6 +661,154 @@ extension CompressEngineTests {
                       "the OCR text layer must survive the Rung-2 rebuild verbatim: '\(text)'")
     }
 
+    /// The gs candidate is a copy of the input, so the rebuild wins and is what is delivered.
+    func testRebuildingAFileWithAWrongHintTableKeepsEveryPageInOrder() async throws {
+        let input = try Fixtures.wrongPageOrderPDF()
+        let original = try Data(contentsOf: input)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: original))
+        let output = input.deletingLastPathComponent().appendingPathComponent("rebuilt.pdf")
+
+        _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+
+        XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)),
+                        "the delivered file must be the rebuild")
+        let doc = try XCTUnwrap(PDFDocument(url: output))
+        XCTAssertEqual((0..<doc.pageCount).map { doc.page(at: $0)?.bounds(for: .mediaBox).width },
+                       [510, 520, 530, 540, 550, 560])
+        XCTAssertEqual(try Data(contentsOf: input), original, "the original is never written to")
+    }
+
+    /// The rebuild would win on size, and cannot carry an attached file over. Ghostscript makes this
+    /// scan larger, so nothing may be written and the user is left holding the original.
+    func testABlackAndWhiteScanKeepsItsAttachedFile() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleBilevelScanPDF())
+        let output = input.deletingLastPathComponent().appendingPathComponent("attached-out.pdf")
+
+        _ = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
+
+        let kept = FileManager.default.fileExists(atPath: output.path) ? output : input
+        XCTAssertEqual(Fixtures.attachedText(in: kept), "kept")
+    }
+
+    /// Ghostscript would deliver one of the attached files in place of the document.
+    func testAPortfolioIsLeftAloneWithAReason() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleBilevelScanPDF(), portfolio: true)
+        try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+    }
+
+    /// The candidate is the same page, smaller, and without the attached file.
+    func testAResultThatLostAnAttachedFileIsNotDelivered() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("kept", to: page)
+        let candidate = try Data(contentsOf: page)
+        try await assertLeftForItsAttachedFiles(
+            input, engine: CompressEngine(runner: TestSupport.BytesRunner(bytes: candidate)))
+    }
+
+    func testAnAttachedFileLostOnAFullDiskBlamesTheDisk() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("kept", to: page)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: page)),
+                                    freeSpace: { _ in 0 })
+        let output = input.deletingLastPathComponent().appendingPathComponent("full.pdf")
+        do {
+            _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a failure")
+        } catch {
+            XCTAssertEqual((error as? SaveFailure)?.reason, .startupDiskFull, "\(error)")
+        }
+    }
+
+    /// The entry names a file that is not there, so there is nothing for a rebuild to lose.
+    func testAScanWhoseAttachmentPointsAtNothingIsCompressed() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("gone", to: page, missing: true)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: page)))
+        let output = input.deletingLastPathComponent().appendingPathComponent("missing-out.pdf")
+
+        let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+
+        guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+    }
+
+    /// PDFKit counts five of the six pages, so a result of five would be delivered as whole.
+    func testAFileWithAMiscountedPageGroupIsLeftAloneWithAReason() async throws {
+        let input = try Fixtures.miscountedGroupPDF()
+        XCTAssertEqual(PDFDocument(url: input)?.pageCount, 5, "precondition")
+        try await assertLeftAlone(input, engine: makeEngine(), saying: "pages would be lost")
+    }
+
+    /// An empty group holds no page, and a page need not say that it is one.
+    func testEmptyPageGroupsAreNotCountedAsPages() async throws {
+        let input = try Fixtures.emptyPageGroupsPDF()
+        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
+        let output = input.deletingLastPathComponent().appendingPathComponent("groups-out.pdf")
+
+        // Not through Ghostscript, which cannot read a page without a `/Type`.
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)))
+        _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+    }
+
+    /// Ghostscript ends an attachment stored without a filter at the first "endstream" inside it.
+    func testAnAttachedFileCutShortIsNotDelivered() async throws {
+        let contents = "head\nendstream\n" + String(repeating: "tail of the file\n", count: 20_000)
+        let input = try Fixtures.attaching(contents, to: Fixtures.greyscaleBilevelScanPDF())
+        try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+    }
+
+    func testAnAttachedFileGhostscriptKeepsWholeIsDelivered() async throws {
+        let contents = String(repeating: "a line of the attached file\n", count: 20_000)
+        let input = try Fixtures.attaching(contents, to: Fixtures.greyscaleBilevelScanPDF())
+        let output = input.deletingLastPathComponent().appendingPathComponent("whole-out.pdf")
+
+        let outcome = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
+
+        guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+        XCTAssertEqual(Fixtures.attachedText(in: output), contents)
+    }
+
+    private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
+                                               line: UInt = #line) async throws {
+        try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)
+    }
+
+    private func assertLeftAlone(_ input: URL, engine: CompressEngine, saying reason: String,
+                                 line: UInt = #line) async throws {
+        let original = try Data(contentsOf: input)
+        let output = input.deletingLastPathComponent().appendingPathComponent("left-out.pdf")
+        do {
+            let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a refusal, got \(outcome)", line: line)
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(reason),
+                          error.localizedDescription, line: line)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), line: line)
+        XCTAssertEqual(try Data(contentsOf: input), original, line: line)
+    }
+
+    /// PDFKit returns two of the three pages. The Ghostscript candidate holds all three and is as
+    /// large as the input, so a rebuild of two pages would be delivered if there were one.
+    func testAScanWithMorePagesThanItsCountIsNeverRebuilt() async throws {
+        let scans: [(source: URL, type: PDFContentType)] = [
+            (try Fixtures.greyscaleBilevelScanPDF(), .scanBilevel),
+            (try Fixtures.colourTextScanPDF(pages: 1), .scanColour),
+        ]
+        for scan in scans {
+            let input = try Fixtures.threePagePDF(from: scan.source, undercounted: true)
+            XCTAssertEqual(PDFDocument(url: input)?.pageCount, 2, "precondition")
+            XCTAssertEqual(try PDFService().classify(input), scan.type, "precondition")
+            let whole = try Data(contentsOf: Fixtures.threePagePDF(from: scan.source, undercounted: false))
+            let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: whole))
+            let output = input.deletingLastPathComponent().appendingPathComponent("undercounted-out.pdf")
+            do {
+                let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                XCTFail("expected a failure for \(scan.type), got \(outcome)")
+            } catch is DamagedPagesError {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), "\(scan.type)")
+        }
+    }
+
     /// Size race, both directions, via a stubbed gs candidate of a chosen size. Rung 2's CCITT
     /// rebuild ships only when it beats the gs output, else gs ships — the guard that makes opening
     /// Rung 2 to more scans safe. Both directions of the *numeric* race, with the gs candidate

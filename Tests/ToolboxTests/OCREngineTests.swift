@@ -75,6 +75,19 @@ final class OCREngineTests: XCTestCase {
     }
 
     /// Encrypted and corrupt inputs fail inline (the batch would continue with the rest).
+    /// The recognised text is filed by page number, so a page read in another's place would put
+    /// its words on the wrong page.
+    func testAFileWithAWrongHintTableIsReadInPageOrder() async throws {
+        let input = try Fixtures.wrongPageOrderPDF()
+        let before = try Data(contentsOf: input)
+
+        let recognised = try await OCREngine().recognise(input, options: OCROptions()) { _ in }
+
+        XCTAssertEqual((0..<6).map { recognised.geometry[$0]?.mediaBox.width },
+                       [510, 520, 530, 540, 550, 560])
+        XCTAssertEqual(try Data(contentsOf: input), before, "the original is never written to")
+    }
+
     func testEncryptedInputThrows() async throws {
         let engine = OCREngine()
         let input = try Fixtures.encryptedPDF()

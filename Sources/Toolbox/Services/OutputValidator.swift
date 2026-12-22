@@ -12,8 +12,10 @@ import PDFKit
 /// Re-validates a compressed/OCR'd output before it is called done (spec §5.4). Asserts the
 /// output opens, has the **same page count** as the input, and that N sample pages **render
 /// without error and are non-blank** — catching blank-page / stream corruption that "it opens"
-/// alone would miss. It does **not** pixel-compare against the input: lossy compression
-/// legitimately changes appearance.
+/// alone would miss. An output whose pages PDFKit returns in another order than its page tree is
+/// refused too: the user would see one page twice and another not at all. So is one that does not
+/// hold every attached file of the input, byte for byte. It does **not**
+/// pixel-compare against the input: lossy compression legitimately changes appearance.
 struct OutputValidator {
     let service: PDFService
 
@@ -22,11 +24,16 @@ struct OutputValidator {
     }
 
     func validate(input: URL, output: URL, samplePages: Int = 3) throws -> Bool {
-        guard let inputDoc = PDFDocument(url: input),
+        // An input that cannot be read in order is still a fair, if weaker, reference.
+        // Only a wrong hint table can be put right, and checking every page of a long file is slow.
+        let orderedInput = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
+        guard let inputDoc = orderedInput ?? PDFDocument(url: input),
               let outputDoc = PDFDocument(url: output) else {
             return false
         }
-        guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount else {
+        guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount,
+              outputDoc.keepsAttachedFiles(of: inputDoc),
+              !(PDFDocument.isLinearised(output) && outputDoc.hasMisplacedPages()) else {
             return false
         }
 
