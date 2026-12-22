@@ -350,6 +350,7 @@ struct TimedOut: Error, CustomStringConvertible {
 /// Polls `condition` until true or `timeout` elapses — a genuine timeout is a **test
 /// failure** (thrown, not skipped): this guards real async completion, not an
 /// environment precondition.
+@MainActor
 func waitUntil(timeout: TimeInterval, _ condition: @escaping () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() {
