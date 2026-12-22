@@ -218,6 +218,8 @@ struct CompressEngine {
                 try PDFDocument.dataWithoutHints(input).write(to: workIn)
             } else {
                 try fm.copyItem(at: input, to: workIn)
+                // A locked file's lock comes with the copy, and would keep the folder from removal.
+                fm.unlockCopy(at: workIn)
             }
         }
 

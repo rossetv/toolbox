@@ -469,6 +469,38 @@ final class QueueSavingTests: XCTestCase {
 
     // MARK: a locked original
 
+    private struct Refusing: GhostscriptRunning {
+        let staged: @Sendable (URL) -> Void
+
+        func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                 onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+            readPaths.forEach(staged)
+            return ProcessResult(exitCode: 1, stdout: "", stderr: "")
+        }
+    }
+
+    func testTheWorkFolderOfALockedOriginalIsRemoved() async throws {
+        let input = try Fixtures.blankPDF()
+        setLocked(true, input)
+        defer { setLocked(false, input) }
+        let seen = Seen()
+        let engine = CompressEngine(runner: Refusing { seen.url = $0 })
+
+        _ = try? await engine.compress(input, preset: .balanced,
+                                       to: input.deletingLastPathComponent().appendingPathComponent("out.pdf"),
+                                       progress: { _ in })
+
+        let work = try XCTUnwrap(seen.url).deletingLastPathComponent()
+        defer {
+            setLocked(false, work.appendingPathComponent("in.pdf"))
+            try? FileManager.default.removeItem(at: work)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: work.path))
+        XCTAssertTrue(FileManager.default.isLocked(input), "their lock stays")
+    }
+
+    private final class Seen: @unchecked Sendable { var url: URL? }
+
     func testTheCopyOfALockedOriginalIsNotLocked() async throws {
         let desk = try desk()
         try await desk.run()
