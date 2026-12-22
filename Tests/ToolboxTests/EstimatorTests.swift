@@ -363,6 +363,19 @@ final class EstimatorTests: XCTestCase {
         XCTAssertTrue(analysis.estimates.isEmpty)
     }
 
+    func testALinkIsEstimatedByTheSizeOfTheFileItPointsTo() async throws {
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let link = input.deletingLastPathComponent().appendingPathComponent("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: input)
+        let halved = ScriptedEngine { _, _ in .compressed(before: 1000, after: 500) }
+        let estimator = CompressEstimator(engine: halved, timer: ManualTimer().timer)
+
+        let analysis = await estimator.lastAnalysis(link)
+
+        XCTAssertEqual(analysis.estimates[.balanced]?.predictedBytes,
+                       Int((Double(TestSupport.fileSize(input)) * 0.5).rounded()))
+    }
+
     func testFileThatDoesNotShrinkIsEstimatedAtItsOwnSize() async throws {
         let estimator = CompressEstimator(engine: CompressEngine(runner: HoldingRunner()),
                                           timer: ManualTimer().timer)

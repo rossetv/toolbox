@@ -41,8 +41,9 @@ enum QueueByteFormat {
 
     @MainActor static func size(of job: ToolJob) -> Int? {
         if let known = sizes[job.id], known.url == job.url { return known.bytes }
-        // A fresh URL value: `URL` caches resource values of its own.
-        let url = URL(fileURLWithPath: job.url.path)
+        // A fresh URL value, as `URL` caches resource values of its own, and not a link, which
+        // reports its own size.
+        let url = job.url.canonical
         guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
         sizes[job.id] = (job.url, bytes)
         return bytes

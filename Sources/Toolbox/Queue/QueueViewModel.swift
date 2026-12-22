@@ -2379,7 +2379,8 @@ final class QueueViewModel: ObservableObject {
     /// A file's size on disk, or nil when it cannot be measured — never a fabricated zero, which
     /// would read as "this file is empty" on a row and flip `RowOutcome.grew` on its own.
     private func fileBytes(_ url: URL) -> Int? {
-        try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        // A link reports its own size, not that of the file it points to.
+        try? url.canonical.resourceValues(forKeys: [.fileSizeKey]).fileSize
     }
 
     /// The OCR leg's two slots (spec §6.8). Main-actor state throughout — every acquire and release

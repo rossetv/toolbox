@@ -317,7 +317,8 @@ struct CompressEstimator {
     }
 
     private static func fileSize(_ url: URL) -> Int {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        // A link reports its own size, not that of the file it points to.
+        (try? url.canonical.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
     }
 }
 

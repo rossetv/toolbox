@@ -598,6 +598,18 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: desk.input), original)
     }
 
+    func testALinkedRowIsSizedByTheFileItPointsTo() async throws {
+        let desk = try desk(linked: true)
+        let size = try Data(contentsOf: desk.input).count
+        XCTAssertEqual(QueueByteFormat.size(of: desk.job), size)
+        desk.model.compressOn = false
+        desk.model.ocrOn = true
+
+        try await desk.run()
+
+        XCTAssertEqual(desk.row?.originalBytes, size)
+    }
+
     func testALinkedOriginalIsCompressedFromACopyOfTheFile() async throws {
         let input = try Fixtures.blankPDF()
         let link = input.deletingLastPathComponent().appendingPathComponent("link.pdf")
