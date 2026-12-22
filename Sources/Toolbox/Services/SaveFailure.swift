@@ -1,0 +1,61 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import Foundation
+
+/// Why a result could not be written where it was meant to go, in words for the row. Names only
+/// the destination folder: the underlying error usually names a temporary file.
+struct SaveFailure: LocalizedError, Equatable {
+    enum Reason: Equatable {
+        case noPermission, folderGone, diskFull, nameTaken, other
+    }
+
+    let reason: Reason
+    let folder: String
+
+    init(_ error: Error, saving destination: URL) {
+        let directory = destination.deletingLastPathComponent()
+        folder = directory.lastPathComponent
+        reason = Self.reason(for: error as NSError, in: directory)
+    }
+
+    private static func reason(for error: NSError, in directory: URL) -> Reason {
+        let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        for cause in [error, underlying].compactMap({ $0 }) {
+            switch (cause.domain, cause.code) {
+            case (NSCocoaErrorDomain, NSFileWriteOutOfSpaceError),
+                 (NSPOSIXErrorDomain, Int(ENOSPC)), (NSPOSIXErrorDomain, Int(EDQUOT)):
+                return .diskFull
+            case (NSCocoaErrorDomain, NSFileWriteFileExistsError), (NSPOSIXErrorDomain, Int(EEXIST)):
+                return .nameTaken
+            default:
+                continue
+            }
+        }
+        // The folder itself is the surest witness: a failed write is often reported only as a
+        // missing file or an unknown error.
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: directory.path) { return .folderGone }
+        if !fm.isWritableFile(atPath: directory.path) { return .noPermission }
+        return .other
+    }
+
+    var errorDescription: String? {
+        switch reason {
+        case .noPermission:
+            return "Can’t save to “\(folder)”: no permission. Choose another folder, then add the file again."
+        case .folderGone:
+            return "The folder “\(folder)” no longer exists. Choose another, then add the file again."
+        case .diskFull:
+            return "Not enough space on “\(folder)”. Free some space, then add the file again."
+        case .nameTaken:
+            return "A file with this name is now in “\(folder)”. Add the file again to save under a new name."
+        case .other:
+            return "Couldn’t save to “\(folder)”. Check the folder, then add the file again."
+        }
+    }
+}
