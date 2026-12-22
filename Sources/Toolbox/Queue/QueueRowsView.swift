@@ -587,7 +587,7 @@ struct QueueRowsView: View {
         }
         let (button, link) = descriptor.trailing.actions
         let sections: [[PopUpMenu.Item]] = [
-            reveal == nil ? [] : [savedAs.map { .heading("Saved as \($0)") }].compactMap { $0 },
+            [savedAs.map { .heading("Saved as \($0)") }].compactMap { $0 },
             [item("Open", open), item("Show in Finder", reveal)].compactMap { $0 },
             [button, link].compactMap { $0.map { .action(title: $0.title, run: $0.action) } },
             [item("Settings…", settings), item("Versions…", versions)].compactMap { $0 },
@@ -821,7 +821,7 @@ struct QueueRowsView: View {
             meta: words.meta, metaLineLimit: 3,
             metaAccent: note.map { (text: $0, colour: Theme.Colors.danger) },
             emphasis: isNote ? .degraded : .none, trailing: trailing, canOpen: true,
-            controls: state == .working ? .none : .settled,
+            canRemove: isRemovable(job, model: model), controls: state == .working ? .none : .settled,
             capsuleTitle: capsuleTitle(row),
             versionsOffReason: model.isRunning ? "You can change the version when this run has finished."
                 : model.switchesInFlight.contains(job.id) ? "This file is switching version." : nil)
