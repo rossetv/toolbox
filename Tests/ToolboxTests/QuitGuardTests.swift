@@ -78,6 +78,11 @@ final class QuitGuardTests: XCTestCase {
         XCTAssertEqual(presses.titles, ["Keep Working", "Keep Working"])
     }
 
+    func testAnOpenSheetLeavesEscapeToTheQuestionInFrontOfIt() {
+        XCTAssertTrue(EscapeResponders.takes(keyCode: 53, under: nil))
+        XCTAssertFalse(EscapeResponders.takes(keyCode: 53, under: NSWindow()))
+    }
+
     func testStopAndQuitWaitsForTheWorkToEndBeforeQuitting() async throws {
         var files = 1
         var quit = false
