@@ -78,17 +78,17 @@ struct SaveFailure: LocalizedError, Equatable {
     var errorDescription: String? {
         switch reason {
         case .noPermission:
-            return "Can’t save to “\(folder)”: no permission. Choose another folder, then add the file again."
+            return "Can’t save to “\(folder)”: no permission. Choose another folder, then try again."
         case .folderGone:
-            return "The folder “\(folder)” no longer exists. Choose another, then add the file again."
+            return "The folder “\(folder)” no longer exists. Choose another, then try again."
         case .diskFull:
-            return "Not enough space on “\(folder)”. Free some space, then add the file again."
+            return "Not enough space on “\(folder)”. Free some space, then try again."
         case .startupDiskFull:
-            return "Your Mac’s startup disk is full. Free up some space, then add the file again."
+            return "Your Mac’s startup disk is full. Free up some space, then try again."
         case .nameTaken:
-            return "A file with this name is now in “\(folder)”. Add the file again to save under a new name."
+            return "A file with this name is now in “\(folder)”. Try again to save under a new name."
         case .other:
-            return "Couldn’t save to “\(folder)”. Check the folder, then add the file again."
+            return "Couldn’t save to “\(folder)”. Check the folder, then try again."
         }
     }
 }
