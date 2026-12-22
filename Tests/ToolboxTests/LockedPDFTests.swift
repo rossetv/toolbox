@@ -255,6 +255,7 @@ final class LockedPDFTests: XCTestCase {
             [], all.subtracting([.allowsLowQualityPrinting, .allowsHighQualityPrinting]),
             all.subtracting(.allowsHighQualityPrinting),
             all.subtracting([.allowsContentCopying, .allowsContentAccessibility]),
+            all.subtracting(.allowsDocumentAssembly),
             all.subtracting(.allowsDocumentChanges),   // PDFKit reads this one as no limit at all
         ]
         for allowed in limits {
@@ -270,14 +271,21 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
-    /// PDFKit cannot write "changes, but no comments".
-    func testALimitThatCannotBeWrittenIsTightenedNotDropped() throws {
-        let noComments = Int32(-4) & ~(1 << 5)
-        let locked = try LockedPDF(opening: LockedFixtures.aes256PDF(flags: noComments), password: password)
-        let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
-        guard case .needsPassword(let lock) = LockedPDF.protection(of: sealed) else { return XCTFail("open") }
-        XCTAssertEqual(lock.allowed,
-                       LockedFixtures.everything.subtracting([.allowsCommenting, .allowsDocumentChanges]))
+    /// Core Graphics cannot write all of them, and adds a right to some. This reads the bits
+    /// themselves, so that it does not share a mistake with the code.
+    func testNoCombinationOfLimitsGainsARight() throws {
+        let bits: [Int32] = [3, 4, 5, 6, 9, 10, 11, 12].map { 1 << ($0 - 1) }
+        let finished = try Fixtures.blankPDF()
+        for combination in 0..<(1 << bits.count) {
+            let allowed = bits.indices.reduce(Int32(0)) { $0 | (combination & (1 << $1) != 0 ? bits[$1] : 0) }
+            let source = try LockedFixtures.aes256PDF(flags: ~bits.reduce(0, |) & -4 | allowed)
+            let sealed = try LockedPDF(opening: source, password: password).seal(finished, in: folder)
+
+            let text = String(decoding: try Data(contentsOf: sealed), as: Unicode.ASCII.self)
+            let entry = try XCTUnwrap(text.range(of: #"/P -?\d+"#, options: .regularExpression))
+            let flags = try XCTUnwrap(Int32(text[entry].dropFirst(3)))
+            XCTAssertEqual(flags & bits.reduce(0, |) & ~allowed, 0, "\(allowed) became \(flags)")
+        }
     }
 
     /// PDFKit opens each of them, and says it has no limits.

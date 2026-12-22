@@ -125,10 +125,8 @@ struct LockedPDF {
         // The owner password lifts the limits, and the result opens with that password alone.
         if !document.isEncrypted || document.permissionsStatus == .owner {
             allowed = Self.everything
-        } else if case .found(let lock) = Self.lock(of: url), var allowed = lock.allowed {
-            // PDFKit cannot write "changes, but no comments", and would allow both.
-            if !allowed.contains(.allowsCommenting) { allowed.remove(.allowsDocumentChanges) }
-            self.allowed = allowed
+        } else if case .found(let lock) = Self.lock(of: url) {
+            allowed = lock.allowed.map(Self.writable)
         } else {
             allowed = nil
         }
@@ -215,6 +213,16 @@ struct LockedPDF {
         .allowsDocumentAssembly, .allowsContentCopying, .allowsContentAccessibility,
         .allowsCommenting, .allowsFormFieldEntry,
     ]
+
+    /// `allowed` without the rights that Core Graphics only writes together with one that is
+    /// forbidden: a limit may become tighter, never looser.
+    private static func writable(_ allowed: CGPDFAccessPermissions) -> CGPDFAccessPermissions {
+        var writable = allowed
+        if !allowed.contains(.allowsContentAccessibility) { writable.remove(.allowsContentCopying) }
+        if !allowed.contains(.allowsFormFieldEntry) { writable.remove(.allowsCommenting) }
+        if !writable.contains(.allowsCommenting) { writable.remove(.allowsDocumentChanges) }
+        return writable
+    }
 
     /// Asks for 128 bits: Core Graphics documents 40 as its default, and answers 256 with 40.
     private static func options(allowing allowed: CGPDFAccessPermissions) -> [PDFDocumentWriteOption: Any] {
@@ -550,7 +558,7 @@ extension LockedPDF {
         }
     }
 
-    /// What `/P` allows (PDF 32000-2 table 22), where one right can carry another.
+    /// What `/P` allows (PDF 32000-2 table 22).
     private static func limits(at dictionary: Int, _ bytes: UnsafeRawBufferPointer) -> CGPDFAccessPermissions? {
         guard let revision = PDFSyntax.dictInt(of: "R", in: bytes, dictAt: dictionary),
               let value = PDFSyntax.dictValue(of: "P", in: bytes, dictAt: dictionary),
@@ -558,18 +566,18 @@ extension LockedPDF {
               let flags = Int(String(decoding: bytes[value], as: UTF8.self)),
               (Int(Int32.min)...Int(UInt32.max)).contains(flags) else { return nil }
         func allows(_ bit: Int) -> Bool { flags & (1 << (bit - 1)) != 0 }
-        // The first revision has only the first four of these bits.
-        func adds(_ bit: Int) -> Bool { revision >= 3 && allows(bit) }
+        // Before revision 3, a right with a later bit went with one of the first four.
+        func allows(_ bit: Int, before: Int) -> Bool { allows(revision >= 3 ? bit : before) }
 
         var allowed: CGPDFAccessPermissions = []
         if allows(3) { allowed.insert(.allowsLowQualityPrinting) }
-        if allows(3) && (revision < 3 || allows(12)) { allowed.insert(.allowsHighQualityPrinting) }
+        if allows(3) && allows(12, before: 3) { allowed.insert(.allowsHighQualityPrinting) }
         if allows(4) { allowed.insert(.allowsDocumentChanges) }
-        if allows(4) || adds(11) { allowed.insert(.allowsDocumentAssembly) }
+        if allows(11, before: 4) { allowed.insert(.allowsDocumentAssembly) }
         if allows(5) { allowed.insert(.allowsContentCopying) }
-        if allows(5) || adds(10) { allowed.insert(.allowsContentAccessibility) }
+        if allows(10, before: 5) { allowed.insert(.allowsContentAccessibility) }
         if allows(6) { allowed.insert(.allowsCommenting) }
-        if allows(6) || adds(9) { allowed.insert(.allowsFormFieldEntry) }
+        if allows(9, before: 6) { allowed.insert(.allowsFormFieldEntry) }
         return allowed
     }
 }
