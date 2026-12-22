@@ -75,11 +75,14 @@ final class PopoverLogicTests: XCTestCase {
     func testQualityPopoverTotalsOnlyTheFilesStillToRun() async throws {
         let env = try HeavyEnv()
         _ = try await env.runToDone()
-        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 0)
+        func running() -> Int {
+            QualityPopover.rows(for: env.model).filter { $0.runsAt.contains(env.model.preset) }.count
+        }
+        XCTAssertEqual(running(), 0)
 
         try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
 
-        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
+        XCTAssertEqual(running(), 1)
     }
 
     /// Such a file never gets an estimate, so counting it would hide every total for good.
@@ -97,13 +100,23 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.rows(for: env.model).map(\.inputBytes), [TestSupport.fileSize(env.input)])
     }
 
-    func testQualityPopoverCountsAFinishedFileThatStartWouldRunAgain() async throws {
+    func testEachQualityTotalsTheFilesARunAtItWouldProcessWhicheverIsChosen() async throws {
         let env = try HeavyEnv()
         _ = try await env.runToDone()
+        try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+        try await waitUntil(timeout: 30) {
+            env.model.jobs.allSatisfy { env.model.analysis(for: $0)?.isFinal == true }
+        }
+        func totals() -> [String] {
+            let rows = QualityPopover.rows(for: env.model)
+            return CompressPreset.allCases.map { QualityPopover.totalText(rows: rows, candidate: $0) }
+        }
+        let withBalancedChosen = totals()
 
         env.model.preset = .smallestSize
 
-        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
+        XCTAssertEqual(totals(), withBalancedChosen)
+        XCTAssertEqual(QualityPopover.rows(for: env.model).filter { $0.runsAt.contains(.smallestSize) }.count, 2)
     }
 
     /// The files' own size there would read as "this quality shrinks nothing".

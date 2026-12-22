@@ -41,21 +41,26 @@ struct QualityPopover: View {
         }
     }
 
-    /// Every row Start would compress, with its own override preset (nil = follows the batch) and
-    /// its analysis, decoupled from `ToolJob` so the pure total below is directly testable. That
-    /// leaves out a locked, damaged or skipped file, and counts a finished one the chosen quality
-    /// has armed to run again.
+    /// Every row Start would compress at one quality or another, with its own override preset
+    /// (nil = follows the batch) and its analysis, decoupled from `ToolJob` so the pure total below
+    /// is directly testable. That leaves out a locked, damaged or skipped file, and counts a
+    /// finished one at each quality that would arm it to run again, whichever is chosen.
     static func rows(for model: QueueViewModel) -> [RowInput] {
-        let waiting = model.jobs.filter {
-            QueueRowPartition.classify(job: $0, inspections: model.inspections,
-                                       skipped: model.skippedRows) == .cleanPending
-        }
-        return (waiting + model.armedJobs).map {
-            let analysis = model.analysis(for: $0)
-            return RowInput(overridePreset: model.overrides[$0.id]?.preset,
+        model.jobs.compactMap { job in
+            let isWaiting = QueueRowPartition.classify(job: job, inspections: model.inspections,
+                                                       skipped: model.skippedRows) == .cleanPending
+            let runsAt = CompressPreset.allCases.filter {
+                if isWaiting { return true }
+                if case .armed = model.recompressState(for: job, batch: $0) { return true }
+                return false
+            }
+            guard !runsAt.isEmpty else { return nil }
+            let analysis = model.analysis(for: job)
+            return RowInput(overridePreset: model.overrides[job.id]?.preset,
                             estimates: analysis?.estimates,
-                            inputBytes: QueueByteFormat.size(of: $0.url),
-                            isEstimating: analysis?.isFinal != true)
+                            inputBytes: QueueByteFormat.size(of: job.url),
+                            isEstimating: analysis?.isFinal != true,
+                            runsAt: Set(runsAt))
         }
     }
 
@@ -65,6 +70,8 @@ struct QualityPopover: View {
         var inputBytes: Int? = nil
         /// An estimate missing now may still come.
         var isEstimating = false
+        /// The batch qualities at which Start would compress this file.
+        var runsAt = Set(CompressPreset.allCases)
     }
 
     /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
@@ -73,7 +80,7 @@ struct QualityPopover: View {
     /// estimate: a sum without it would read as the whole batch.
     static func batchTotal(rows: [RowInput], candidate: CompressPreset) -> Int? {
         var total = 0
-        for row in rows {
+        for row in rows where row.runsAt.contains(candidate) {
             guard let estimate = row.estimates?[row.overridePreset ?? candidate] else { return nil }
             total += estimate.predictedBytes
         }
@@ -84,6 +91,7 @@ struct QualityPopover: View {
     /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, or
     /// a size cannot be read.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
+        let rows = rows.filter { $0.runsAt.contains(candidate) }
         guard !rows.isEmpty else { return "—" }
         if let predicted = batchTotal(rows: rows, candidate: candidate) {
             return QueueByteFormat.string(predicted)

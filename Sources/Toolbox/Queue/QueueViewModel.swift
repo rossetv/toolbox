@@ -885,8 +885,8 @@ final class QueueViewModel: ObservableObject {
     /// in flight). Every preset-keyed structure reads through here — arming, futility, the
     /// displayed estimate and the provenance recorded against the delivered version — so an
     /// overridden row can never be measured against a preset it was not compressed at.
-    func effectivePreset(for id: ToolJob.ID) -> CompressPreset {
-        overrides[id]?.preset ?? activeSettings.preset
+    func effectivePreset(for id: ToolJob.ID, batch: CompressPreset? = nil) -> CompressPreset {
+        overrides[id]?.preset ?? batch ?? activeSettings.preset
     }
 
     /// The verbs this row will run, with the per-row floor applied (spec §6.1): an override may
@@ -2343,7 +2343,8 @@ final class QueueViewModel: ObservableObject {
         case armed(CompressPreset)
     }
 
-    func recompressState(for job: ToolJob) -> RowRecompressState {
+    /// - Parameter batch: the batch quality to answer for; nil means the chosen one.
+    func recompressState(for job: ToolJob, batch: CompressPreset? = nil) -> RowRecompressState {
         // Nothing arms mid-run: the selector is disabled for the duration (R9), and an armed row
         // whose file is being rewritten underneath it would be describing a moving target.
         guard !isRunning else { return .none }
@@ -2360,7 +2361,7 @@ final class QueueViewModel: ObservableObject {
         guard let row = versions(for: job) else { return .none }
         // The ROW's preset, not the batch's (spec §6.1): an overridden row is armed against what
         // it would actually run at, and equals the batch preset whenever it overrides nothing.
-        let target = effectivePreset(for: job.id)
+        let target = effectivePreset(for: job.id, batch: batch)
         // Ahead of the row-preset check on purpose: a row that came back no-gain at its own preset
         // must show the futile caption rather than read as a plain, unremarkable finished row.
         if futileAttempts.contains(futileKey(job.id, at: target)) { return .futile(target) }
