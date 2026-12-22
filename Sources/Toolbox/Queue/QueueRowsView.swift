@@ -34,6 +34,11 @@ enum QueueByteFormat {
     /// "Find it…" points a row at another file; a failed read is not remembered.
     @MainActor private static var sizes: [ToolJob.ID: (url: URL, bytes: Int)] = [:]
 
+    /// For a row pointed at another file that may sit at the same path.
+    @MainActor static func forgetSize(of id: ToolJob.ID) {
+        sizes[id] = nil
+    }
+
     @MainActor static func size(of job: ToolJob) -> Int? {
         if let known = sizes[job.id], known.url == job.url { return known.bytes }
         // A fresh URL value: `URL` caches resource values of its own.
@@ -401,9 +406,11 @@ struct QueueRowsView: View {
                                   canOpen: true, canConfigure: true, canRemove: true,
                                   isOverridden: isOverridden)
         }
-        guard let estimate = job.estimate, let inputBytes = QueueByteFormat.size(of: job) else {
+        let inputBytes = QueueByteFormat.size(of: job)
+        guard let estimate = job.estimate, let inputBytes else {
+            let current = inputBytes.map(QueueByteFormat.string) ?? "—"
             return RowDescriptor(meta: meta, metaAccent: metaAccent,
-                                  trailing: .sizeColumn(current: "—", target: "—"),
+                                  trailing: .sizeColumn(current: current, target: "—"),
                                   canOpen: true, canConfigure: true, canRemove: true,
                                   isOverridden: isOverridden)
         }
@@ -455,6 +462,7 @@ struct QueueRowsView: View {
     /// picks (spec §7 — refused mid-run inside `rebind` itself).
     private static func rebindViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
+        QueueByteFormat.forgetSize(of: job.id)
         model.rebind(job.id, to: url)
     }
 

@@ -412,6 +412,24 @@ final class QueueViewStateTests: XCTestCase {
         job.url = folder.appendingPathComponent("second.pdf")
         try Data(count: 30).write(to: job.url)
         XCTAssertEqual(QueueByteFormat.size(of: job), 30)
+
+        try Data(count: 40).write(to: job.url)
+        QueueByteFormat.forgetSize(of: job.id)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 40, "another file at the same path")
+    }
+
+    // MARK: a row with no size estimate
+
+    func testReadyRowWithNoEstimateStillShowsThePresentSize() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data(count: 2_000_000).write(to: file)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+
+        let descriptor = QueueRowsView.describe(job: ToolJob(url: file), model: model, state: .ready)
+
+        XCTAssertEqual(descriptor.trailing,
+                       .sizeColumn(current: QueueByteFormat.string(2_000_000), target: "—"))
     }
 
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)
