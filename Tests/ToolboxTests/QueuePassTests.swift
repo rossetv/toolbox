@@ -1146,13 +1146,13 @@ final class QueuePassTests: XCTestCase {
     /// with — here it has to be switched in, because the gs output won the provisional gate. The
     /// undo leg is the point of the second half: the demoted variant stays parked, so the versions
     /// capsule can still put it back.
-    func testRebuildWithoutAskingSkipsConsentAndKeepsRebuilt() async throws {
+    func testAnOlderRebuildWithoutAskingSettingStillKeepsSharpText() async throws {
         let suite = "toolbox.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "rebuildScansWithoutAsking")
         let env = try HeavyEnv(defaults: defaults)
         let model = env.model
-        model.rebuildWithoutAsking = true
         env.stub.script = { _, _ in Self.gsWonPair() }
         let id = try await env.addRow()
 
@@ -1165,8 +1165,6 @@ final class QueuePassTests: XCTestCase {
         }
 
         XCTAssertTrue(model.pendingConsents.isEmpty, "the preference answers the question")
-        XCTAssertTrue(defaults.bool(forKey: "rebuildScansWithoutAsking"),
-                      "the promise outlives the session that made it — renaming the key orphans it")
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
         XCTAssertEqual(row.shipped?.bytes, HeavyEnv.heavyBytes)
         XCTAssertEqual(TestSupport.fileSize(try XCTUnwrap(row.shipped?.url)), HeavyEnv.heavyBytes,
@@ -1183,7 +1181,7 @@ final class QueuePassTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         let env = try HeavyEnv(ocrEngine: ocr, defaults: defaults)
-        env.model.rebuildWithoutAsking = true
+        await env.model.setScanPreference(.sharpText)
         env.model.ocrOn = ocr != nil
         env.stub.script = { _, _ in Self.gsWonPair() }
         let id = try await env.addRow()
@@ -1420,8 +1418,8 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: runnerUpURL),
                        Data(repeating: 0x48, count: HeavyEnv.normalBytes))
         XCTAssertNil(model.recompressErrors[id], "the switch landed — there is nothing to report")
-        XCTAssertEqual(model.pendingConsents, [id],
-                       "a switch re-run asks nothing new: the user has just named the variant")
+        XCTAssertTrue(model.pendingConsents.isEmpty,
+                      "a switch re-run asks nothing: the user has just named the variant")
     }
 
     /// The demoted file's claim travels with it into the `.previous` slot — never recomputed —

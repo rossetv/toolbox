@@ -75,6 +75,16 @@ struct RowVersions: Equatable {
     /// the row has no evidence for.
     var searchableByCard: [VersionCardKey: Bool] = [:]
 
+    /// The two ways a scan came out, while the file in use and the one beside it are still that pair.
+    var scanPair: (sharp: FileVersion, paper: FileVersion, shipped: FileVersion)? {
+        guard let shipped, let runnerUp else { return nil }
+        switch (shipped.variant, runnerUp.variant) {
+        case (.mrc, .plain): return (shipped, runnerUp, shipped)
+        case (.plain, .mrc): return (runnerUp, shipped, shipped)
+        default: return nil
+        }
+    }
+
     /// What a version is called. "Real paper" only beside a "Sharp text": any other compressed
     /// version goes by its quality.
     func name(of version: FileVersion) -> String {

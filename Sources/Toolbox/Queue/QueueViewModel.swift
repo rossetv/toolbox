@@ -103,18 +103,23 @@ final class QueueViewModel: ObservableObject {
     /// being compressed, rather than saving every question for the end.
     @Published private(set) var pendingConsents: [ToolJob.ID] = []
 
-    /// "Rebuild scans from now on without asking" (spec §7). Persisted, so the promise outlives the
-    /// session that made it: no further sheets, and the REBUILT variant is kept whenever one exists
-    /// — the retained descriptor is that evidence, since the engine only retains a variant that
-    /// passed validation (the engine's retention rule). The versions capsule stays as the undo.
-    @Published var rebuildWithoutAsking: Bool {
+    /// The waiting questions the person has put off: the rows still offer them.
+    @Published private(set) var postponedScans: Set<ToolJob.ID> = []
+
+    /// What a scan that came out two ways keeps, remembered between launches. Choose with
+    /// `setScanPreference`, which also answers the questions already waiting.
+    @Published private(set) var scanPreference: ScanPreference {
         didSet {
-            guard rebuildWithoutAsking != oldValue else { return }
-            defaults.set(rebuildWithoutAsking, forKey: Self.rebuildWithoutAskingKey)
-            priceScansAgain()
+            scanPreference.save(to: defaults)
+            if (oldValue == .sharpText) != (scanPreference == .sharpText) { priceScansAgain() }
         }
     }
-    private static let rebuildWithoutAskingKey = "rebuildScansWithoutAsking"
+
+    /// The consent sheet's switch: it covers the scans still to come, and leaves the waiting ones asked.
+    var rebuildWithoutAsking: Bool {
+        get { scanPreference == .sharpText }
+        set { scanPreference = newValue ? .sharpText : .ask }
+    }
     private let defaults: UserDefaults
 
     @Published private(set) var jobs: [ToolJob] = []
@@ -525,7 +530,7 @@ final class QueueViewModel: ObservableObject {
         self.estimator = estimator
         self.defaults = defaults
         self.isUpdating = isUpdating
-        self.rebuildWithoutAsking = defaults.bool(forKey: Self.rebuildWithoutAskingKey)
+        self.scanPreference = ScanPreference.saved(in: defaults)
         // Built here (not as a default argument) because a default value expression is evaluated in
         // a nonisolated context, and `RunnerUpStore.init`/`HistoryStore.init` are `@MainActor`.
         let store = store ?? RunnerUpStore()
@@ -615,7 +620,7 @@ final class QueueViewModel: ObservableObject {
                 recordRowProvenance(job, searchable: searchable)
                 // Last, and only here: the other two arms ship no compress artefact at all, so
                 // neither can hold the pair of scan variants the choice is between.
-                surfaceConsent(for: job.id, outcome: outcome)
+                surfaceConsent(for: job.id)
             case .noGain(let bytes):
                 // Nothing shipped, but the attempt still fixes the row's preset (R1). A wholesale
                 // `record` is safe here: only `.queued` rows ever reach this path, and a row
@@ -668,40 +673,55 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: the scan-rebuild consent (spec §7 Scan choice)
 
-    /// Ask about this row's scan — or, when the preference says not to, settle it silently.
-    ///
-    /// The pair the sheet is about is a REBUILT variant and a plain-compressed one, in either
-    /// order: the DESCRIPTOR decides, never which of the two won the size gate (spec §5's R7
-    /// reversal — the hybrid that lost is retained exactly as the one that won). The untouched
-    /// original park is deliberately not that pair: it exists precisely because the gs candidate
-    /// bloated past the input and was withheld (spec §6.3), so there is no "left as photographs,
-    /// just lighter" variant to put on a card and no valid gs output for §7's gate to find.
-    private func surfaceConsent(for id: ToolJob.ID, outcome: RowOutcome) {
-        guard let parked = outcome.runnerUp?.kind else { return }
-        // The same normalisation the shipped card is recorded with just above, so the sheet and the
-        // popover can never disagree about which variant the delivered file is.
-        let shipped = outcome.shippedVariant ?? .plain
-        guard (shipped == .mrc && parked == .plain) || (shipped == .plain && parked == .mrc) else {
-            return
+    /// The scans still to be asked about, oldest first: those not put off whose two versions are
+    /// both still the choice.
+    var waitingScans: [ToolJob.ID] {
+        pendingConsents.filter { !postponedScans.contains($0) && isScanUnanswered($0) }
+    }
+
+    /// Whether this row still has its question to answer, put off or not.
+    func isScanUnanswered(_ id: ToolJob.ID) -> Bool {
+        pendingConsents.contains(id) && switchFailures[id] == nil
+            && versionStore.versions(for: id)?.scanPair != nil
+    }
+
+    func postponeScan(_ id: ToolJob.ID) {
+        if pendingConsents.contains(id) { postponedScans.insert(id) }
+    }
+
+    /// Remember what to do with such scans. Anything but asking also answers every waiting one.
+    func setScanPreference(_ preference: ScanPreference) async {
+        scanPreference = preference
+        guard let kept = preference.variant, !isUpdating() else { return }
+        for id in pendingConsents {
+            // Chosen again while an earlier file waited its turn.
+            guard scanPreference == preference else { return }
+            if isScanUnanswered(id) {
+                await resolveConsent(id, keeping: kept)
+            } else {
+                // Another version is in use by now, which no preference takes away.
+                pendingConsents.removeAll { $0 == id }
+            }
         }
-        guard rebuildWithoutAsking else {
-            // One entry per row, never one per delivery: a row whose sheet is still unanswered can
-            // be re-run (the quality selector arms it, the consent queue does not block a run), and
-            // the sheet reads the row's CURRENT versions — so the waiting entry already asks about
-            // the pair this run has just replaced.
+    }
+
+    /// Ask about this row's scan, or, where the person has chosen for every scan, settle it.
+    private func surfaceConsent(for id: ToolJob.ID) {
+        // The DESCRIPTOR decides what the pair is, never which of the two won the size gate. The
+        // untouched original parked beside a bloated result is not one.
+        guard let pair = versionStore.versions(for: id)?.scanPair else { return }
+        // A new pair is a new question, whatever was put off about the last one.
+        postponedScans.remove(id)
+        guard let kept = scanPreference.variant else {
+            // One entry per row: the question reads the row's CURRENT versions.
             if !pendingConsents.contains(id) { pendingConsents.append(id) }
             return
         }
-        // The toggle's promise (spec §7): keep the rebuilt one. Nothing to do when it is already
-        // the file the user has — the size gate only ordered the provisional delivery.
-        guard shipped != .mrc else { return }
-        // The guard is taken HERE, synchronously, and never inside the task: between this sink and
-        // the task's first line the batch can end, and `useVersion`'s `!isRunning` guard stops
-        // covering a row whose swap has not yet announced itself. A capsule tap landing in that
-        // window would run a second `switchVersions` over the same pair, and a `⊗ Clear` would
-        // discard the parked file this swap is about to move.
-        guard beginSwitch(id) else { return }
-        Task { await keepVariant(.mrc, for: id) }
+        pendingConsents.removeAll { $0 == id }
+        // The guard is taken HERE, synchronously, and never inside the task: a switch or a Clear
+        // could otherwise get between.
+        guard pair.shipped.variant != kept, beginSwitch(id) else { return }
+        Task { await keep(kept, for: id) }
     }
 
     /// Take the row's switch guard, or refuse because something else already holds it. Every
@@ -737,22 +757,29 @@ final class QueueViewModel: ObservableObject {
         next.resume()
     }
 
-    /// The sheet's two buttons: Keep rebuilt / Keep photographs (spec §7). Both files are already
-    /// on disk, so the choice is an instant version switch — which is what makes "nothing is
-    /// decided yet" honest right up to this call. `async` because the switch is; the sheet's
-    /// buttons call it from a `Task`, exactly as they call `useCard`.
+    /// The person's answer to a scan's question. Both files are already on disk, so the choice is
+    /// an instant version switch.
     ///
     /// The row leaves the queue before the switch is attempted: a choice the user has just made
-    /// must not re-surface as a sheet if the swap fails. A failure is reported beside the row
-    /// instead, and the versions capsule still offers the same switch.
-    func resolveConsent(_ id: ToolJob.ID, keepRebuilt: Bool) async {
+    /// must not be asked again if the swap fails. A failure is reported beside the row instead.
+    func resolveConsent(_ id: ToolJob.ID, keeping kind: EngineVariant) async {
         // Ahead of the removal: a choice refused here is still the user's to make. A question
-        // already answered is not: two taps on the sheet's buttons must land one switch.
+        // already answered is not: two taps on the buttons must land one switch.
         guard !isUpdating(), pendingConsents.contains(id) else { return }
         pendingConsents.removeAll { $0 == id }
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
-        await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
+        await keep(kind, for: id)
+    }
+
+    /// The consent sheet's form of the same answer.
+    func resolveConsent(_ id: ToolJob.ID, keepRebuilt: Bool) async {
+        await resolveConsent(id, keeping: keepRebuilt ? .mrc : .plain)
+    }
+
+    /// Put `kind` in use and record what that changes. The caller holds the row's guard.
+    private func keep(_ kind: EngineVariant, for id: ToolJob.ID) async {
+        await keepVariant(kind, for: id)
         // A run still on records what was chosen, or corrects the earlier entry when it ends.
         if runIDs.contains(id) {
             runAnswered.insert(id)
@@ -3045,11 +3072,10 @@ final class QueueViewModel: ObservableObject {
             // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything
             // else came back `.noGain`.
             //
-            // Last, once both descriptions are recorded and the row is released: the sheet and the
-            // preference's silent keep-rebuilt read the row's versions, and the latter switches
-            // them. A re-run's pair is a FRESH choice: the preset selector chooses quality, this
-            // sheet chooses how the page looks, and neither answers the other (spec §7).
-            if case .compressed = outcome.compress { surfaceConsent(for: plan.id, outcome: outcome) }
+            // Last, once both descriptions are recorded and the row is released: the question and the
+            // saved preference read the row's versions, and the latter switches them. A re-run's
+            // pair is a FRESH choice: a quality says nothing about how the page looks (spec §7).
+            if case .compressed = outcome.compress { surfaceConsent(for: plan.id) }
         } catch is CancellationError {
             // Cancelled. On the throwing path the engine's atomic-write contract left no output;
             // on the post-checkpoint path its result exists at plan.temp (and, when the engine
@@ -3276,7 +3302,7 @@ final class QueueViewModel: ObservableObject {
             guard let self else { return }
             var latest = CompressEstimator.Analysis()
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
-                                                         keepsRebuilt: self.rebuildWithoutAsking,
+                                                         keepsRebuilt: self.scanPreference == .sharpText,
                                                          first: self.effectivePreset(for: job.id),
                                                          onlyFirst: alone) {
                 // What was on its way at the cancel describes a file or settings the row has left.
@@ -3425,6 +3451,7 @@ final class QueueViewModel: ObservableObject {
         // The consent sheet renders the HEAD of this list, so an id nothing backs any more would
         // ask about a file that is gone — and `⊗ Clear` reaches rows that are still queued for one.
         pendingConsents = pendingConsents.filter { liveIDs.contains($0) }
+        postponedScans = postponedScans.filter { liveIDs.contains($0) }
         // The reservation ledger is queue-lifetime, so this sweep IS its release path (spec §6.5):
         // a row cleared or removed gives its names straight back, and re-adding a same-named file
         // is not pushed onto `-compressed-1.pdf` by an entry nothing owns any more.
@@ -4101,6 +4128,9 @@ final class QueueViewModel: ObservableObject {
     /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
     /// leave the previous attempt's failure note.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
+        // A version the person has put in use answers the row's question, which no preference may
+        // then answer otherwise.
+        pendingConsents.removeAll { $0 == id }
         forgetRefusedRead(id)
         clearKeptNote(id)
         failedChanges[id] = nil
