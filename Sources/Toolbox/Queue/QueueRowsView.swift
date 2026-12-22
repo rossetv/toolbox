@@ -291,6 +291,8 @@ private struct PinnedHeading: View {
                 .focusable(false)
                 .padding(.horizontal, Theme.Spacing.large)
                 .background(Theme.Colors.surface)
+                // One element first: hiding the group alone left the labelled name inside it.
+                .accessibilityElement(children: .ignore)
                 .accessibilityHidden(true)
                 .transaction { $0.animation = nil }
         }
@@ -450,6 +452,7 @@ struct QueueRowsView: View {
     private var dropHint: some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.down.to.line").font(.system(size: 11))
+                .accessibilityHidden(true)
             Text("Drop more PDFs anywhere in this window").themeFont(.meta)
         }
         .foregroundStyle(Theme.Colors.textTertiary)

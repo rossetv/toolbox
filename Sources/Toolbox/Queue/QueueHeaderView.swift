@@ -353,6 +353,7 @@ private struct HeadlineMark: View {
         case .blocked:
             Image(systemName: "exclamationmark.triangle.fill")
                 .resizable().scaledToFit().foregroundStyle(Theme.Colors.danger)
+                .accessibilityHidden(true)
         }
     }
 
@@ -360,6 +361,7 @@ private struct HeadlineMark: View {
         ZStack {
             Circle().fill(tint)
             Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(ink)
+                .accessibilityHidden(true)
         }
     }
 }
