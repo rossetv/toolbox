@@ -1390,7 +1390,8 @@ struct CheckRow: View {
 
     var body: some View {
         Button {
-            withAnimation(Theme.Motion.standardCurve(reduceMotion: reduceMotion)) { isChecked.toggle() }
+            // Outside any animation, or everything that depends on the choice smears as it changes.
+            isChecked.toggle()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: isChecked ? "checkmark.square.fill" : "square")
@@ -1400,6 +1401,7 @@ struct CheckRow: View {
                     // A tick that lands slightly over-size and settles reads as a press being
                     // answered; the empty box sits a hair under, so ticking grows into place.
                     .scaleEffect(isChecked ? 1 : 0.92)
+                    .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isChecked)
                 // Truncates rather than wraps, like `PopoverFileHeader`'s own filename: this row
                 // sits in a fixed-width popover, so a long name would otherwise push the list
                 // taller line by line.
