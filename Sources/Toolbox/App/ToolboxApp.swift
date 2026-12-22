@@ -71,7 +71,30 @@ struct ToolboxApp: App {
         // launch-timing-only, no data at risk, a relaunch recovers.
         guard let existing = others.first else { return }
         existing.activate()
+        if let notice = alreadyRunningNotice(running: version(at: existing.bundleURL),
+                                             opening: version(at: Bundle.main.bundleURL)) {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = notice.title
+            alert.informativeText = notice.detail
+            alert.runModal()
+            existing.activate()
+        }
         exit(0)
+    }
+
+    private static func version(at bundle: URL?) -> String? {
+        guard let bundle else { return nil }
+        let plist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
+        return plist?["CFBundleShortVersionString"] as? String
+    }
+
+    /// Nil when there is nothing to tell: the same version, or one of the two is unreadable.
+    static func alreadyRunningNotice(running: String?, opening: String?) -> (title: String, detail: String)? {
+        guard let running, let opening, running != opening else { return nil }
+        return ("Toolbox \(running) is already running",
+                "Quit it first, then open version \(opening) again.")
     }
 
     var body: some Scene {
@@ -86,21 +109,6 @@ struct ToolboxApp: App {
         }
         .defaultSize(width: 900, height: 640)
         .windowResizability(.contentMinSize)
-        .commands {
-            // Replaces the standard About item rather than adding beside it: AppKit's own
-            // "About Toolbox" opens a separate, unstyled panel, so leaving it in place would
-            // give the app two different About surfaces.
-            CommandGroup(replacing: .appInfo) {
-                Button("About Toolbox") { showAbout = true }
-            }
-        }
-    }
-}
-
-/// Closes R15's lifecycle at the other end from `RunnerUpStore.sweepStale()` (launch): empties
-/// the runner-up cache on quit, without depending on which view-models are still alive.
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationWillTerminate(_ notification: Notification) {
-        RunnerUpStore.removeAllOnDisk()
+        .commands { ToolboxCommands(showAbout: $showAbout) }
     }
 }

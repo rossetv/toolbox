@@ -149,6 +149,8 @@ struct QueueView: View {
                 showAbout.wrappedValue = false
             }
         }
+        .focusedSceneValue(\.fileMenu, FileMenu(model: model, sheetOpen: activeSheet != nil,
+                                                showRecentBatches: { activeSheet = .recentBatches }))
     }
 
     /// One presented sheet, plus the Escape path a system sheet used to give for free — including

@@ -72,7 +72,12 @@ struct RootView: View {
         // the CONTENT, so a window restored smaller simply clips. `applyMinimumSize` below is
         // the binding constraint: it is the only code that assigns `NSWindow.minSize`.
         .frame(minWidth: 900, minHeight: 640)
-        .onAppear { WindowSetup.applyMinimumSize(NSSize(width: 900, height: 640)) }
+        .onAppear {
+            WindowSetup.applyMinimumSize(NSSize(width: 900, height: 640))
+            QuitGuard.shared.watch(model)
+            OpenedFiles.shared.connect { [weak model] in model?.add($0) }
+        }
+        .focusedSceneValue(\.updateChecker, updateChecker)
         .task { await updateChecker.check() }
     }
 }

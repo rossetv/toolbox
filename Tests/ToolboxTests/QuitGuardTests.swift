@@ -1,0 +1,67 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import XCTest
+@testable import Toolbox
+
+@MainActor
+final class QuitGuardTests: XCTestCase {
+
+    private func quitGuard(files: @escaping () -> Int, answer: Bool) -> (QuitGuard, asked: () -> [String]) {
+        let guardian = QuitGuard()
+        var asked: [String] = []
+        guardian.filesInProgress = files
+        guardian.confirmStop = { asked.append($0); return answer }
+        return (guardian, { asked })
+    }
+
+    func testAnIdleQuitAsksNothing() {
+        let (guardian, asked) = quitGuard(files: { 0 }, answer: false)
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateNow)
+        XCTAssertEqual(asked(), [])
+    }
+
+    func testKeepWorkingCancelsTheQuitAndLeavesTheWorkRunning() {
+        let (guardian, asked) = quitGuard(files: { 2 }, answer: false)
+        var stopped = false
+        guardian.stopWork = { stopped = true }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateCancel)
+        XCTAssertEqual(asked(), ["Stop working on 2 files?"])
+        XCTAssertFalse(stopped)
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateCancel, "a later quit asks again")
+        XCTAssertEqual(asked().count, 2)
+    }
+
+    func testStopAndQuitWaitsForTheWorkToEndBeforeQuitting() async throws {
+        var files = 1
+        var quit = false
+        var stopped = false
+        let (guardian, _) = quitGuard(files: { files }, answer: true)
+        guardian.stopWork = { stopped = true }
+        guardian.finishQuit = { quit = true }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+        XCTAssertTrue(stopped)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(quit, "quitting now would lose the finished files from history")
+
+        files = 0
+        try await waitUntil(timeout: 2) { quit }
+    }
+
+    func testAWorkThatNeverEndsStillQuits() async throws {
+        var quit = false
+        let (guardian, _) = quitGuard(files: { 1 }, answer: true)
+        guardian.finishQuit = { quit = true }
+        guardian.limit = 0.1
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+        try await waitUntil(timeout: 2) { quit }
+    }
+}
