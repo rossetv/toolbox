@@ -92,12 +92,19 @@ struct CompressEngine {
     /// the seam every caller shares and must not grow test arguments.
     let forceEligible: Bool
     let verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)?
+    /// Bytes free on the volume holding a folder, nil when it cannot be read. Passed in so that
+    /// a test needs no full disk.
+    let freeSpace: @Sendable (URL) -> Int?
 
     init(runner: any GhostscriptRunning,
          service: PDFService = PDFService(),
          validator: OutputValidator = OutputValidator(),
          forceEligible: Bool = false,
-         verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)? = nil) {
+         verifierOverride: (@Sendable (MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
+         freeSpace: @escaping @Sendable (URL) -> Int? = { folder in
+             (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+         }) {
+        self.freeSpace = freeSpace
         self.runner = runner
         self.service = service
         self.validator = validator
@@ -211,13 +218,14 @@ struct CompressEngine {
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
         try Task.checkCancellation()
         guard result.exitCode == 0 else {
-            throw CompressError.ghostscriptFailed(Self.failureMessage(result))
+            throw ghostscriptFailure(Self.failureMessage(result), in: work, inputSize: inputSize)
         }
 
         // 4. A gs exit 0 that produced no output is a SILENT FAILURE, never "already optimised".
         let outputSize = Self.fileSize(workOut)
         guard outputSize > 0 else {
-            throw CompressError.ghostscriptFailed("Ghostscript exited successfully but produced no output.")
+            throw ghostscriptFailure("Ghostscript exited successfully but produced no output.",
+                                     in: work, inputSize: inputSize)
         }
 
         // 4b. Rung 2 (CCITT G4) for a bilevel scan, raced against the gs output above exactly as
@@ -400,6 +408,16 @@ struct CompressEngine {
             guard SaveFailure.isOutOfSpace(error) else { throw error }
             throw SaveFailure.startupDiskFull
         }
+    }
+
+    /// Ghostscript reports a full disk as any other failure, or as success with an empty file, so
+    /// the space left is what tells. A result worth keeping is smaller than its input, so that much
+    /// room is enough for it; the floor leaves gs its working files, and the ceiling keeps a large
+    /// input from blaming its own failure on a disk that still has room.
+    private func ghostscriptFailure(_ message: String, in work: URL, inputSize: Int) -> any Error {
+        let needed = min(max(inputSize, 50_000_000), 200_000_000)
+        if let free = freeSpace(work), free < needed { return SaveFailure.startupDiskFull }
+        return CompressError.ghostscriptFailed(message)
     }
 
     /// What the user is shown — and what the job list retains — when gs fails.

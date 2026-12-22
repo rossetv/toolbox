@@ -330,6 +330,35 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
+    /// What a gs run that fails, or writes nothing, is reported as with this much room left.
+    private func emptyRunError(exitCode: Int32, freeBytes: Int?) async throws -> Error? {
+        let engine = CompressEngine(runner: StubRunner(exitCode: exitCode, output: .none),
+                                    freeSpace: { _ in freeBytes })
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
+        do {
+            _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a failure")
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func testGhostscriptFailingOnANearlyFullDiskBlamesTheStartupDisk() async throws {
+        for exitCode: Int32 in [0, 1] {
+            let error = try await emptyRunError(exitCode: exitCode, freeBytes: 1_000_000)
+            XCTAssertEqual((error as? SaveFailure)?.reason, .startupDiskFull, "exit \(exitCode)")
+        }
+    }
+
+    func testGhostscriptFailingWithRoomLeftIsNotBlamedOnTheDisk() async throws {
+        for freeBytes in [1_000_000_000, nil] as [Int?] {
+            let error = try await emptyRunError(exitCode: 1, freeBytes: freeBytes)
+            XCTAssertTrue(error is CompressError, "\(String(describing: error))")
+        }
+    }
+
     // MARK: Ghostscript that never finishes or never starts
 
     private func compressError(from thrown: GhostscriptError) async throws -> String? {
