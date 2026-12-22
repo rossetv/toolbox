@@ -1177,12 +1177,41 @@ final class QueueViewStateTests: XCTestCase {
         let groups = [SettledList.Group(kind: .needsLook, title: "1 needs a look", ids: [ids[2]]),
                       SettledList.Group(kind: .finished, title: "2 finished", ids: [ids[1], ids[0]])]
 
-        XCTAssertEqual(QueueListItem.list(jobs: files, groups: nil).map(\.id), ids.map { .row($0) },
-                       "a run at work keeps the order files were added in")
         XCTAssertEqual(QueueListItem.list(jobs: files, groups: groups).map(\.id),
                        [.heading(.needsLook), .row(ids[2]), .heading(.finished), .row(ids[1]), .row(ids[0])])
         XCTAssertEqual(QueueListItem.list(jobs: files, groups: [.init(kind: .finished, title: nil, ids: ids)])
                         .map(\.id), ids.map { .row($0) }, "a single group has no name")
+    }
+
+    func testARunKeepsTheOrderItStartedInAndPutsNewFilesLast() {
+        let files = jobs("a", "locked", "c", "added")
+        let ids = files.map(\.id)
+        let gone = UUID()
+
+        XCTAssertEqual(QueueListItem.list(jobs: files, groups: nil, order: [ids[1], gone, ids[2], ids[0]]).map(\.id),
+                       [.row(ids[1]), .row(ids[2]), .row(ids[0]), .row(ids[3])])
+    }
+
+    /// Lines of 40 points, scrolled a half point at a time, so the edge also falls exactly between
+    /// two of them.
+    func testANameIsPinnedWhereverTheListIsScrolledTo() {
+        let files = jobs("a", "b", "c")
+        let items = QueueListItem.list(jobs: files, groups: [
+            .init(kind: .needsLook, title: "1 needs a look", ids: [files[0].id]),
+            .init(kind: .finished, title: "2 finished", ids: [files[1].id, files[2].id])])
+        func pinned(at offset: CGFloat) -> SettledList.Kind? {
+            let crossing = items.enumerated().filter { index, _ in
+                let top = CGFloat(index) * (40 + QueueListItem.spacing) - offset
+                return QueueListItem.crossesTop(minY: top, maxY: top + 40)
+            }
+            return QueueListItem.group(in: items, crossing: Set(crossing.map(\.element.id)))?.kind
+        }
+
+        XCTAssertNil(pinned(at: 0), "at rest the name in the list shows")
+        let without = stride(from: 0.5, through: 200, by: 0.5).filter { pinned(at: $0) == nil }
+        XCTAssertEqual(without, [])
+        XCTAssertEqual(pinned(at: 60), .needsLook)
+        XCTAssertEqual(pinned(at: 100), .finished)
     }
 
     func testThePinnedNameIsTheGroupPassingUnderTheTop() {
@@ -1205,6 +1234,28 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertTrue(QueueListItem.reorders([a, b, c], [.heading(.needsLook), c, .heading(.finished), a, b]))
         XCTAssertFalse(QueueListItem.reorders([a, b, c], [a, c]), "one removed")
         XCTAssertFalse(QueueListItem.reorders([a, b], [c, a, b]), "one added on top")
+        XCTAssertTrue(QueueListItem.reorders([.heading(.needsLook), a, .heading(.ready), b], [a, b]),
+                      "the names went, so every row moves")
+    }
+
+    func testTheListFadesOnlyWhereItsRowsCannotTravel() {
+        let a = QueueListItem.ID.row(UUID()), b = QueueListItem.ID.row(UUID())
+        let working = QueueListItem.Shown(ids: [a, b], top: nil)
+        let ended = QueueListItem.Shown(ids: [.heading(.needsLook), b, .heading(.finished), a], top: .needsLook)
+        let fine = QueueListItem.Shown(ids: [a, b], top: .finished)
+        let fewer = QueueListItem.Shown(ids: [a], top: .finished)
+        func fades(_ old: QueueListItem.Shown, _ new: QueueListItem.Shown, atTop: Bool = true,
+                   reduceMotion: Bool = false) -> Bool {
+            QueueListItem.fades(from: old, to: new, isAtTop: atTop, reduceMotion: reduceMotion)
+        }
+
+        XCTAssertFalse(fades(working, ended), "in view, the rows travel")
+        XCTAssertTrue(fades(working, ended, atTop: false), "scrolled down, the list goes to the top")
+        XCTAssertFalse(fades(working, fine, atTop: false), "nothing to show at the top")
+        XCTAssertTrue(fades(working, fine, reduceMotion: true))
+        XCTAssertTrue(fades(working, ended, reduceMotion: true))
+        XCTAssertFalse(fades(fine, fewer, reduceMotion: true), "one row removed fades alone")
+        XCTAssertFalse(fades(working, .init(ids: [], top: nil), reduceMotion: true), "the empty screen takes over")
     }
 
     func testTheListReturnsToTheTopOnlyToShowWhatNeedsSomeone() {
@@ -1213,6 +1264,7 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertFalse(QueueListItem.returnsToTop(from: nil, to: .finished), "all went well")
         XCTAssertFalse(QueueListItem.returnsToTop(from: .finished, to: .needsLook), "Undo on a skipped row")
         XCTAssertFalse(QueueListItem.returnsToTop(from: .ready, to: nil), "a run started")
+        XCTAssertFalse(QueueListItem.returnsToTop(from: .ready, to: .ready), "one of the new files was removed")
     }
 
     // MARK: helpers

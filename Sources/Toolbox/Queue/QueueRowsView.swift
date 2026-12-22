@@ -77,13 +77,26 @@ enum QueueListItem: Identifiable {
         }
     }
 
-    /// `groups` is nil while a run works: the files then keep the order they were added in.
-    static func list(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
-        guard let groups else { return jobs.map(QueueListItem.row) }
+    /// `groups` is nil while a run works. The files then keep `order`, the one they had when it
+    /// started, so nothing changes places until the results are in; files added since follow.
+    static func list(jobs: [ToolJob], groups: [SettledList.Group]?, order: [ToolJob.ID] = []) -> [QueueListItem] {
         let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        guard let groups else {
+            let known = Set(order)
+            return (order.compactMap { byID[$0] } + jobs.filter { !known.contains($0.id) }).map(QueueListItem.row)
+        }
         return groups.flatMap { group in
             (group.title == nil ? [] : [.heading(group)]) + group.ids.compactMap { byID[$0].map(QueueListItem.row) }
         }
+    }
+
+    /// The space between two lines.
+    static let spacing: CGFloat = 2
+
+    /// Whether a line, with the space after it, passes under the top edge. The half point keeps one
+    /// line there when the edge falls exactly between two.
+    static func crossesTop(minY: CGFloat, maxY: CGFloat) -> Bool {
+        minY < 0 && maxY + spacing > -0.5
     }
 
     /// The group whose lines are passing under the top edge.
@@ -96,16 +109,34 @@ enum QueueListItem: Identifiable {
         return nil
     }
 
-    /// Whether lines present both times changed places, rather than some only coming or going.
+    /// Whether lines changed places, rather than some files only coming or going. A group's name
+    /// coming or going moves every line after it.
     static func reorders(_ old: [ID], _ new: [ID]) -> Bool {
+        func isHeading(_ id: ID) -> Bool { if case .heading = id { true } else { false } }
         let before = Set(old), after = Set(new)
-        return old.filter(after.contains) != new.filter(before.contains)
+        return old.filter(isHeading) != new.filter(isHeading)
+            || old.filter(after.contains) != new.filter(before.contains)
     }
 
     /// Files that need a look when a run ends, and new files, are at the top: go there to show
     /// them. Nil stands for a run at work.
     static func returnsToTop(from old: SettledList.Kind?, to new: SettledList.Kind?) -> Bool {
-        old == nil ? new == .needsLook : new == .ready
+        old != new && (old == nil ? new == .needsLook : new == .ready)
+    }
+
+    /// Whether the new list takes the old one's place in a fade instead of its rows travelling:
+    /// always with Reduce Motion, and otherwise only when it is shown from the top and the old one
+    /// was not.
+    static func fades(from old: Shown, to new: Shown, isAtTop: Bool, reduceMotion: Bool) -> Bool {
+        guard !new.ids.isEmpty else { return false }
+        if reduceMotion, (old.top == nil) != (new.top == nil) || reorders(old.ids, new.ids) { return true }
+        return !isAtTop && returnsToTop(from: old.top, to: new.top)
+    }
+
+    /// What the list showed: its lines, and its first group, nil for a run at work.
+    struct Shown {
+        let ids: [ID]
+        let top: SettledList.Kind?
     }
 }
 
@@ -114,6 +145,38 @@ enum QueueListItem: Identifiable {
 @Observable
 private final class TopEdge {
     var crossing: Set<QueueListItem.ID> = []
+    @ObservationIgnored var isAtTop = true
+}
+
+/// What the list showed last. Kept up while the list is drawn, not after it, so a fade starts in
+/// the same frame as the change it covers.
+@MainActor
+private final class ListHistory {
+    /// The files' order when no run was at work.
+    private(set) var order: [ToolJob.ID] = []
+    private(set) var turn = 0
+    /// Of the list of this turn. The one fading out keeps its own.
+    private(set) var edge = TopEdge()
+    /// The line a new list starts at; nil for the top.
+    private(set) var place: QueueListItem.ID?
+    private var shown: QueueListItem.Shown?
+
+    func items(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
+        if let groups { order = groups.flatMap(\.ids) }
+        return QueueListItem.list(jobs: jobs, groups: groups, order: order)
+    }
+
+    func show(_ new: QueueListItem.Shown, reduceMotion: Bool) {
+        if let old = shown,
+           QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
+            place = QueueListItem.returnsToTop(from: old.top, to: new.top) ? nil : old.ids.first {
+                if case .row = $0 { edge.crossing.contains($0) && new.ids.contains($0) } else { false }
+            }
+            edge = TopEdge()
+            turn += 1
+        }
+        shown = new
+    }
 }
 
 private struct GroupHeading: View {
@@ -174,30 +237,42 @@ struct QueueRowsView: View {
     @State private var versionsJobID: ToolJob.ID?
     /// The file each row was last asked for and that was not there.
     @State private var missing: [ToolJob.ID: URL] = [:]
-    @State private var isWide = false
-    @State private var edge = TopEdge()
-    /// Counts the regroupings to fade under Reduce Motion.
-    @State private var regroupings = 0
-
-    private static let spacing: CGFloat = 2
-    private static let listID = "list"
+    @State private var history = ListHistory()
 
     var body: some View {
         let groups = state == .working ? nil : model.settled.groups
-        let items = QueueListItem.list(jobs: model.jobs, groups: groups)
+        let items = history.items(jobs: model.jobs, groups: groups)
+        let _ = history.show(.init(ids: items.map(\.id), top: groups?.first?.kind), reduceMotion: reduceMotion)
+        let turn = history.turn, edge = history.edge, place = history.place
+        let risen = Set(groups?.first { $0.kind == .needsLook }?.ids ?? [])
+        let stillMissing = Self.stillMissing(missing, jobs: model.jobs, switching: model.switchesInFlight)
+        GeometryReader { area in
+            CrossFade(turn: turn, alignment: .bottom) {
+                list(items, risen: risen, edge: edge, place: place,
+                     isWide: area.size.width - 2 * Theme.Spacing.large >= 1100)
+                    .frame(width: area.size.width, height: area.size.height)
+            }
+            // The header above may change height in the same frame. A list fading out keeps its
+            // size, so held at the bottom it stays where it was.
+            .frame(width: area.size.width, height: area.size.height, alignment: .bottom)
+        }
+        .onChange(of: stillMissing) { _, new in missing = new }
+    }
+
+    private func list(_ items: [QueueListItem], risen: Set<ToolJob.ID>, edge: TopEdge,
+                      place: QueueListItem.ID?, isWide: Bool) -> some View {
         let ids = items.map(\.id)
         let hasHeadings = if case .heading = items.first { true } else { false }
-        let stillMissing = Self.stillMissing(missing, jobs: model.jobs, switching: model.switchesInFlight)
-        ScrollViewReader { scroller in
+        return ScrollViewReader { scroller in
             ScrollView {
                 // Lazy, so a long queue builds and animates only the rows on screen. One flat
                 // `ForEach`: a row changing `Section` would be removed and built again.
-                LazyVStack(spacing: Self.spacing) {
+                LazyVStack(spacing: QueueListItem.spacing) {
                     ForEach(items) { item in
-                        line(item, isFirst: item.id == ids.first)
+                        line(item, isFirst: item.id == ids.first, isWide: isWide)
                             .onGeometryChange(for: Bool.self) { line in
                                 let frame = line.frame(in: .scrollView)
-                                return frame.minY < 0 && frame.maxY + Self.spacing > 0
+                                return QueueListItem.crossesTop(minY: frame.minY, maxY: frame.maxY)
                             } action: { isCrossing in
                                 if isCrossing {
                                     edge.crossing.insert(item.id)
@@ -206,6 +281,7 @@ struct QueueRowsView: View {
                                 }
                             }
                             .onDisappear { edge.crossing.remove(item.id) }
+                            .zIndex(Self.depth(of: item, risen: risen))
                     }
                     if state == .ready || (state != .working && model.jobs.count <= 5) {
                         dropHint
@@ -215,18 +291,15 @@ struct QueueRowsView: View {
                 .padding(.horizontal, Theme.Spacing.large)
                 .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
                 .padding(.bottom, Theme.Spacing.medium)
-                .id(Self.listID)
+                .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
+                    edge.isAtTop = $0
+                }
             }
-            .onGeometryChange(for: Bool.self) { list in
-                list.size.width - 2 * Theme.Spacing.large >= 1100
-            } action: { isWide = $0 }
             .overlay(alignment: .top) {
                 PinnedHeading(items: items, edge: edge, isWide: isWide, onSkipAll: model.skipAllBlocked)
             }
-            .onChange(of: groups?.first?.kind) { old, new in
-                if QueueListItem.returnsToTop(from: old, to: new) {
-                    scroller.scrollTo(Self.listID, anchor: .top)
-                }
+            .onAppear {
+                if let place { scroller.scrollTo(place, anchor: .top) }
             }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
@@ -240,30 +313,37 @@ struct QueueRowsView: View {
         .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
                                 : Theme.Motion.standard,
                    value: ids)
-        // Under Reduce Motion the list fades out, the rows jump while it is hidden, and it fades
-        // back in.
-        .keyframeAnimator(initialValue: 1.0, trigger: regroupings) { list, opacity in
-            list.opacity(opacity)
-        } keyframes: { _ in
-            LinearKeyframe(0, duration: Theme.Motion.hover)
-            LinearKeyframe(0, duration: 0.05)
-            LinearKeyframe(1, duration: 0.2)
-        }
-        .onChange(of: ids) { old, new in
-            if reduceMotion, QueueListItem.reorders(old, new) { regroupings += 1 }
-        }
-        .onChange(of: stillMissing) { _, new in missing = new }
     }
 
+    /// Lines cross while they travel. Rows pass over the groups' names, and the rows that rise over
+    /// the other rows; of two names, the lower group's covers the one it takes the place of.
+    private static func depth(of item: QueueListItem, risen: Set<ToolJob.ID>) -> Double {
+        switch item {
+        case .row(let job): return risen.contains(job.id) ? 2 : 1
+        case .heading(let group):
+            switch group.kind {
+            case .needsLook: return 0.1
+            case .ready: return 0.2
+            case .finished: return 0.3
+            case .notStarted: return 0.4
+            case .skipped: return 0.5
+            }
+        }
+    }
+
+    /// Each line is opaque, so two that cross are never read through each other. At rest the
+    /// backing is the window's own colour.
     @ViewBuilder
-    private func line(_ item: QueueListItem, isFirst: Bool) -> some View {
+    private func line(_ item: QueueListItem, isFirst: Bool, isWide: Bool) -> some View {
         switch item {
         case .heading(let group):
             GroupHeading(group: group, isWide: isWide, onSkipAll: model.skipAllBlocked)
                 .padding(.top, isFirst ? 0 : 8)
+                .background(Theme.Colors.surface)
                 .transition(.opacity)
         case .row(let job):
-            row(for: job)
+            row(for: job, isWide: isWide)
+                .background(Theme.Colors.surface)
                 // The handoff lands dropped rows rising into place; a removed row puffs
                 // out (see `RowPoof`) rather than the list snapping shut under the pointer.
                 .transition(.asymmetric(
@@ -296,7 +376,7 @@ struct QueueRowsView: View {
     // MARK: row composition
 
     @ViewBuilder
-    private func row(for job: ToolJob) -> some View {
+    private func row(for job: ToolJob, isWide: Bool) -> some View {
         let isGone = missing[job.id].map { $0 == Self.urlToOpen(for: job, model: model) } ?? false
         let described = Self.describe(job: job, model: model, state: state, onChoose: onChoose)
         let base = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
@@ -397,6 +477,10 @@ struct QueueRowsView: View {
         }
     }
 
+    /// Room for two sizes and the ×. A row that starts keeps it, or its name would run under the
+    /// sizes that are still fading out.
+    private static let startingWidth: CGFloat = 210
+
     /// The figures and mark at the row's end. Hidden from VoiceOver: the row's value says them.
     @ViewBuilder
     private func trailing(for descriptor: RowDescriptor) -> some View {
@@ -409,8 +493,10 @@ struct QueueRowsView: View {
                 }
             case .status(let text, let kind):
                 status(text, kind)
+                    .frame(minWidth: kind == .queued ? Self.startingWidth : nil, alignment: .trailing)
             case .working(let fraction, let secondsLeft):
                 status(secondsLeft.map { "\(DurationText.short($0)) left" }, .active(fraction))
+                    .frame(minWidth: Self.startingWidth, alignment: .trailing)
             case .problem:
                 StatusIndicator(kind: .problem)
             case .skipped, .question:
@@ -428,7 +514,8 @@ struct QueueRowsView: View {
             if let link { LinkButton(title: link.title, action: link.action) }
         }
         .id(descriptor.trailing.shape)
-        .transition(.swapping(reduceMotion: reduceMotion)))
+        // Gone at once: the row's words move into their place.
+        .transition(.asymmetric(insertion: .swapping(reduceMotion: reduceMotion), removal: .identity)))
     }
 
     // MARK: pure, testable derivation

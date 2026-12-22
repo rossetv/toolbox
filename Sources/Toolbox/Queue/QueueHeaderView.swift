@@ -31,78 +31,101 @@ struct QueueHeaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringEllipsis = false
     @State private var isHoveringDestination = false
+    @State private var turns = TurnCounter<Look>()
+
+    private enum Look { case ready, working, result }
+
+    private static let titleHeight: CGFloat = 28
+    private static let chipsHeight: CGFloat = 30
+    private static let barHeight: CGFloat = 6
+    private static let gap: CGFloat = 14
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // "3 files" → "Working on 3 files" → "32.6 MB lighter" is a different title row each
-            // time, not edited copy: each settles down from a little above once the last has gone,
-            // the handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
-            titleRow
-                .transition(fading(.opacity.combined(with: .offset(y: -8))))
-            if showsChips {
-                HStack(spacing: 8) {
-                    VerbChip(title: "Compress", suffix: model.compressOn ? model.preset.title : nil,
-                             isOn: model.compressOn, icon: Image(systemName: "arrow.down.right.and.arrow.up.left"),
-                             toggle: { model.compressOn.toggle() },
-                             openOptions: model.compressOn ? { qualityPresented = true } : nil)
-                        // Anchored to the chip itself, not the header's full-width container: a
-                        // `.popover` attaches to whatever view carries the modifier, so leaving it
-                        // on the outer `VStack` (below) opened the popover centred in the window
-                        // rather than pinned to the Compress chip (DESIGN.md §9 04).
-                        .popover(isPresented: $qualityPresented) { QualityPopover(model: model) }
-                    VerbChip(title: "OCR", suffix: model.ocrOn ? ocrLanguageDisplay : nil,
-                             isOn: model.ocrOn, icon: Image(systemName: "doc.text.magnifyingglass"),
-                             toggle: { model.ocrOn.toggle() },
-                             openOptions: model.ocrOn ? { ocrPresented = true } : nil)
-                        // Anchored to the chip itself, not the header's full-width container: see
-                        // the identical note on the Compress chip above (DESIGN.md §9 04).
-                        .popover(isPresented: $ocrPresented) { OCRPopover(model: model) }
-                    Spacer(minLength: Theme.Spacing.small)
-                    saveDestinationMenu
+        room
+            .overlay(alignment: .topLeading) {
+                CrossFade(turn: turns.turn(for: look)) {
+                    content.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                // On the pair, not each chip: a neighbour has to move in step with a pill that is
-                // growing or shrinking, or the two overlap.
-                .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion),
-                           value: [model.compressOn, model.ocrOn])
-                .transition(fading(.opacity.combined(with: .offset(y: -6))))
             }
-            if state == .working, let progress = model.batchProgress {
-                CapsuleProgressBar(fraction: progress.fraction)
-                    // The bar takes the chips' place as Start is pressed: it grows out of the
-                    // hairline rather than appearing at full height.
-                    .transition(.swapping(.opacity.combined(with: .scale(scale: 0.4, anchor: .leading)),
-                                          reduceMotion: reduceMotion))
+            .padding(.horizontal, Theme.Spacing.large)
+            .padding(.top, 20)
+            .padding(.bottom, look == .ready ? 14 : look == .working ? 16 : 11)
+            // The taller side is uncovered as the header grows and covered as it shrinks. With
+            // Reduce Motion the height changes at once, so the old side fades uncut.
+            .clipShape(Rectangle().inset(by: reduceMotion ? -Self.chipsHeight : 0))
+            .onChange(of: state) { old, new in
+                guard Self.announces(from: old, to: new) else { return }
+                AccessibilityNotification.Announcement(Self.spoken(model.settled)).post()
             }
-        }
-        .padding(.horizontal, Theme.Spacing.large)
-        .padding(.top, 20)
-        .padding(.bottom, showsChips ? 14 : state == .working ? 16 : 11)
-        .onChange(of: state) { old, new in
-            guard Self.announces(from: old, to: new) else { return }
-            AccessibilityNotification.Announcement(Self.spoken(model.settled)).post()
+    }
+
+    /// Nil on the way to the empty screen, which hides this one.
+    private var look: Look? {
+        switch state {
+        case .empty: return nil
+        case .working: return .working
+        case .ready, .finished, .problems:
+            return model.settled.groups.contains { $0.kind == .ready } ? .ready : .result
         }
     }
 
-    private var showsChips: Bool {
-        state != .empty && state != .working && model.settled.groups.contains { $0.kind == .ready }
-    }
-
-    /// With Reduce Motion nothing slides, but what arrives still fades in.
-    private func fading(_ entrance: AnyTransition) -> AnyTransition {
-        guard reduceMotion else { return .swapping(entrance, reduceMotion: false) }
-        return .asymmetric(insertion: .opacity.animation(.easeOut(duration: Theme.Motion.hover)),
-                           removal: .identity)
+    /// The height the header needs, apart from what is drawn: a side that is still fading out then
+    /// takes no room, and the height goes straight from the old to the new.
+    private var room: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Color.clear.frame(height: Self.titleHeight)
+            Text(look == .result ? Self.line(model.settled.details) : " ")
+                .themeFont(.body13)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(height: look == .ready ? Self.titleHeight + Self.gap + Self.chipsHeight
+            : look == .working ? Self.titleHeight + Self.gap + Self.barHeight : nil, alignment: .top)
+        .hidden()
     }
 
     @ViewBuilder
-    private var titleRow: some View {
-        switch state {
-        case .empty: EmptyView()
-        case .working: workingTitleRow
-        case .ready, .finished, .problems:
-            let list = model.settled
-            if showsChips { readyTitleRow(list) } else { resultTitle(list) }
+    private var content: some View {
+        switch look {
+        case nil: EmptyView()
+        case .ready:
+            VStack(alignment: .leading, spacing: Self.gap) {
+                readyTitleRow(model.settled)
+                chips.frame(height: Self.chipsHeight)
+            }
+        case .working:
+            VStack(alignment: .leading, spacing: Self.gap) {
+                workingTitleRow
+                if let progress = model.batchProgress { CapsuleProgressBar(fraction: progress.fraction) }
+            }
+        case .result: resultTitle(model.settled)
         }
+    }
+
+    private var chips: some View {
+        HStack(spacing: 8) {
+            VerbChip(title: "Compress", suffix: model.compressOn ? model.preset.title : nil,
+                     isOn: model.compressOn, icon: Image(systemName: "arrow.down.right.and.arrow.up.left"),
+                     toggle: { model.compressOn.toggle() },
+                     openOptions: model.compressOn ? { qualityPresented = true } : nil)
+                // Anchored to the chip itself, not the header's full-width container: a
+                // `.popover` attaches to whatever view carries the modifier, so leaving it
+                // on the outer container opened the popover centred in the window
+                // rather than pinned to the Compress chip (DESIGN.md §9 04).
+                .popover(isPresented: $qualityPresented) { QualityPopover(model: model) }
+            VerbChip(title: "OCR", suffix: model.ocrOn ? ocrLanguageDisplay : nil,
+                     isOn: model.ocrOn, icon: Image(systemName: "doc.text.magnifyingglass"),
+                     toggle: { model.ocrOn.toggle() },
+                     openOptions: model.ocrOn ? { ocrPresented = true } : nil)
+                // Anchored to the chip itself, not the header's full-width container: see
+                // the identical note on the Compress chip above (DESIGN.md §9 04).
+                .popover(isPresented: $ocrPresented) { OCRPopover(model: model) }
+            Spacer(minLength: Theme.Spacing.small)
+            saveDestinationMenu
+        }
+        // On the pair, not each chip: a neighbour has to move in step with a pill that is
+        // growing or shrinking, or the two overlap.
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+                   value: [model.compressOn, model.ocrOn])
     }
 
     // MARK: Files ready to start
@@ -156,7 +179,7 @@ struct QueueHeaderView: View {
             Spacer(minLength: Theme.Spacing.small)
             HStack(spacing: 18) { links() }.fixedSize()
         }
-        .frame(minHeight: 28)
+        .frame(minHeight: Self.titleHeight)
     }
 
     private func headline(_ text: String) -> some View {
@@ -314,7 +337,9 @@ private struct HeadlineMark: View {
             .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
             .onAppear {
                 guard !reduceMotion else { hasAppeared = true; return }
-                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)) { hasAppeared = true }
+                // Once the header it replaces has faded enough for the pop to be seen.
+                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)
+                    .delay(ScreenFade.duration / 2)) { hasAppeared = true }
             }
             .accessibilityHidden(true)
     }

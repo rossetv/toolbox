@@ -88,7 +88,7 @@ struct QueueView: View {
         // A string that changes in place cuts; the default cross-fade draws old and new together.
         .contentTransition(.identity)
         // Scopes one spring to everything the screen change touches — the empty↔queue swap above,
-        // and the header/footer swapping their own copy and controls underneath. Deliberately NOT
+        // and the header's height with the list below it. Deliberately NOT
         // `.id(screenState)`: that would also swap the sides, but by tearing the subtree down and
         // rebuilding it, throwing away every `@State` behind it — each row's rendered thumbnail,
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
@@ -213,6 +213,8 @@ struct QueueView: View {
                 onCancel: { model.cancel() },
                 qualityPresented: $qualityPresented, ocrPresented: $ocrPresented
             )
+            // The old header may be the taller one, and fades over the list that takes its room.
+            .zIndex(1)
             Divider()
             QueueRowsView(model: model, state: screenState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -318,6 +320,49 @@ struct QueueView: View {
     /// alike — the handoff's own rows dim carries no transition either.
     static func rowsDimOpacity(qualityOpen: Bool, ocrOpen: Bool) -> Double {
         (qualityOpen || ocrOpen) ? 0.4 : 1.0
+    }
+}
+
+enum ScreenFade {
+    static let duration = 0.25
+}
+
+/// Shows `content`. When `turn` goes up, what was there stays on top, as it last looked, and fades
+/// away over the new content, which is complete from the first frame: nothing is ever blank.
+struct CrossFade<Content: View>: View {
+    /// Only ever goes up: the older of two sides is the one on top.
+    let turn: Int
+    var alignment = Alignment.topLeading
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ZStack(alignment: alignment) {
+            content()
+                .background(Theme.Colors.surface)
+                .id(turn)
+                .zIndex(-Double(turn))
+                // The same with Reduce Motion: nothing moves.
+                .transition(.asymmetric(
+                    insertion: .identity,
+                    removal: .opacity.animation(.easeInOut(duration: ScreenFade.duration))))
+        }
+    }
+}
+
+/// Counts the changes of a value while a view is drawn, so the count changes in the same frame as
+/// what is drawn from it.
+@MainActor
+final class TurnCounter<Value: Equatable> {
+    private var last: Value?
+    private var turn = 0
+
+    /// Nil leaves the count as it is.
+    func turn(for value: Value?) -> Int {
+        if let value, value != last {
+            if last != nil { turn += 1 }
+            last = value
+        }
+        return turn
     }
 }
 

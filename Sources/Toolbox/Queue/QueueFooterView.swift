@@ -18,22 +18,18 @@ struct QueueFooterView: View {
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var turns = TurnCounter<Bool>()
     @State private var folderMenu = PopUpMenu.Anchor()
     /// The last estimate that covered every file then ready.
     @State private var held: Estimate?
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.medium) {
-            // Both halves swap wholesale between states: the old one leaves, then the new one
-            // fades in. The animation is driven by `QueueView`'s, scoped to `screenState`.
-            leading
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .transition(.swapping(reduceMotion: reduceMotion))
-            // The buttons keep their words on one line; the text beside them gives way.
-            trailing
-                .fixedSize()
-                .transition(.swapping(reduceMotion: reduceMotion))
+        CrossFade(turn: turns.turn(for: state == .empty ? nil : state == .working)) {
+            HStack(spacing: Theme.Spacing.medium) {
+                leading.frame(maxWidth: .infinity, alignment: .leading)
+                // The buttons keep their words on one line; the text beside them gives way.
+                trailing.fixedSize()
+            }
         }
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.vertical, Theme.Spacing.medium)
