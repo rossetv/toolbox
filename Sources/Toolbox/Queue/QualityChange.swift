@@ -105,6 +105,14 @@ struct QualityChange: Equatable, Sendable {
         disabledReason = count > 0 && !isUpdating ? nil : footer.detail
     }
 
+    /// The words beside the tick for all, when only `shownIDs` are listed; nil for a single file.
+    func tickSummary(showing shownIDs: [ToolJob.ID]) -> String? {
+        guard let tickSummary, shownIDs.count < rows.count else { return tickSummary }
+        let ticked = Set(rows.filter(\.isTicked).map(\.id))
+        return "\(ticked.intersection(shownIDs).count) of \(shownIDs.count) shown ticked, "
+            + "\(ticked.count) of \(rows.count) in all"
+    }
+
     // MARK: one file
 
     private static func outcome(_ file: File, at picked: CompressPreset?, isTicked: Bool) -> Outcome {
@@ -135,7 +143,8 @@ struct QualityChange: Equatable, Sendable {
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
             let own = file.isSetForThisFile && file.quality != nil ? "replaces its own \(quality)" : nil
-            line = [pages, time, own].compactMap { $0 }.joined(separator: " · ")
+            let parts = [pages, time, own].compactMap { $0 }
+            line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,
                       currentSize: QueueByteFormat.string(file.currentBytes),
@@ -205,7 +214,7 @@ struct QualityChange: Equatable, Sendable {
         let difference: String
         if totals.pending > 0 {
             (total, difference) = ("Estimating…", "")
-        } else if totals.unknown > 0, totals.unknown == totals.ticked {
+        } else if totals.unknown > 0, totals.unknown == totals.changing {
             (total, difference) = ("Size not known", "")
         } else if totals.unknown > 0 {
             total = "≈" + QueueByteFormat.string(totals.bytes)
@@ -273,7 +282,11 @@ struct QualityChange: Equatable, Sendable {
             if times.count == totals.remade.count, let longest = times.max() {
                 time = ", in about \(duration(max(times.reduce(0, +) / Double(max(1, lanes)), longest)))"
             }
-            how = "Made again from your \(originals)\(time)."
+            let remade = totals.remade.count
+            let kept = totals.changing - remade
+            how = kept == 0 ? "Made again from your \(originals)\(time)."
+                : "\(kept) \(kept == 1 ? "is" : "are") kept from earlier, \(remade) "
+                    + "\(remade == 1 ? "is" : "are") made again from your \(originals)\(time)."
         }
         return Footer(title: size, detail: split + how)
     }

@@ -112,6 +112,28 @@ final class QualityChangeTests: XCTestCase {
                                             detail: "Ready at once, kept from earlier."))
     }
 
+    func testAKeptVersionBesideARemadeFileIsNotCalledMadeAgain() {
+        var held = file("held")
+        held.held = .init(quality: .smallestSize, bytes: 1_000_000)
+        let change = change([held, file("redo", smallest: 2_000)])
+        XCTAssertTrue(change.footer.detail.hasSuffix(
+            "1 is kept from earlier, 1 is made again from your original, in about 10 seconds."))
+    }
+
+    func testAFileWithNothingToSayAboutItsRemakingStillHasALine() {
+        var bare = file("a", seconds: nil)
+        bare.pageCount = nil
+        XCTAssertEqual(change([bare]).rows[0].line, "Made again from your original")
+    }
+
+    func testAFilteredListCountsItsTicksApartFromAll() {
+        let files = [file("a"), file("b"), file("c"), file("d")]
+        let change = change(files, unticked: [files[0], files[3]])
+        XCTAssertEqual(change.tickSummary(showing: [files[0].id, files[1].id]),
+                       "1 of 2 shown ticked, 2 of 4 in all")
+        XCTAssertEqual(change.tickSummary(showing: files.map(\.id)), "2 of 4 files ticked")
+    }
+
     // MARK: the time
 
     func testTheTimeIsTheWorkSharedOutButNeverLessThanTheLongestFile() {
@@ -143,6 +165,12 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertEqual(card(change).total, "Size not known")
         XCTAssertEqual(change.footer.title, "4 MB → size not known until it's made")
         XCTAssertNil(change.disabledReason)
+    }
+
+    func testWithOnlyTheUnchangedSizesKnownTheCardAndTheSentenceBothSayNotKnown() {
+        let change = change([file("there", quality: .smallestSize), file("unknown")])
+        XCTAssertEqual(card(change).total, "Size not known")
+        XCTAssertEqual(change.footer.title, "8 MB → size not known until it's made")
     }
 
     func testASizeStillBeingWorkedOutSaysSoAndTheChangeCanStillBeMade() {
