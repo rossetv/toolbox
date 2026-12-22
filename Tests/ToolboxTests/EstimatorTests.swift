@@ -119,14 +119,15 @@ private final class Followed: @unchecked Sendable {
 }
 
 private extension CompressEstimator {
-    func lastAnalysis(_ input: URL, mrcEligible: Bool = true) async -> Analysis {
+    func lastAnalysis(_ input: URL, mrcEligible: Bool = true, keepsRebuilt: Bool = false) async -> Analysis {
         var last = Analysis()
-        for await analysis in analyse(input, mrcEligible: mrcEligible, first: .balanced) { last = analysis }
+        for await analysis in analyse(input, mrcEligible: mrcEligible, keepsRebuilt: keepsRebuilt,
+                                      first: .balanced) { last = analysis }
         return last
     }
 
     func follow(_ input: URL, first: CompressPreset = .balanced) -> Followed {
-        Followed(analyse(input, mrcEligible: true, first: first))
+        Followed(analyse(input, mrcEligible: true, keepsRebuilt: false, first: first))
     }
 }
 
@@ -361,6 +362,20 @@ final class EstimatorTests: XCTestCase {
                        Array(repeating: TestSupport.fileSize(input), count: 3))
     }
 
+    /// The smaller of a scan's two versions is delivered, unless the rebuilt one is always kept.
+    func testAScanIsPricedAtTheVersionThatWillBeDelivered() async throws {
+        let estimator = CompressEstimator(analyser: FixedAnalyser(type: .scanColour),
+                                          engine: Self.photographsWin, timer: ManualTimer().timer)
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let size = Double(TestSupport.fileSize(input))
+
+        let smaller = await estimator.lastAnalysis(input, keepsRebuilt: false)
+        let rebuilt = await estimator.lastAnalysis(input, keepsRebuilt: true)
+
+        XCTAssertEqual(smaller.estimates[.balanced]?.predictedBytes, Int((size * 0.2).rounded()))
+        XCTAssertEqual(rebuilt.estimates[.balanced]?.predictedBytes, Int((size * 0.3).rounded()))
+    }
+
     func testAScanThatWillBeRebuiltIsSampledOnOnePage() async throws {
         let input = try smallColourScan(pages: 3)
         let sampled = Sampled()
@@ -390,6 +405,18 @@ final class EstimatorTests: XCTestCase {
         let rows = QualityPopover.rows(for: model)
         XCTAssertNotNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
         XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize))
+    }
+
+    @MainActor
+    func testAlwaysRebuildingScansPricesARowAtTheRebuiltVersion() async throws {
+        let model = try queue(engine: Self.photographsWin)
+        model.rebuildWithoutAsking = true
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        model.add([input])
+        try await waitUntil(timeout: patience) { model.jobs.first?.estimate != nil }
+
+        XCTAssertEqual(model.jobs.first?.estimate?.predictedBytes,
+                       Int((Double(TestSupport.fileSize(input)) * 0.3).rounded()))
     }
 
     // MARK: against the real engine
@@ -474,6 +501,14 @@ final class EstimatorTests: XCTestCase {
     }
 
     // MARK: helpers
+
+    /// The version left as photographs comes out smaller, and the rebuilt one is kept beside it.
+    private static let photographsWin = ScriptedEngine { _, _ in
+        var outcome = RowOutcome.compressed(before: 1000, after: 200)
+        outcome.shippedVariant = .plain
+        outcome.runnerUp = RetainedVariant(kind: .mrc, bytes: 300, searchable: false)
+        return outcome
+    }
 
     /// The page counts of the samples an engine was given.
     private final class Sampled: @unchecked Sendable {

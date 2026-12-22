@@ -2205,6 +2205,7 @@ final class QueueViewModel: ObservableObject {
             guard let self else { return }
             var latest = CompressEstimator.Analysis()
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
+                                                         keepsRebuilt: self.rebuildWithoutAsking,
                                                          first: self.effectivePreset(for: job.id)) {
                 latest = analysis
                 // A row being priced again keeps its old figures until there is a new one.
