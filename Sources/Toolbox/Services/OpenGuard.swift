@@ -18,11 +18,13 @@ enum OpenState: Equatable {
 enum OpenGuardError: Error, LocalizedError {
     case fileNotFound
     case noPages
+    case notAllowed
 
     var errorDescription: String? {
         switch self {
         case .fileNotFound: return RowProblem.missingMessage
         case .noPages: return "The PDF contains no pages."
+        case .notAllowed: return "Toolbox isn't allowed to open this file. Check its permissions."
         }
     }
 }
@@ -36,6 +38,10 @@ enum OpenGuard {
             throw OpenGuardError.fileNotFound
         }
         guard let doc = PDFDocument(url: url) else {
+            // PDFKit answers nil for a file it may not read, just as it does for a damaged one.
+            guard FileManager.default.isReadableFile(atPath: url.path) else {
+                throw OpenGuardError.notAllowed
+            }
             return .corrupt
         }
         // A user-password-protected PDF opens locked; owner-only (no user password) opens

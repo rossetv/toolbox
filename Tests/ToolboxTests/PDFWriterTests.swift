@@ -516,6 +516,21 @@ final class PDFWriterTests: XCTestCase {
         }
     }
 
+    // MARK: - A copy that cannot be created
+
+    func testAFileThatCannotBeCreatedReportsWhy() throws {
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let folder = input.deletingLastPathComponent().appendingPathComponent("locked", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        XCTAssertThrowsError(try write(input, to: folder.appendingPathComponent("out.pdf"))) {
+            XCTAssertEqual(($0 as? SaveFailure)?.reason, .noPermission, "\($0)")
+        }
+    }
+
     // MARK: - Per-job memory bound (M6 / S12)
 
     /// An input past the ceiling fails that file inline rather than letting one job take the
