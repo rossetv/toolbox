@@ -70,13 +70,16 @@ struct DragOverlayView: View {
         }
     }
 
+    private func drift(page: Int) -> CGFloat {
+        reduceMotion || !floatPhase ? 0 : (page == 1 ? 8 : -8)
+    }
+
     private var pageFan: some View {
         ZStack {
             ForEach(0..<visiblePages, id: \.self) { index in
                 mockPage
                     .rotationEffect(.degrees(Self.restTilts[index % Self.restTilts.count]))
-                    .offset(x: CGFloat(index - 1) * 14,
-                            y: reduceMotion || !floatPhase ? 0 : CGFloat([-1, 1, -1][index % 3]) * 8)
+                    .offset(x: CGFloat(index - 1) * 14, y: drift(page: index))
                     .offset(y: hasEntered || reduceMotion ? 0 : 45)
                     .opacity(hasEntered || reduceMotion ? 1 : 0)
                     .animation(reduceMotion ? nil
@@ -91,6 +94,8 @@ struct DragOverlayView: View {
                     .background(Theme.Colors.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.Colors.stroke, lineWidth: 1))
                     .offset(x: 44, y: -30)
+                    // Rides the page it sits on, the last of the fan.
+                    .offset(y: drift(page: visiblePages - 1))
                     // Arrives with the last page, not ahead of the fan.
                     .offset(y: hasEntered || reduceMotion ? 0 : 45)
                     .opacity(hasEntered || reduceMotion ? 1 : 0)
