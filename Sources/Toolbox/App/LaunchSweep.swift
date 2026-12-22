@@ -12,25 +12,27 @@ import AppKit
 enum LaunchSweep {
     static func run() {
         let environment = ProcessInfo.processInfo.environment
-        guard !environment.keys.contains(where: { $0.hasPrefix("XCTest") }),
-              let bundleID = Bundle.main.bundleIdentifier else { return }
-        let launched = Date()
+        guard !environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
+        // A folder changed just before the launch may belong to a copy that is starting too.
+        let cutoff = Date(timeIntervalSinceNow: -5 * 60)
         let me = ProcessInfo.processInfo.processIdentifier
-        // Another copy's working folders are in use, not left over.
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .contains(where: { $0.processIdentifier != me }) else { return }
         DispatchQueue.global(qos: .utility).async {
-            sweep(FileManager.default.temporaryDirectory, createdBefore: launched)
+            sweep(FileManager.default.temporaryDirectory, changedBefore: cutoff, me: me) {
+                NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier) }
+            }
         }
     }
 
     /// The temporary folder is shared with other programs, so only names Toolbox makes are touched:
     /// `Toolbox/<UUID>` (compression), `toolbox-gs-<UUID>` (Ghostscript) and
-    /// `Toolbox-update-<UUID>` (updates). Anything newer than the launch belongs to this run.
-    static func sweep(_ temporary: URL, createdBefore cutoff: Date) {
+    /// `Toolbox-update-<UUID>` (updates). Every copy of Toolbox shares these, so nothing is removed
+    /// while another one runs, whatever its bundle id.
+    static func sweep(_ temporary: URL, changedBefore cutoff: Date, me: pid_t,
+                      running: () -> [(pid: pid_t, bundleID: String?)]) {
         let fm = FileManager.default
         func entries(_ folder: URL) -> [URL] {
-            (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey])) ?? []
+            (try? fm.contentsOfDirectory(at: folder,
+                                         includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         }
         func isUUID(_ name: String, after prefix: String) -> Bool {
             name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
@@ -42,9 +44,15 @@ enum LaunchSweep {
             isUUID($0.lastPathComponent, after: "")
         }
         for url in mine {
-            guard let created = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate,
-                  created < cutoff else { continue }
+            guard let changed = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate, changed < cutoff else { continue }
+            // Asked before each removal: a copy can start while the sweep is under way.
+            guard !running().contains(where: { $0.pid != me && isToolbox($0.bundleID) }) else { return }
             try? fm.removeItem(at: url)
         }
+    }
+
+    private static func isToolbox(_ bundleID: String?) -> Bool {
+        bundleID == "com.toolbox.app" || bundleID?.hasPrefix("com.toolbox.app.") == true
     }
 }
