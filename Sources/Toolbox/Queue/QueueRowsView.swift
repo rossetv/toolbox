@@ -41,8 +41,9 @@ enum QueueByteFormat {
 
     @MainActor static func size(of job: ToolJob) -> Int? {
         if let known = sizes[job.id], known.url == job.url { return known.bytes }
-        // A fresh URL value: `URL` caches resource values of its own.
-        let url = URL(fileURLWithPath: job.url.path)
+        // A fresh URL value, as `URL` caches resource values of its own, and not a link, which
+        // reports its own size.
+        let url = job.url.canonical
         guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
         sizes[job.id] = (job.url, bytes)
         return bytes
@@ -377,7 +378,11 @@ struct QueueRowsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
             .onAppear { keep(place, in: height, with: scroller) }
             .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
-            .onChange(of: history.tops) { scroller.scrollTo(Self.topID, anchor: .top) }
+            // A turn later, once the new lines are laid out: asked at once, the list may keep its old
+            // first row in place, under the pinned name.
+            .onChange(of: history.tops) {
+                DispatchQueue.main.async { scroller.scrollTo(Self.topID, anchor: .top) }
+            }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
@@ -411,6 +416,7 @@ struct QueueRowsView: View {
             case .needsLook: return 0.1
             case .ready: return 0.2
             case .finished: return 0.3
+            case .notRedone: return 0.35
             case .notStarted: return 0.4
             case .skipped: return 0.5
             }
@@ -719,9 +725,12 @@ struct QueueRowsView: View {
                          onChoose: ((ToolJob.ID) -> Void)? = nil) -> RowDescriptor {
         let standing = model.standing(of: job)
         if standing == .skipped { return describeSkipped(job: job, model: model) }
-        if standing == .question, state != .working, let onChoose {
+        let asks = standing == .question
+            || standing == .notRedone && model.pendingConsents.contains(job.id)
+        if asks, state != .working, let onChoose {
+            let question = "Compressed. This scan could look sharper or be smaller: which do you want?"
             return RowDescriptor(
-                meta: "Compressed. This scan could look sharper or be smaller: which do you want?",
+                meta: [question, notRedoneLine(job, model: model)].compactMap { $0 }.joined(separator: "\n"),
                 emphasis: .question,
                 trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
                 canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
@@ -973,6 +982,11 @@ struct QueueRowsView: View {
 
     // MARK: done
 
+    private static func notRedoneLine(_ job: ToolJob, model: QueueViewModel) -> String? {
+        model.standing(of: job) == .notRedone
+            ? "Not redone at \(model.effectivePreset(for: job.id).title)." : nil
+    }
+
     /// The model's note rides beside a finished row's own line rather than replacing it: the row's
     /// result stays on screen and openable, and a button press never fails silently.
     private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
@@ -988,7 +1002,10 @@ struct QueueRowsView: View {
             joined.flatMap { $0 != moved && $0.hasPrefix(moved) ? moved : nil }
         }
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
-        let isNote = words.isNote || note != nil
+        let forms = row?.shipped?.lacksFormFields == true
+            ? "This copy’s form fields can’t be filled in any more." : nil
+        let notRedone = notRedoneLine(job, model: model)
+        let isNote = words.isNote || note != nil || forms != nil || notRedone != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 
         let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
@@ -1003,7 +1020,8 @@ struct QueueRowsView: View {
         let retry = !model.canRetryRead(job.id) ? nil
             : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: moved.map { "\(words.meta)\n\($0)" } ?? words.meta, metaLineLimit: moved == nil ? 3 : nil,
+            meta: [words.meta, notRedone, moved, forms].compactMap { $0 }.joined(separator: "\n"),
+            metaLineLimit: notRedone == nil && moved == nil && forms == nil ? 3 : nil,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },
@@ -1023,7 +1041,10 @@ struct QueueRowsView: View {
         // `job.state`, so the outcome keeps saying what the first run did. The store says whether
         // the file the person has now can be searched; nil when nothing was read here.
         let searchable = row?.searchableByCard[.shipped]
-        if outcome.isDegraded, searchable != true {
+        // A version with no text at all says that, not that some of its pages lack it.
+        let isWithoutText = searchable == false
+            && outcome.ocr == .failed(QueueViewModel.somePagesUnwritable)
+        if outcome.isDegraded, searchable != true, !isWithoutText {
             let start = if case .start(let title) = model.settled.nextStep { title } else { "Start" }
             return (degradedWords(outcome, hasNewFile: hasNewFile,
                                   canStillBeRead: model.standing(of: job) == .notRead,
@@ -1073,6 +1094,8 @@ struct QueueRowsView: View {
             case .added: return "Now searchable, but couldn't be made smaller"
             case .alreadySearchable: return "Already searchable, but couldn't be made smaller"
             case .tooFaint: return "Couldn't be made smaller, and too faint to read"
+            case .failed(QueueViewModel.somePagesUnwritable):
+                return "Couldn't be made smaller. \(QueueViewModel.somePagesUnwritable)"
             default: return "Couldn't be made smaller"
             }
         }
@@ -1087,6 +1110,8 @@ struct QueueRowsView: View {
         case .tooFaint:
             return outcome.compress == nil ? "Too faint to read, so no new file was made"
                 : "Already as small as it can be, but too faint to read"
+        case .failed(QueueViewModel.somePagesUnwritable):
+            return QueueViewModel.somePagesUnwritable
         case .failed(let reason):
             return "Text couldn't be read. \(reason)"
         default:

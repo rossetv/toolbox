@@ -65,7 +65,8 @@ struct QualityPopover: View {
     }
 
     private static func fileSize(of url: URL) -> Int? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        // A link reports its own size, not that of the file it points to.
+        (try? url.canonical.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
     struct RowInput {
@@ -92,8 +93,8 @@ struct QualityPopover: View {
     }
 
     /// The predicted total, "Estimating…" while a figure it needs may still come, or the files' own
-    /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, or
-    /// a size cannot be read.
+    /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, a
+    /// size cannot be read, or a file is priced at another quality and not yet at this one.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
         let rows = rows.filter { $0.runsAt.contains(candidate) }
         guard !rows.isEmpty else { return "—" }
@@ -102,6 +103,12 @@ struct QualityPopover: View {
         }
         if rows.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
             return "Estimating…"
+        }
+        // The files' own size would read as "this quality shrinks nothing".
+        if rows.contains(where: {
+            $0.estimates?.isEmpty == false && $0.estimates?[$0.overridePreset ?? candidate] == nil
+        }) {
+            return "—"
         }
         let sizes = rows.compactMap(\.inputBytes)
         guard sizes.count == rows.count else { return "—" }

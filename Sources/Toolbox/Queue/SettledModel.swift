@@ -75,6 +75,9 @@ extension QueueViewModel {
             return skippedRows.contains(job.id) ? .skipped : .blocked
         case .done(let outcome):
             if switchesInFlight.contains(job.id) { return .switching }
+            // Only while it is still waiting: it may have been unticked since. Ahead of a question,
+            // so that the row still counts as not redone.
+            if stoppedRedos[job.id] != nil, case .armed = recompressState(for: job) { return .notRedone }
             if pendingConsents.contains(job.id) { return .question }
             if recompressErrors[job.id] != nil { return .note }
             let searchable = versions(for: job)?.searchableByCard[.shipped]
@@ -82,6 +85,7 @@ extension QueueViewModel {
             // False means text was wanted and the file in use has none.
             if searchable == false || (outcome.isDegraded && searchable != true) { return .note }
             guard deliveredURL(for: job) != nil else { return .same }
+            if versions(for: job)?.shipped?.lacksFormFields == true { return .note }
             // Asked to make it smaller and it came out bigger. Text alone always adds a little.
             let sizes = displayedSizes(for: job) ?? (outcome.originalBytes, outcome.finalBytes)
             return outcome.compress != nil && sizes.after > sizes.before ? .note : .done
@@ -92,6 +96,7 @@ extension QueueViewModel {
         var file = SettledList.File(id: job.id, standing: recordedStanding(of: job), source: job.url)
         file.hasNote = noteIsFailure(job.id)
         file.readQueued = queuedReads.contains(job.id)
+        file.hasQuestion = pendingConsents.contains(job.id)
         switch job.state {
         case .queued, .analysing:
             file.problem = inspections[job.id]?.problem

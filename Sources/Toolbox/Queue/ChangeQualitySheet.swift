@@ -39,6 +39,8 @@ struct ChangeQualitySheet: View {
     /// says on the tin; every exit that does not start work puts the snapshot back.
     @State private var initialOverrides: [ToolJob.ID: RowOverride]
     @State private var showingFileChoice = false
+    /// Snapshot of the stopped redos, which trying a quality here forgets.
+    @State private var initialStops: [ToolJob.ID: CompressPreset]
     /// Set the moment the confirm action hands off to `Self.confirm` — the ONLY thing that stops
     /// `onDisappear` restoring `initialPreset`/`initialExclusions`. Every other exit (Cancel,
     /// Escape, the window closing, anything else) leaves this false, so the restore fires
@@ -51,6 +53,7 @@ struct ChangeQualitySheet: View {
         _initialPreset = State(initialValue: model.preset)
         _initialExclusions = State(initialValue: model.armedExclusions)
         _initialOverrides = State(initialValue: model.overrides)
+        _initialStops = State(initialValue: model.stoppedRedos)
     }
 
     var body: some View {
@@ -73,6 +76,8 @@ struct ChangeQualitySheet: View {
                 model.preset = initialPreset
                 model.setArmedExclusions(initialExclusions)
                 Self.restoreOverrides(initialOverrides, model: model)
+                // Last: each change above forgets the stops made for another quality.
+                model.restoreStoppedRedos(initialStops)
             }
         }
     }
@@ -234,11 +239,13 @@ struct ChangeQualitySheet: View {
                 let fallback = initialPreset
                 let fallbackExclusions = initialExclusions
                 let fallbackOverrides = initialOverrides
+                let fallbackStops = initialStops
                 confirmed = true
                 Task {
                     await Self.confirm(rows: rows, model: model, fallback: fallback,
                                        fallbackExclusions: fallbackExclusions,
-                                       fallbackOverrides: fallbackOverrides)
+                                       fallbackOverrides: fallbackOverrides,
+                                       fallbackStops: fallbackStops)
                 }
                 onClose()
             }
@@ -401,7 +408,8 @@ struct ChangeQualitySheet: View {
     /// free to arm again next time the sheet opens, unexcluded, exactly like a fresh preview.
     static func confirm(rows: [ToolJob], model: QueueViewModel, fallback: CompressPreset,
                         fallbackExclusions: Set<ToolJob.ID>,
-                        fallbackOverrides: [ToolJob.ID: RowOverride]) async {
+                        fallbackOverrides: [ToolJob.ID: RowOverride],
+                        fallbackStops: [ToolJob.ID: CompressPreset] = [:]) async {
         var switchLanded = false
         for job in rows {
             if case .instantSwitch = model.recompressState(for: job) {
@@ -422,6 +430,7 @@ struct ChangeQualitySheet: View {
             // The third member of the restore set (`initialOverrides`): a refused press must not
             // leave the per-row presets this sheet cleared for its preview stripped for good.
             restoreOverrides(fallbackOverrides, model: model)
+            model.restoreStoppedRedos(fallbackStops)
         }
     }
 

@@ -350,6 +350,7 @@ struct TimedOut: Error, CustomStringConvertible {
 /// Polls `condition` until true or `timeout` elapses — a genuine timeout is a **test
 /// failure** (thrown, not skipped): this guards real async completion, not an
 /// environment precondition.
+@MainActor
 func waitUntil(timeout: TimeInterval, _ condition: @escaping () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() {
@@ -381,10 +382,12 @@ struct HeavyEnv {
          sampleEngine: any Compressing = RatioEngine(),
          ocrEngine: (any OCRing)? = nil,
          defaults: UserDefaults = .standard,
-         isUpdating: @escaping () -> Bool = { false }) throws {
+         isUpdating: @escaping () -> Bool = { false },
+         lanes: Int = SystemInfo.performanceCoreCount) throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-track-b-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(tmp)
         storeRoot = tmp.appendingPathComponent("cache", isDirectory: true)
         let outputFolder = tmp.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: outputFolder,
@@ -404,16 +407,21 @@ struct HeavyEnv {
         // otherwise, so every existing `HeavyEnv()` call site behaves exactly as before.
         // The limit is generous because a loaded machine can overrun a short one, and an overrun
         // analysis gives no estimate, so no amount of waiting would recover it.
+        // Its own queues, so that no test waits for the estimates another one left behind.
+        let samples = Slots(count: CompressEstimator.maxConcurrentEstimates)
+        let inspections = Slots(count: CompressEstimator.maxConcurrentInspections)
         let estimator = contentType.map {
             CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget,
-                              engine: sampleEngine)
-        } ?? CompressEstimator(timeBudget: timeBudget, engine: sampleEngine)
+                              engine: sampleEngine, samples: samples, inspections: inspections)
+        } ?? CompressEstimator(timeBudget: timeBudget, engine: sampleEngine,
+                               samples: samples, inspections: inspections)
         model = QueueViewModel(engine: stub, ocrEngine: ocrEngine ?? OCREngine(),
                                estimator: estimator,
                                store: RunnerUpStore(rootOverride: storeRoot),
                                history: history,
                                defaults: defaults,
-                               isUpdating: isUpdating)
+                               isUpdating: isUpdating,
+                               lanes: lanes)
         model.outputFolder = outputFolder
     }
 

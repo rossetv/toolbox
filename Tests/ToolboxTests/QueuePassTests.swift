@@ -308,6 +308,53 @@ final class QueuePassTests: XCTestCase {
                        .failed("Toolbox can't add this alphabet yet."))
     }
 
+    private var partlyLossy: RecognisedDocument {
+        let box = CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04)
+        return RecognisedDocument(pageText: [0: [PositionedText(text: "HELLO", boundingBox: box)],
+                                             1: [PositionedText(text: "СПРАВКА", boundingBox: box)]],
+                                  geometry: [:], pagesRecognised: 2, pagesSkipped: 0, pageCount: 2)
+    }
+
+    func testAFileWithSomePagesLeftOutIsNotCalledSearchable() async throws {
+        let (env, ocr) = try env(partlyLossy)
+        let model = env.model
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 2, "both versions get the pages that can be written")
+        let row = try XCTUnwrap(model.versions(for: try job(model, id)))
+        XCTAssertNil(row.searchableByCard[.shipped])
+        XCTAssertNil(row.searchableByCard[.runnerUp])
+        XCTAssertEqual(model.searchableRowCount, 0)
+        XCTAssertFalse(model.canRetryRead(id), "a second read would leave the same pages out")
+        let words = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(words.contains("Some pages aren't searchable"), words)
+
+        await model.useCard(.originalReference, for: try job(model, id))
+
+        let after = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertFalse(after.contains("Some pages"), after)
+        XCTAssertNil(model.versions(for: try job(model, id))?.searchableByCard[.previous],
+                     "the parked version is still claimed neither way")
+    }
+
+    func testTextAddedToSomePagesAloneStillDeliversTheFile() async throws {
+        let (env, _) = try env(partlyLossy)
+        let model = env.model
+        model.compressOn = false
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertTrue(exists(try job(model, id).resultURL))
+        XCTAssertEqual(model.searchableRowCount, 0)
+        let words = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(words.contains("Some pages aren't searchable"), words)
+    }
+
     // MARK: the compress-failure rescue (spec §6.5)
 
     /// A compress-specific failure with OCR on does not fail the job: the `-compressed` reservation
@@ -448,8 +495,7 @@ final class QueuePassTests: XCTestCase {
         guard case .failed(let message) = try job(model, id).state else {
             return XCTFail("a compress failure with no OCR leg fails the row")
         }
-        XCTAssertEqual(message, "Couldn't be compressed — Ghostscript couldn't process it. "
-                       + "Your file is unchanged.")
+        XCTAssertEqual(message, "Couldn’t compress this PDF safely. Your file is unchanged.")
 
         // A problem batch still records — spec §6.9's "history/problem rows remain the frequency
         // signal for systemic gs failures" — with `problem` true and no savings claim, distinct
@@ -1554,12 +1600,9 @@ final class QueuePassTests: XCTestCase {
                       "this run kept no second variant — there is no longer a choice to put")
     }
 
-    /// The armed no-gain row that was rescued by its OCR leg already holds a real file at the
-    /// `-ocr.pdf` name it reserved, so the re-run's landing step meets an OCCUPIED destination —
-    /// R11 pins the re-run to the row's existing result path (spec §6.5). Moving onto it throws,
-    /// which the generic catch would turn into "Recompress failed" while the fresh result is
-    /// discarded.
-    func testReRunOverAnOCROnlyDeliveryReplacesItInPlace() async throws {
+    /// The searchable copy of a file that could not shrink is no compressed version: a smaller file
+    /// made later lands beside it, under a name that says what it is.
+    func testAReRunBesideATextOnlyCopyKeepsThatCopy() async throws {
         let (env, _) = try env(added)
         let model = env.model
         model.preset = .balanced
@@ -1579,14 +1622,18 @@ final class QueuePassTests: XCTestCase {
         XCTAssertNil(model.versions(for: try job(model, id))?.shipped,
                      "sanity: a no-gain row records no shipped version")
 
+        let searchableCopy = try Data(contentsOf: delivered)
+
         model.preset = .smallestSize
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
 
         XCTAssertNil(model.recompressErrors[id], "the re-run landed — there is nothing to report")
+        XCTAssertEqual(try Data(contentsOf: delivered), searchableCopy)
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
-        XCTAssertEqual(row.shipped?.url, delivered, "R11: the row's own existing result path")
-        XCTAssertEqual(TestSupport.fileSize(delivered), row.shipped?.bytes,
+        let shipped = try XCTUnwrap(row.shipped)
+        XCTAssertTrue(shipped.url.lastPathComponent.hasSuffix("-compressed.pdf"), "\(shipped.url)")
+        XCTAssertEqual(TestSupport.fileSize(shipped.url), shipped.bytes,
                        "the file on disk is the one the row describes")
         XCTAssertEqual(row.searchableByCard[.shipped], true,
                        "the re-run re-applied the layer to what it regenerated")
@@ -1844,22 +1891,194 @@ final class QueuePassTests: XCTestCase {
         return (env, ocr)
     }
 
-    func testARowStartTakesOnSaysItIsWaitingToRead() async throws {
-        let (env, _) = try await unreadRow()
+    func testAReadStillOwedBeginsWithTheRunAndTheRunEndsOnlyWithIt() async throws {
+        let (env, ocr) = try await unreadRow()
         let model = env.model
-        let unread = try XCTUnwrap(model.jobs.first).id
+        let owed = try XCTUnwrap(model.jobs.first).id
+        let new = try await env.addRow(try copies(of: env.input, count: 1)[0])
+        model.setOverride(RowOverride(ocr: false), for: new)
+        let gate = Gate(), read = Gate()
+        env.stub.gate = gate
+        ocr.gate = read
+
+        model.compress()
+        try await waitUntil(timeout: 15) { ocr.recogniseCallCount == 2 && env.stub.callCount == 2 }
+
+        await gate.open()
+        try await waitUntil(timeout: 15) { self.outcome(model, new) != nil }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(model.isRunning, "the run is not over while a file is being read")
+        XCTAssertEqual(env.history.batches.count, 1, "history is written when it is over")
+        await read.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertEqual(env.history.batches.count, 2)
+        XCTAssertEqual(outcome(model, owed)?.ocr, .added(pages: 1, skipped: 0))
+    }
+
+    func testCancelStopsTheReadsThatStartedWithTheRun() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        let owed = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
         _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
         let gate = Gate()
         env.stub.gate = gate
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
 
         model.compress()
-        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
-        XCTAssertEqual(model.legLabel(for: unread), "Waiting to read")
-
+        try await waitUntil(timeout: 15) { ocr.heldCount == 1 && env.stub.callCount == 2 }
         model.cancel()
+        await ocr.gate.open()
         await gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
-        XCTAssertNotNil(outcome(model, unread), "back to a finished row after a cancel")
+
+        XCTAssertEqual(outcome(model, owed)?.ocr, .cancelled)
+    }
+
+    /// A read beside the new files takes one of their places, and gives it back when it ends.
+    func testNoMoreRunsAtOnceWithAReadBesideTheNewFiles() async throws {
+        let width = SystemInfo.performanceCoreCount
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        _ = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        model.add(try copies(of: env.input, count: width + 1))
+        try await waitUntil(timeout: 10) { model.jobs.count == width + 2 }
+        let gate = Gate()
+        env.stub.gate = gate
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount == 1 && env.stub.callCount == width }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(env.stub.callCount - 1, width - 1)
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { env.stub.callCount == width + 1 }
+
+        await gate.open()
+        try await waitUntil(timeout: 30) { !model.isRunning }
+    }
+
+    /// A model that owes a read for each of three files, with every read from now on held.
+    private func owingReads(_ ocr: ResumedReads, lanes: Int) async throws -> HeavyEnv {
+        let env = try HeavyEnv(ocrEngine: ocr, lanes: lanes)
+        env.model.ocrOn = true
+        env.model.add(try copies(of: env.input, count: 3))
+        try await waitUntil(timeout: 10) { env.model.jobs.count == 3 }
+        env.model.compress()
+        try await waitUntil(timeout: 30) { !env.model.isRunning }
+        return env
+    }
+
+    /// With a single place, one file and one read still run side by side.
+    func testReadsAndFilesTogetherStayWithinTheWidth() async throws {
+        for (width, files, reads) in [(1, 1, 1), (2, 1, 1), (10, 8, 2)] {
+            let ocr = ResumedReads(base: StubOCREngine(document: added))
+            let env = try await owingReads(ocr, lanes: width)
+            let model = env.model
+            model.add(try copies(of: env.input, count: width + 1))
+            try await waitUntil(timeout: 20) { model.jobs.count == width + 4 }
+            let gate = Gate()
+            env.stub.gate = gate
+            ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+            let before = env.stub.callCount
+
+            model.compress()
+            try await waitUntil(timeout: 20) { ocr.heldCount >= reads && env.stub.callCount - before >= files }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(ocr.heldCount, reads, "reads at width \(width)")
+            XCTAssertEqual(env.stub.callCount - before, files, "files at width \(width)")
+
+            await ocr.gate.open()
+            await gate.open()
+            try await waitUntil(timeout: 30) { !model.isRunning }
+            XCTAssertEqual(ocr.heldCount, width + 4, "every file is read in the end, at width \(width)")
+        }
+    }
+
+    func testReadsStillOwedDoNotHoldUpANewFile() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        let new = try copies(of: env.input, count: 1)[0]
+        ocr.hold(allBut: new)
+        let id = try await env.addRow(new)
+
+        model.compress()
+
+        try await waitUntil(timeout: 20) { self.outcome(model, id)?.ocr == .added(pages: 1, skipped: 0) }
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+    }
+
+    func testReadsStillOwedOnTheirOwnRunTwoAtATime() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount >= 1 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(ocr.heldCount, 2)
+
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+    }
+
+    func testCancelLeavesTheReadsNotYetBegunStillOwed() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try await owingReads(ocr, lanes: 2)
+        let model = env.model
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount == 2 }
+        model.cancel()
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        XCTAssertEqual(model.jobs.map { outcome(model, $0.id)?.ocr }, [.cancelled, .cancelled, .cancelled])
+    }
+
+    func testARedoMakesRoomForAReadBesideIt() async throws {
+        let width = SystemInfo.performanceCoreCount
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        let owed = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        model.ocrOn = false
+        model.add(try copies(of: env.input, count: width + 1))
+        try await waitUntil(timeout: 10) { model.jobs.count == width + 2 }
+        model.compress()
+        try await waitUntil(timeout: 30) { !model.isRunning }
+        // The file owed a read stays at its quality, so it is read rather than redone.
+        model.preset = .smallestSize
+        model.setOverride(RowOverride(preset: .balanced, ocr: true), for: owed)
+        XCTAssertEqual(model.armedCount, width + 1)
+        let gate = Gate()
+        env.stub.gate = gate
+        ocr.hold(allBut: URL(fileURLWithPath: "/nothing"))
+        let before = env.stub.callCount
+
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount == 1 && env.stub.callCount >= before + width - 1 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(env.stub.callCount - before, width - 1)
+
+        await ocr.gate.open()
+        await gate.open()
+        try await waitUntil(timeout: 30) { !model.isRunning }
+        XCTAssertEqual(env.stub.callCount - before, width + 1)
     }
 
     func testAGoodResumedReadDoesNotMakeItsRunPartial() async throws {
@@ -2024,6 +2243,7 @@ final class QueuePassTests: XCTestCase {
     private func sameNamedFiles() throws -> [URL] {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("same-name-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(root)
         let source = try Fixtures.imagePDF()
         return try ["first", "second"].map { name in
             let folder = root.appendingPathComponent(name, isDirectory: true)
@@ -2355,6 +2575,7 @@ final class QueuePassTests: XCTestCase {
     func testBatchWithLockedRowRecordsSuccessCountAndFailureNote() async throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("f6b-locked-\(UUID().uuidString)", isDirectory: true)
+        TemporaryFolders.shared.removeAfterTheTest(tmp)
         let outputFolder = tmp.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: outputFolder, withIntermediateDirectories: true)
         let history = HistoryStore(directory: tmp.appendingPathComponent("history", isDirectory: true))
