@@ -750,16 +750,9 @@ named surface next):
 - `Theme.Typography.sectionLabel` (11/semibold/+0.4, §3) is correctly specified and
   matches the handoff, but nothing renders through it yet: the `SectionLabel` view
   (`Components.swift`) still hard-codes `.microBold` (12pt) with a manual `.tracking(0.4)`
-  override. Task I1b's deletions (`CompressView`, `OCRView`, `SidebarView`) have landed;
-  `SectionLabel` now has five call sites (`OCRPopover`, `PerFileSettingsPopover`,
+  override. `SectionLabel` has five call sites (`OCRPopover`, `PerFileSettingsPopover`,
   `EmptyStateView`, `QueueComponents`'s `DropdownRow` label, `RecentBatchesSheet`).
   Whoever retones `SectionLabel` onto the `sectionLabel` case should update all five.
-- `Theme.Radius.input` (11, "Comfortable") has no handoff counterpart and, per its own
-  doc comment, exists only for `SegmentedPreset` and `Card` — both slated for deletion in
-  Task I1b. It may become an orphaned token once that task lands.
-- `Theme.Shadow` (the pre-redesign generic card shadow) has no per-context counterpart in
-  the handoff and its sole consumer, `Card`, is deleted in Task I1b — it is not carried
-  into §6 above and is likely orphaned once I1b lands.
 - Two prior recorded divergences no longer apply and should not be re-added: per-tool
   sidebar tints (DECISIONS 2026-07-23) and the non-interactive `accent` uses on
   `SuccessBanner`/`FileRow` (DECISIONS 2026-07-26) — their subjects (`SidebarView`,
