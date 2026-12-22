@@ -1870,7 +1870,9 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 2)
+        // The file read again belongs to the entry that compressed it.
+        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
+        XCTAssertEqual(recorded.savedBytes, env.history.lifetimeSavedBytes - (env.history.batches.last?.savedBytes ?? 0))
         XCTAssertFalse(recorded.partial)
     }
 
@@ -1883,9 +1885,7 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        // The file read again belongs to the entry that compressed it.
-        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
-        XCTAssertEqual(recorded.savedBytes, env.history.lifetimeSavedBytes - (env.history.batches.last?.savedBytes ?? 0))
+        XCTAssertEqual(recorded.successCount, 2)
         XCTAssertFalse(recorded.partial)
     }
 
