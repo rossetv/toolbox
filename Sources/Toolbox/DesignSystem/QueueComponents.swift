@@ -549,6 +549,8 @@ struct QueueRow<Trailing: View>: View {
     var metaAccent: (text: String, colour: Color)? = nil
     var fileURL: URL? = nil
     var emphasis: Emphasis = .none
+    /// Lines the meta may take before it is cut; a file name gets one, cut in the middle.
+    var metaLineLimit = 2
 
     var onOpen: (() -> Void)? = nil
     var onGear: (() -> Void)? = nil
@@ -673,15 +675,22 @@ struct QueueRow<Trailing: View>: View {
     private var leading: some View {
         HStack(spacing: 13) {
             PDFThumbnail(url: fileURL).accessibilityHidden(true)
-                .modifier(RowOpenModifier(onOpen: onOpen))
+                .modifier(RowOpenModifier(onOpen: onOpen, help: "Open this PDF"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).themeFont(.rowName).foregroundStyle(Theme.Colors.text)
                     .lineLimit(1).truncationMode(.middle)
-                    .modifier(RowOpenModifier(onOpen: onOpen))
+                    .modifier(RowOpenModifier(onOpen: onOpen, help: name))
+                    .help(name)
                 HStack(spacing: 4) {
                     Text(meta).themeFont(.meta).foregroundStyle(metaTextColor)
+                        .lineLimit(metaLineLimit).truncationMode(metaLineLimit == 1 ? .middle : .tail)
+                        .help(meta)
                     if let metaAccent {
-                        Text(metaAccent.text).themeFont(.meta).foregroundStyle(metaAccent.colour).lineLimit(1)
+                        Text(metaAccent.text).themeFont(.meta).foregroundStyle(metaAccent.colour)
+                            .lineLimit(2)
+                            .help(metaAccent.text)
+                            // Changes with the line around it, never fading on its own.
+                            .transition(.identity)
                     }
                 }
             }
@@ -1693,10 +1702,11 @@ struct UpdateBannerChrome<Content: View>: View {
 /// Backs `QueueRow`'s click-to-open.
 private struct RowOpenModifier: ViewModifier {
     let onOpen: (() -> Void)?
+    let help: String
 
     func body(content: Content) -> some View {
         if let onOpen {
-            content.onTapGesture(perform: onOpen).pointingHandCursor().help("Open this PDF")
+            content.onTapGesture(perform: onOpen).pointingHandCursor().help(help)
         } else {
             content
         }

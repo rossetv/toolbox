@@ -432,6 +432,13 @@ final class QueueViewStateTests: XCTestCase {
                        .sizeColumn(current: QueueByteFormat.string(2_000_000), target: "—"))
     }
 
+    // MARK: a long save-folder name
+
+    func testLongFolderNameIsCutInTheMiddle() {
+        XCTAssertEqual(QueueHeaderView.shortFolderName("Contracts", limit: 12), "Contracts")
+        XCTAssertEqual(QueueHeaderView.shortFolderName("Scanned contracts 2026", limit: 12), "Scanne… 2026")
+    }
+
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)
 
     /// noGain compress with OCR `.tooFaint` renders the spec's pinned composite "Already optimised · too faint to read"

@@ -129,14 +129,16 @@ struct QueueHeaderView: View {
 
     @ViewBuilder
     private var saveDestinationMenu: some View {
-        let destinationLabel = model.outputFolder?.lastPathComponent ?? "Saving beside the originals"
+        let folderName = model.outputFolder?.lastPathComponent
+        let destinationLabel = folderName ?? "Saving beside the originals"
         Menu {
             Button("Beside the originals") { model.outputFolder = nil }
             Button("Choose folder…", action: onChooseFolder)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.down.doc").font(.system(size: 11))
-                Text(destinationLabel).themeFont(.body13)
+                // Cut in the string: a menu's label ignores a width limit and truncation mode.
+                Text(folderName.map { Self.shortFolderName($0) } ?? destinationLabel).themeFont(.body13)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
             // Handoff: `transition:color .15s`, hovering `text3` → `text2`.
@@ -148,6 +150,14 @@ struct QueueHeaderView: View {
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringDestination)
         .accessibilityLabel("Save destination, \(destinationLabel)")
         .accessibilityHint("Opens a menu to change where files are saved")
+        .help(model.outputFolder?.path ?? "")
+    }
+
+    /// Cut in the middle, so both the start and the telling end of a long name survive.
+    static func shortFolderName(_ name: String, limit: Int = 32) -> String {
+        guard name.count > limit else { return name }
+        let kept = limit - 1
+        return "\(name.prefix(kept - kept / 2))…\(name.suffix(kept / 2))"
     }
 
     // MARK: Working (screen 05)

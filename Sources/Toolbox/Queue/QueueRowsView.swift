@@ -136,6 +136,7 @@ struct QueueRowsView: View {
             metaAccent: descriptor.metaAccent,
             fileURL: job.url,
             emphasis: descriptor.emphasis,
+            metaLineLimit: descriptor.metaLineLimit,
             onOpen: descriptor.canOpen ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil,
             onGear: descriptor.canConfigure ? { perFileJobID = job.id } : nil,
             gearIsMarked: descriptor.isOverridden,
@@ -286,6 +287,7 @@ struct QueueRowsView: View {
         }
 
         var meta: String
+        var metaLineLimit = 2
         /// `.danger` for a `recompressErrors` note (R12); `.accent` (the `QueueRow` default) for
         /// every other use — e.g. "Its own settings". Nil when the row has no accent text at all.
         /// The colour is the register: `choosingVersion` reads it to tell a failure from a remark.
@@ -303,6 +305,7 @@ struct QueueRowsView: View {
 
         static func == (lhs: RowDescriptor, rhs: RowDescriptor) -> Bool {
             lhs.meta == rhs.meta
+                && lhs.metaLineLimit == rhs.metaLineLimit
                 && lhs.metaAccent?.text == rhs.metaAccent?.text
                 && lhs.metaAccent?.colour == rhs.metaAccent?.colour
                 && emphasisEqual(lhs.emphasis, rhs.emphasis)
@@ -362,6 +365,7 @@ struct QueueRowsView: View {
     static func choosingVersion(_ descriptor: RowDescriptor) -> RowDescriptor {
         var overlaid = descriptor
         overlaid.meta = "Choosing a version"
+        overlaid.metaLineLimit = 2
         if descriptor.metaAccent?.colour != Theme.Colors.danger { overlaid.metaAccent = nil }
         return overlaid
     }
@@ -523,6 +527,7 @@ struct QueueRowsView: View {
         }
         let isSearchable = row?.searchableByCard[.shipped] == true
         let meta: String
+        var metaLineLimit = 2
         if sizes.after > sizes.before {
             // Spec §6.3's specified divergence: the design has no "grew" state.
             meta = "Searchable now · grew slightly"
@@ -548,10 +553,11 @@ struct QueueRowsView: View {
                     ?? model.reservedDelivery(for: job.id)?.lastPathComponent
                     ?? job.resultURL?.lastPathComponent ?? job.url.lastPathComponent
                 meta = "\(percent) · saved as \(name)"
+                metaLineLimit = 1
             }
         }
         return RowDescriptor(
-            meta: meta, emphasis: .none,
+            meta: meta, metaLineLimit: metaLineLimit, emphasis: .none,
             trailing: .sizeColumn(current: QueueByteFormat.string(sizes.before),
                                   target: QueueByteFormat.string(sizes.after),
                                   kind: .finished),

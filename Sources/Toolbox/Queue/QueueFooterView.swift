@@ -57,6 +57,8 @@ struct QueueFooterView: View {
         case .finished:
             VStack(alignment: .leading, spacing: 1) {
                 Text("Saved in \(Self.folderBreadcrumb(model: model))").themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(Self.folderBreadcrumb(model: model))
                 Text("Click any file to open it. Changed your mind? Pick a different quality.")
                     .themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
             }
