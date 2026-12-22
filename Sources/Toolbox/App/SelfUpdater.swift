@@ -13,8 +13,9 @@ import Foundation
 /// (spec §6.10). Every integrity step mirrors `scripts/install.sh` — this is the same install,
 /// performed in-app.
 ///
-/// **Trust model, stated plainly**: the DMG is self-signed, so there is no code signature to
-/// verify. The whole anchor is HTTPS to GitHub — `UpdateChecker.parseRelease` pins the asset
+/// **Trust model, stated plainly**: the app is self-signed, so its signature proves no identity;
+/// it is checked only to refuse a copy that is damaged or was changed after signing, before the
+/// installed app is touched. The whole anchor is HTTPS to GitHub — `UpdateChecker.parseRelease` pins the asset
 /// URL to `https` + `github.com`, every redirect hop is forced HTTPS here, and the release's
 /// published `.sha256` is checked before the download is used for anything. A compromised
 /// GitHub account or release channel means arbitrary code execution; that is accepted and
@@ -494,7 +495,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }
 
-    /// Mount → validate payload → destination → stage → quarantine → aside-swap → detach.
+    /// Mount → validate payload → destination → stage → quarantine → verify → aside-swap → detach.
     /// Returns the installed bundle. Runs off the main actor: every step shells out.
     ///
     /// `clearQuarantine` and `rename` are injected only so the failure legs can be driven
@@ -535,6 +536,15 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 throw InstallFailure.failed(
                     message: "Toolbox couldn't clear the download's quarantine flag, so it stopped "
                         + "before changing anything. Try again, or download it from the release page.",
+                    canRetry: true)
+            }
+
+            // After the last change to the staged copy, so what is checked is what gets installed.
+            guard isSignatureIntact(staged) else {
+                try? FileManager.default.removeItem(at: staged)
+                throw InstallFailure.failed(
+                    message: "Toolbox couldn't check the new version, so the version you have is unchanged. "
+                        + "Try again, or download it from the release page.",
                     canRetry: true)
             }
 
@@ -615,6 +625,11 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         guard !accepted else { return }
         guard let result = try? SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle.path]),
               result.status == 0 else { throw QuarantineStripFailed() }
+    }
+
+    private nonisolated static func isSignatureIntact(_ bundle: URL) -> Bool {
+        let result = try? SystemTool.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path])
+        return result?.status == 0
     }
 
     /// Launch a detached helper that waits for this process to exit and then opens the new
@@ -744,7 +759,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 /// The updater's one and only `Process` construction site. CODE_GUIDELINES §2.1 ("Ghostscript
 /// runs only through GhostscriptRunner… No other code constructs a Process") predates the
 /// self-updater (human decision D1, spec §6.10); these are non-gs system tools
-/// (hdiutil/spctl/xattr/sh) outside the seatbelt's remit. §2.1's amendment is pending the
+/// (hdiutil/ditto/spctl/xattr/codesign/sh) outside the seatbelt's remit. §2.1's amendment is pending the
 /// maintainer's sign-off — recorded in the PR.
 ///
 /// Every tool path is an absolute literal supplied by the caller; arguments are always passed as

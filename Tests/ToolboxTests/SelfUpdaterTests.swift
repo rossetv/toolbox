@@ -188,7 +188,32 @@ final class SelfUpdaterTests: XCTestCase {
         info["LSMinimumSystemVersion"] = minimumSystem
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
-        try Data("fixture".utf8).write(to: contents.appendingPathComponent("MacOS/Toolbox"))
+        // A real executable, so the ad-hoc signature is embedded in it as the app's own is.
+        try Data(contentsOf: URL(fileURLWithPath: "/usr/bin/true"))
+            .write(to: contents.appendingPathComponent("MacOS/Toolbox"))
+        try sign(bundle)
+    }
+
+    private static func sign(_ bundle: URL) throws {
+        struct CodesignFailed: Error {}
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["--force", "--sign", "-", bundle.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CodesignFailed() }
+    }
+
+    /// Every file in the bundle, by relative path.
+    private func files(in bundle: URL) throws -> [String: Data] {
+        var found: [String: Data] = [:]
+        for path in try FileManager.default.subpathsOfDirectory(atPath: bundle.path) {
+            let file = bundle.appendingPathComponent(path)
+            var isDirectory: ObjCBool = false
+            FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory)
+            if !isDirectory.boolValue { found[path] = try Data(contentsOf: file) }
+        }
+        return found
     }
 
     private static func makeDMG(named name: String, in root: URL,
@@ -852,6 +877,28 @@ final class SelfUpdaterTests: XCTestCase {
                        "the staged copy is cleaned up")
     }
 
+    // MARK: - Signature check
+
+    func testAStagedCopyChangedAfterSigningIsNotInstalled() throws {
+        let bundle = try makeInstalledApp()
+        let before = try files(in: bundle)
+
+        XCTAssertThrowsError(try SelfUpdater.install(
+            dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
+            allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+            clearQuarantine: { staged in
+                try Data("changed".utf8).write(to: staged.appendingPathComponent("Contents/Info.plist"))
+            })) { error in
+            guard case SelfUpdater.InstallFailure.failed = error else {
+                return XCTFail("expected an install failure, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(try files(in: bundle), before, "the installed app is byte for byte the same")
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"],
+                       "the staged copy is cleaned up")
+    }
+
     // MARK: - Aside-swap failure legs (every leg ends with a working install)
 
     /// The install to replace and a staged replacement beside it, as `install` prepares them.
@@ -1031,7 +1078,12 @@ final class SelfUpdaterTests: XCTestCase {
         let box = UpdaterBox()
         let relaunches = RelaunchLog()
         let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
-            DispatchQueue.main.sync { MainActor.assumeIsolated { box.updater?.cancel() } }
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    box.updater?.cancel()
+                    if let phase = box.updater?.phase { box.phasesAfterCancel.append(phase) }
+                }
+            }
             try SelfUpdater.moveItem(from, to)
         })
         box.updater = updater
@@ -1039,6 +1091,7 @@ final class SelfUpdaterTests: XCTestCase {
 
         await updater.restartToUpdate()
 
+        XCTAssertEqual(box.phasesAfterCancel, [.installing, .installing], "cancel is ignored mid-swap")
         XCTAssertEqual(updater.phase, .relaunching)
         XCTAssertEqual(relaunches.recorded, [bundle])
     }
@@ -1279,6 +1332,7 @@ final class FixtureHTTPSProtocol: URLProtocol {
 /// Lets a rename stub reach the updater that is calling it.
 final class UpdaterBox: @unchecked Sendable {
     weak var updater: SelfUpdater?
+    var phasesAfterCancel: [SelfUpdater.Phase] = []
 }
 
 /// Records the relaunch the real updater would perform (which terminates the process).
