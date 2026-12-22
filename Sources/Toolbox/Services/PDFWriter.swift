@@ -114,12 +114,12 @@ struct PDFWriter {
     /// the file size resident, which on a large scan is a jetsam kill that takes every other
     /// queued job with it.
     ///
-    /// Returns the digest of the text drawn on each page, for `AddedTextGuard` to hold the result to.
+    /// Returns what was added, for `AddedTextGuard` to hold the result to.
     @discardableResult
     func appendTextLayer(to input: URL,
                          output: URL,
                          pageText: [Int: [PositionedText]],
-                         geometry: [Int: PageGeometry]) throws -> [Int: SHA256.Digest] {
+                         geometry: [Int: PageGeometry]) throws -> AddedText {
         // Belt to the engines' own §3.1 guard: `stream` deletes `output` before writing, so
         // writer-level identity here is the last stop before an overwrite of the user's input.
         // Same recipe as the engines' guard — canonical, Unicode-normalised, case-folded — so
@@ -138,7 +138,7 @@ struct PDFWriter {
         guard !targets.isEmpty else {
             // Nothing to add — emit the original bytes verbatim (a valid no-op output).
             try Self.stream(data, to: output)
-            return [:]
+            return AddedText(font: "", digests: [:])
         }
 
         // Parse inside the mapping. `UnsafeRawBufferPointer` is always zero-based, which keeps
@@ -155,7 +155,7 @@ struct PDFWriter {
             try? FileManager.default.removeItem(at: output)
             throw PDFWriterError.malformedPDF
         }
-        return update.digests
+        return update.added
     }
 
     /// Whether, in the bytes written after the first `length`, `startxref` leads to the table and
@@ -262,7 +262,7 @@ struct PDFWriter {
         baseLength: Int,
         targets: [Int],
         pageText: [Int: [PositionedText]],
-        geometry: [Int: PageGeometry]) throws -> (bytes: Data, base: Int, digests: [Int: SHA256.Digest])
+        geometry: [Int: PageGeometry]) throws -> (bytes: Data, base: Int, added: AddedText)
     where C.Element == UInt8, C.Index == Int {
 
         let index = try indexObjects(bytes)
@@ -285,7 +285,9 @@ struct PDFWriter {
 
         // One shared Helvetica font object for every appended layer.
         let fontObj = allocate()
-        let fontName = Self.fontResource
+        // A page that names a font its resources do not define would show it in ours, were the name the
+        // same. Names can be in packed parts of the file that are not read, so this one is drawn anew.
+        let fontName = "PDFTBox" + UUID().uuidString.suffix(12)
 
         // Accumulate appended objects; record each object's byte offset in the output.
         var appended = Data()
@@ -359,7 +361,7 @@ struct PDFWriter {
                 "trailer\n<< /Size \(size) /Root \(root.num) \(root.gen) R\(trailing) >>\n"))
         }
         appended.append(contentsOf: latin1("startxref\n\(xrefOffset)\n%%EOF\n"))
-        return (appended, revision.base, digests)
+        return (appended, revision.base, AddedText(font: fontName, digests: digests))
     }
 
     /// Whether the file's most recent cross-reference section is a stream rather than a classic
@@ -467,8 +469,12 @@ struct PDFWriter {
 
     // MARK: - Content stream
 
-    /// The name our font has in a page's resources; unlikely to collide with a scan's own.
-    static let fontResource = "PDFTBox"
+    /// The name our font has in the resources of the pages given text, and the digest of the text
+    /// drawn on each.
+    struct AddedText {
+        let font: String
+        let digests: [Int: SHA256.Digest]
+    }
 
     /// The base-14 Helvetica/WinAnsi font dictionary the invisible text layer is drawn with. A
     /// literal shared by the incremental-update path (OCR) and the fresh-document path (Rung 2's
@@ -1237,22 +1243,30 @@ struct PDFWriter {
                                 carried: carriedEntries(b, dictAt: dictAt), prev: prev, base: base)
             }
         }
-        let carried = lastTrailerDict(b).map { carriedEntries(b, dictAt: $0) }
-            ?? latestObject(b, objects: objects, ofType: "XRef").map { carriedEntries($0.dict, dictAt: 0) }
+        // One that names no catalog may leave out the title too, and an older trailer still has it.
+        let last = lastTrailerDict(b)
+        let older = last.flatMap {
+            PDFSyntax.dictRef(of: "Root", in: b, dictAt: $0) == nil ? lastTrailerDict(b, holding: "Info") : nil
+        }
+        let carried = last.map {
+            carriedEntries(b, dictAt: older ?? $0, ["Info"]) + carriedEntries(b, dictAt: $0, ["ID"])
+        } ?? latestObject(b, objects: objects, ofType: "XRef").map { carriedEntries($0.dict, dictAt: 0) }
         return Revision(root: try findRoot(b, objects: objects),
                         size: trailerSize(b, objects: objects),
                         carried: carried ?? "", prev: prev, base: 0)
     }
 
-    private static func carriedEntries<C: RandomAccessCollection>(_ b: C, dictAt: Int) -> String
+    private static func carriedEntries<C: RandomAccessCollection>(
+        _ b: C, dictAt: Int, _ keys: [String] = ["Info", "ID"]) -> String
     where C.Element == UInt8, C.Index == Int {
         guard let end = PDFSyntax.endOfDictionary(b, from: dictAt) else { return "" }
         let dict = b[dictAt..<end]
-        return ["Info", "ID"].map { key -> String in
+        return keys.map { key -> String in
             guard let range = PDFSyntax.dictValue(of: key, in: dict, dictAt: dictAt) else { return "" }
             let value = Array(dict[range])
             // An array that never closes takes the rest of the trailer with it.
             guard PDFSyntax.parseRef(value) != nil
+                    || PDFSyntax.endOfDictionary(value, from: 0) == value.count
                     || (value.first == 0x5B && value.last == 0x5D) else { return "" }
             return " /\(key) " + (String(bytes: value, encoding: .isoLatin1) ?? "")
         }.joined()
@@ -1298,16 +1312,22 @@ struct PDFWriter {
         return PDFSyntax.dictInt(of: "Size", in: xref.dict, dictAt: 0)
     }
 
-    /// Byte offset of the `<<` opening the file's last `trailer` dictionary.
-    private static func lastTrailerDict<C: RandomAccessCollection>(_ b: C) -> Int?
+    /// Byte offset of the `<<` opening the file's last `trailer` dictionary, or the last of them that
+    /// has the entry `key`.
+    private static func lastTrailerDict<C: RandomAccessCollection>(_ b: C, holding key: String? = nil) -> Int?
     where C.Element == UInt8, C.Index == Int {
         let kw = Array("trailer".utf8)
         var i = b.endIndex - kw.count
+        var next = b.endIndex
         while i >= b.startIndex {
             if b[i] == 0x74, PDFSyntax.isKeyword(b, at: i, kw) {
-                let d = PDFSyntax.skipSpace(b, from: i + kw.count)
-                if d + 1 < b.endIndex, b[d] == 0x3C, b[d + 1] == 0x3C { return d }
-                return nil
+                // Up to the next trailer only, or many that never close would each be read to the end.
+                let words = b[i..<(key == nil ? b.endIndex : next)]
+                let d = PDFSyntax.skipSpace(words, from: i + kw.count)
+                let isDict = d + 1 < words.endIndex && words[d] == 0x3C && words[d + 1] == 0x3C
+                guard let key else { return isDict ? d : nil }
+                if isDict, PDFSyntax.dictValue(of: key, in: words, dictAt: d) != nil { return d }
+                next = i
             }
             i -= 1
         }

@@ -313,21 +313,21 @@ struct OCREngine {
             pages[index] = page.pageRef?.dictionary
         }
 
-        let texts = try writer.appendTextLayer(to: target, output: output,
-                                               pageText: recognised.pageText, geometry: geometry)
+        let text = try writer.appendTextLayer(to: target, output: output,
+                                              pageText: recognised.pageText, geometry: geometry)
         // From here the output exists and is ours: a file that fails the fail-loud net must not be
         // left on disk where the caller asked for a sound one.
         var sound = false
         defer { if !sound { try? FileManager.default.removeItem(at: output) } }
         var added: [Int: AddedTextGuard.Page] = [:]
-        for (index, text) in texts {
+        for (index, digest) in text.digests {
             guard let page = pages[index] else { throw OCRError.validationFailed }
-            added[index] = AddedTextGuard.Page(source: page, text: text)
+            added[index] = AddedTextGuard.Page(source: page, text: digest)
         }
         guard let result = PDFDocument(url: output), result.pageCount == doc.pageCount,
               !(PDFDocument.isLinearised(output) && result.hasMisplacedPages()),
               let before = doc.documentRef, let after = result.documentRef,
-              AddedTextGuard.isWhole(after, addedTo: before, pages: added),
+              AddedTextGuard.isWhole(after, addedTo: before, pages: added, font: text.font),
               try validator.keepsInk(of: doc, in: result) else {
             throw OCRError.validationFailed
         }

@@ -28,11 +28,12 @@ struct RevisedPDF {
     ///   - unclosed: objects written without their `endobj`.
     ///   - unlisted: written after the objects, and named nowhere.
     ///   - packed: objects put into the object stream of number `pack`, which states `filter` and is
-    ///     compressed if that is anything. Only with `asStream`.
+    ///     compressed if that is anything. Only with `asStream` or `hybrid`.
+    ///   - size: what the trailer says instead of the right `/Size`.
     mutating func add(_ objects: [(Int, String)], root: Int, trailer more: String = "",
                       asStream number: Int? = nil, hybrid: Int? = nil, unclosed: Set<Int> = [],
                       unlisted: String = "", packed: [(Int, String)] = [], pack: Int = 0,
-                      filter: String = "/Filter /FlateDecode") throws {
+                      filter: String = "/Filter /FlateDecode", size stated: Int? = nil) throws {
         var offsets: [(Int, Int)] = []
         for (num, body) in objects {
             offsets.append((num, data.count))
@@ -54,10 +55,10 @@ struct RevisedPDF {
         }
         data.append(Data(unlisted.utf8))
         let size = (objects.map(\.0) + packed.map(\.0) + [number ?? 0, hybrid ?? 0, pack]).max()! + 1
-        var trailer = "/Size \(size) /Root \(root) 0 R \(more)" + (previous.map { " /Prev \($0)" } ?? "")
+        var trailer = "/Size \(stated ?? size) /Root \(root) 0 R \(more)" + (previous.map { " /Prev \($0)" } ?? "")
         if let hybrid {
             let at = data.count
-            appendStream(hybrid, [(hybrid, at)], trailer: trailer)
+            appendStream(hybrid, [(hybrid, at)], packed: packed.map(\.0), pack: pack, trailer: trailer)
             offsets.append((hybrid, at))
             trailer += " /XRefStm \(at)"
         }
@@ -169,12 +170,32 @@ enum MadeUpPDFs {
         return pdf
     }
 
-    /// `document()` with its form fields in an object stream.
-    static func fieldsPacked(filter: String) throws -> Data {
+    /// `document()` with its form fields in an object stream, and with `updated` a newer value for the
+    /// one on page 1 in another.
+    static func fieldsPacked(filter: String, updated: Bool = false, hybrid: Bool = false) throws -> Data {
         let fields = Set((0..<7).map { page($0) + 3 })
         var pdf = RevisedPDF()
-        try pdf.add(document().filter { !fields.contains($0.0) }, root: 1, trailer: trailer, asStream: 91,
-                    packed: document().filter { fields.contains($0.0) }, pack: 90, filter: filter)
+        try pdf.add(document().filter { !fields.contains($0.0) }, root: 1, trailer: trailer,
+                    asStream: hybrid ? nil : 91, hybrid: hybrid ? 91 : nil, packed: document().filter { fields.contains($0.0) }, pack: 90, filter: filter)
+        if updated {
+            try pdf.add([], root: 1, trailer: trailer, asStream: 93, packed: [(23, newerField)], pack: 92, filter: filter)
+        }
+        return pdf.data
+    }
+
+    /// `document()`, and an update that ends before its table.
+    private static func cutOff() throws -> Data {
+        try write().data + Data("23 0 obj\n\(newerField)\nendobj\n21 0 obj\n<< /Length 9".utf8)
+    }
+
+    /// A field out of our reach in an object stream, under a number that `/Size` says is free.
+    static func fieldBeyondTheSize() throws -> Data {
+        let objects = document(replacing: [
+            1: document()[0].1.replacingOccurrences(of: "23 0 R", with: "93 0 R"),
+            20: document().first { $0.0 == 20 }!.1.replacingOccurrences(of: "23 0 R", with: "93 0 R")])
+        var pdf = RevisedPDF()
+        try pdf.add(objects.filter { $0.0 != 23 }, root: 1, trailer: trailer, asStream: 91,
+                    packed: [(93, newerField)], pack: 90, filter: "", size: 92)
         return pdf.data
     }
 
@@ -218,12 +239,18 @@ enum MadeUpPDFs {
         try packedUpdate.add([], root: 1, trailer: trailer, asStream: 91, packed: [(23, newerField)], pack: 90)
         var streamUpdate = try write(asStream: 90)
         try streamUpdate.add([], root: 1, trailer: trailer, asStream: 92, packed: [(23, newerField)], pack: 91)
+        let inPlace = trailer.replacingOccurrences(of: "3 0 R", with: "<< /Title (The minutes) /Author (A clerk) >>")
+        var edited = try write()
+        let scan = document().first { $0.0 == 21 }!.1
+        try edited.add([(21, scan.replacingOccurrences(of: "100 50", with: "120 40"))], root: 1, trailer: trailer)
+        let strange = "BT /PDFTBox 40 Tf 60 100 Td (Seen) Tj ET"
         return [
             Kind(name: "a table", data: try write().data, pages: [0, 1, 6]),
             Kind(name: "a cross-reference stream", data: try write(asStream: 90).data),
             Kind(name: "a table and a cross-reference stream", data: try write(hybrid: 90).data),
             Kind(name: "fields in an object stream", data: try fieldsPacked(filter: "/Filter /FlateDecode")),
             Kind(name: "an update", data: try updated().data),
+            Kind(name: "a stray bracket before an update of a field", data: try updated(between: "(\n").data),
             Kind(name: "a table updated with an object stream", data: packedUpdate.data),
             Kind(name: "a stream updated with an object stream", data: streamUpdate.data),
             Kind(name: "resources shared by reference",
@@ -245,6 +272,21 @@ enum MadeUpPDFs {
                  data: try write(document(replacing: bare("").merging(
                     [2: pageTree("/Resources 81 0 R")], uniquingKeysWith: { $1 }))
                     + [courier, (81, "<< \(images) \(font) >>")]).data, pages: [1, 2]),
+            Kind(name: "a title written in the trailer", data: try write(trailer: inPlace).data),
+            Kind(name: "an object stream that is not compressed", data: try fieldsPacked(filter: "")),
+            Kind(name: "an object stream with a list of filters", data: try fieldsPacked(filter: "/Filter [/FlateDecode]")),
+            Kind(name: "two object streams that are not compressed", data: try fieldsPacked(filter: "", updated: true)),
+            Kind(name: "two object streams with a list of filters",
+                 data: try fieldsPacked(filter: "/Filter [/FlateDecode]", updated: true)),
+            Kind(name: "a table, and fields in an object stream",
+                 data: try fieldsPacked(filter: "/Filter /FlateDecode", hybrid: true)),
+            Kind(name: "a file attached to a note", data: try write(document(replacing: [
+                24: "<< /Type /Annot /Subtype /FileAttachment /Contents (note 1) /FS 4 0 R /Rect [220 200 240 220] >>"])).data),
+            Kind(name: "contents edited at the same length", data: edited.data),
+            Kind(name: "another page that uses a font of our name, which is nowhere",
+                 data: try write(document(replacing: shared.merging(
+                    [41: "<< /Length \(strange.utf8.count) >>\nstream\n\(strange)\nendstream"], uniquingKeysWith: { $1 }))
+                    + [(81, "<< \(images) >>")]).data),
             Kind(name: "no resources anywhere", data: try write(document(replacing: bare(""))).data),
             Kind(name: "contents in an array", data: try write(document(replacing: contents("/Contents [21 0 R 11 0 R]"))).data),
             Kind(name: "no contents", data: try write(document(replacing: contents(""))).data),
@@ -267,7 +309,36 @@ enum MadeUpPDFs {
                                      + "startxref\n\(table.count)\n%%EOF\n").utf8)
         let looping = String(decoding: table, as: UTF8.self)
             .replacingOccurrences(of: "\ntrailer\n<< ", with: "\ntrailer\n<< /Prev \(start) ")
+        let untitled = trailer.replacingOccurrences(of: "/Info 3 0 R ", with: "")
+        let bare = table + Data(("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 75 \(untitled) /Prev \(start) >>\n"
+                                 + "startxref\n\(table.count)\n%%EOF\n").utf8)
+        let cut = try cutOff()
+        func junk(_ kilobytes: Int) -> Data { Data(repeating: 0x6A, count: kilobytes * 1000) + Data("\n".utf8) }
+        func pointing(_ offset: Int) -> Data {
+            table + Data("startxref\n\(start + offset)\n%%EOF\n".utf8)
+        }
+        let oddWord = String(decoding: table, as: UTF8.self).replacingOccurrences(of: "xref\n0 1\n", with: "xref\n0 1 odd\n")
         return [
+            Kind(name: "a newest trailer without a root or a title", data: bare),
+            Kind(name: "a newest trailer without a root or a title, and a wrong startxref", data: bare + wrongStart),
+            Kind(name: "a newest trailer without a title, and a wrong startxref",
+                 data: try updated(trailer: untitled).data + wrongStart),
+            Kind(name: "an update cut off", data: cut),
+            Kind(name: "an update cut off, and 3 KB of junk", data: cut + junk(3)),
+            Kind(name: "an update cut off, and 30 KB of junk", data: cut + junk(30)),
+            Kind(name: "an object stream that is not compressed, and 30 KB of junk",
+                 data: try fieldsPacked(filter: "") + junk(30)),
+            Kind(name: "an object stream with a list of filters, and 30 KB of junk",
+                 data: try fieldsPacked(filter: "/Filter [/FlateDecode]") + junk(30)),
+            Kind(name: "bytes before the header, and a wrong startxref",
+                 data: Data("HTTP/1.1 200 OK\n\n".utf8) + table + wrongStart),
+            Kind(name: "an odd word in the table", data: Data(oddWord.utf8)),
+            Kind(name: "a startxref 2 bytes short", data: pointing(-2)),
+            Kind(name: "a startxref 3 bytes short", data: pointing(-3)),
+            Kind(name: "a startxref 2 bytes far", data: pointing(2)),
+            Kind(name: "a startxref 3 bytes far", data: pointing(3)),
+            Kind(name: "a trailer in a comment, and a wrong startxref",
+                 data: try updated().data + Data("% trailer << /Root 1 0 R >>\n".utf8) + wrongStart),
             Kind(name: "bytes before the header", data: Data("HTTP/1.1 200 OK\n\n".utf8) + table),
             Kind(name: "rubbish after the end", data: table + Data("<html>Thank you</html>\n".utf8)),
             Kind(name: "a wrong startxref", data: table + wrongStart, pages: [0, 1, 6]),
@@ -293,7 +364,20 @@ enum MadeUpPDFs {
         let stale = "20 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 301] >>\nendobj\n"
         let contentsArray = document(replacing: [
             20: pageBody(1, resources: "/Resources << >>", contents: "/Contents 80 0 R")]) + [(80, "[21 0 R]")]
+        let table = try write().data
+        let start = String(decoding: table, as: UTF8.self).components(separatedBy: "startxref")[0].utf8.count
+        let cut = try cutOff()
+        var hidden = try RevisedPDF(continuing: table + Data("(\n".utf8))
+        try hidden.add([(20, pageBody(1, resources: "/Resources << >> /Rotate 90"))], root: 1, trailer: trailer)
         return [
+            Kind(name: "an update cut off, and 70 KB of junk",
+                 data: cut + far),
+            Kind(name: "an update cut off, and a wrong startxref", data: cut + Data("\n".utf8) + wrongStart),
+            Kind(name: "a stray bracket that hides a page's newer revision", data: hidden.data),
+            Kind(name: "no startxref", data: table.prefix(start)),
+            Kind(name: "a field under a number that the size says is free", data: try fieldBeyondTheSize()),
+            Kind(name: "a last trailer that names a missing catalog",
+                 data: table + Data("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 75 /Root 8 0 R >>\n".utf8) + wrongStart),
             Kind(name: "a later copy of a page that is not the page", data: try write(unlisted: stale).data),
             Kind(name: "an object stream that is not compressed, and junk", data: try fieldsPacked(filter: "") + far),
             Kind(name: "an object stream with a list of filters, and junk",

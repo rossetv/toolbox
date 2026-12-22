@@ -188,14 +188,14 @@ final class DamagedPDFTests: XCTestCase {
                 geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox), rotation: 0)
             }
 
-            let digests = try PDFWriter().appendTextLayer(to: file, output: output, pageText: text, geometry: geometry)
+            let added = try PDFWriter().appendTextLayer(to: file, output: output, pageText: text, geometry: geometry)
 
             let result = try XCTUnwrap(PDFDocument(url: output))
-            let pages = try digests.map { index, digest in
+            let pages = try added.digests.map { index, digest in
                 (index, AddedTextGuard.Page(source: try XCTUnwrap(source.page(at: index)?.pageRef?.dictionary), text: digest))
             }
             XCTAssertTrue(try AddedTextGuard.isWhole(XCTUnwrap(result.documentRef), addedTo: XCTUnwrap(source.documentRef),
-                                                     pages: Dictionary(uniqueKeysWithValues: pages)))
+                                                     pages: Dictionary(uniqueKeysWithValues: pages), font: added.font))
             XCTAssertEqual(result.page(at: 19_999)?.string?.contains("Invoice"), true)
         }
     }

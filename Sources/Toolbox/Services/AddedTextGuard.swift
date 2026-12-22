@@ -49,16 +49,23 @@ struct AddedTextGuard {
     private var seenArrays: Set<Pair<CGPDFArrayRef>> = []
     private var valuesLeft = maxValues
     private let containerLimit: Int
+    /// The name our font has.
+    private let font: String
     /// The resources of the pages that were given text, and the fonts in them.
     private var grownResources: Set<Pair<CGPDFDictionaryRef>> = []
     private var grownFonts: Set<Pair<CGPDFDictionaryRef>> = []
 
-    private init(containerLimit: Int) { self.containerLimit = containerLimit }
+    private init(font: String, containerLimit: Int) {
+        self.font = font
+        self.containerLimit = containerLimit
+    }
 
-    /// - Parameter pages: the pages that were given text, by their place in the document.
+    /// - Parameters:
+    ///   - pages: the pages that were given text, by their place in the document.
+    ///   - font: the name of the font in their resources.
     static func isWhole(_ result: CGPDFDocument, addedTo source: CGPDFDocument, pages: [Int: Page],
-                        maxContainers: Int = maxContainers) -> Bool {
-        var walk = AddedTextGuard(containerLimit: maxContainers)
+                        font: String, maxContainers: Int = maxContainers) -> Bool {
+        var walk = AddedTextGuard(font: font, containerLimit: maxContainers)
         guard let before = source.catalog, let after = result.catalog,
               let leavesBefore = leaves(under: before), let leavesAfter = leaves(under: after),
               leavesBefore.count == leavesAfter.count else { return false }
@@ -72,25 +79,33 @@ struct AddedTextGuard {
         }
         switch (source.info, result.info) {
         case (nil, nil): break
-        case let (before?, after?): walk.pending.append(.dictionary(before, after))
+        case let (before?, after?): guard walk.queue(before, after) else { return false }
         default: return false
         }
-        walk.pending.append(.dictionary(before, after))
-        return walk.run()
+        return walk.queue(before, after) && walk.run()
     }
 
     private var hasRoom: Bool { seen.count + seenArrays.count <= containerLimit }
+
+    /// Leaves a pair for `run`, once however many times it is reached. False past the limit.
+    private mutating func queue(_ before: CGPDFDictionaryRef, _ after: CGPDFDictionaryRef) -> Bool {
+        if seen.insert(Pair(source: before, result: after)).inserted { pending.append(.dictionary(before, after)) }
+        return hasRoom
+    }
+
+    private mutating func queue(_ before: CGPDFArrayRef, _ after: CGPDFArrayRef) -> Bool {
+        if seenArrays.insert(Pair(source: before, result: after)).inserted { pending.append(.array(before, after)) }
+        return hasRoom
+    }
 
     private mutating func run() -> Bool {
         while let next = pending.popLast() {
             switch next {
             case let .dictionary(before, after):
-                if let before, !seen.insert(Pair(source: before, result: after)).inserted { continue }
-                guard hasRoom, compare(before, after) else { return false }
+                guard compare(before, after) else { return false }
             case let .array(before, after):
-                guard seenArrays.insert(Pair(source: before, result: after)).inserted else { continue }
                 let count = CGPDFArrayGetCount(before)
-                guard hasRoom, CGPDFArrayGetCount(after) == count,
+                guard CGPDFArrayGetCount(after) == count,
                       compare(before, after, count: count) else { return false }
             }
         }
@@ -110,15 +125,16 @@ struct AddedTextGuard {
         let resourcesBefore = Self.resources(of: before)
         guard let resourcesAfter = Self.resources(of: after),
               let fontsAfter = Self.dictionary("Font", in: resourcesAfter),
-              let font = Self.dictionary(PDFWriter.fontResource, in: fontsAfter),
-              Self.isOurFont(font) else { return false }
+              let added = Self.dictionary(font, in: fontsAfter),
+              Self.isOurFont(added) else { return false }
         let fontsBefore = resourcesBefore.flatMap { Self.dictionary("Font", in: $0) }
         if let resourcesBefore {
             grownResources.insert(Pair(source: resourcesBefore, result: resourcesAfter))
         }
         if let fontsBefore { grownFonts.insert(Pair(source: fontsBefore, result: fontsAfter)) }
         // A page's own copy of what it inherited is reached from nowhere else.
-        pending.append(.dictionary(resourcesBefore, resourcesAfter))
+        if let resourcesBefore { return queue(resourcesBefore, resourcesAfter) }
+        pending.append(.dictionary(nil, resourcesAfter))
         return true
     }
 
@@ -184,11 +200,11 @@ struct AddedTextGuard {
         return Self.entries(after).allSatisfy { key, value in
             if known.contains(key) || except.contains(key) || CGPDFObjectGetType(value) == .null { return true }
             // `admitText` has looked at the font itself.
-            if let pair, grownFonts.contains(pair) { return key == PDFWriter.fontResource }
+            if let pair, grownFonts.contains(pair) { return key == font }
             // Resources with no source of their own are the ones a page got for our font.
             guard key == "Font", pair.map(grownResources.contains) ?? true,
                   let fonts = Self.dictionary(key, in: after) else { return false }
-            return Self.entries(fonts).map(\.key) == [PDFWriter.fontResource]
+            return Self.entries(fonts).map(\.key) == [font]
         }
     }
 
@@ -236,18 +252,15 @@ struct AddedTextGuard {
             return memcmp(bytes, kept, length) == 0
         case .array:
             guard case let (first?, second?)? = both(CGPDFArrayRef?.none) else { return false }
-            pending.append(.array(first, second))
-            return true
+            return queue(first, second)
         case .dictionary:
             guard case let (first?, second?)? = both(CGPDFDictionaryRef?.none) else { return false }
-            pending.append(.dictionary(first, second))
-            return true
+            return queue(first, second)
         case .stream:
             guard case let (first?, second?)? = both(CGPDFStreamRef?.none),
                   let before = CGPDFStreamGetDictionary(first),
                   let after = CGPDFStreamGetDictionary(second) else { return false }
-            pending.append(.dictionary(before, after))
-            return true
+            return queue(before, after)
         @unknown default:
             return false
         }

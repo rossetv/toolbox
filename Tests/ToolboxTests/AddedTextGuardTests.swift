@@ -38,8 +38,8 @@ final class AddedTextGuardTests: XCTestCase {
 
     /// Every other test here changes this result, so it must be whole itself.
     func testTextOnTheRightPagesIsWhole() throws {
-        let (source, result, pages) = try givenText()
-        XCTAssertTrue(try isWhole(result, addedTo: source, pages))
+        let (source, result, pages, font) = try givenText()
+        XCTAssertTrue(try isWhole(result, addedTo: source, pages, font))
     }
 
     func testAResultWithAnOlderCatalogIsNotWhole() throws {
@@ -50,19 +50,19 @@ final class AddedTextGuardTests: XCTestCase {
     }
 
     func testAResultWithoutTheTitleIsNotWhole() throws {
-        let (source, result, pages) = try givenText()
-        XCTAssertFalse(try isWhole(changed(result, [], trailer: ""), addedTo: source, pages))
+        let (source, result, pages, font) = try givenText()
+        XCTAssertFalse(try isWhole(changed(result, [], trailer: ""), addedTo: source, pages, font))
     }
 
     func testAChangeAnywhereElseIsNotWhole() throws {
-        let (source, result, pages) = try givenText()
+        let (source, result, pages, font) = try givenText()
         let document = Dictionary(uniqueKeysWithValues: MadeUpPDFs.document())
         for (name, num, old, new) in [
             ("a page's size", 40, "300 303", "300 304"),
             ("a page's notes", 40, "/Annots [43 0 R 44 0 R]", ""),
             ("a page's notes, one gone", 40, "43 0 R 44 0 R", "43 0 R"),
             ("something more on a page", 40, "/MediaBox", "/Rotate 90 /MediaBox"),
-            ("fonts on a page without text", 40, "/XObject", "/Font << /PDFTBox 80 0 R >> /XObject"),
+            ("fonts on a page without text", 40, "/XObject", "/Font << /\(font) 80 0 R >> /XObject"),
             ("a field's value", 43, "value 3", "value 4"),
             ("an image's length", 42, "/Length 64", "/Length 63"),
             ("the page order", 2, "40 0 R 50 0 R", "50 0 R 40 0 R"),
@@ -76,33 +76,33 @@ final class AddedTextGuardTests: XCTestCase {
             XCTAssertTrue(body.contains(old), name)
             let other = try changed(result, [(num, body.replacingOccurrences(of: old, with: new)),
                                              (80, PDFWriter.helveticaFontDictBody)])
-            XCTAssertFalse(try isWhole(other, addedTo: source, pages), name)
+            XCTAssertFalse(try isWhole(other, addedTo: source, pages, font), name)
         }
     }
 
     func testAPageThatDidNotGetItsTextIsNotWhole() throws {
-        let (source, result, pages) = try givenText()
+        let (source, result, pages, font) = try givenText()
         let page = try XCTUnwrap(MadeUpPDFs.document().first { $0.0 == 20 })
-        XCTAssertFalse(try isWhole(changed(result, [page]), addedTo: source, pages))
+        XCTAssertFalse(try isWhole(changed(result, [page]), addedTo: source, pages, font))
     }
 
     func testTextOnAnotherPageIsNotWhole() throws {
-        let (source, result, pages) = try givenText()
-        XCTAssertFalse(try isWhole(result, addedTo: source, [2: XCTUnwrap(pages[1]), 1: XCTUnwrap(pages[2])]))
-        XCTAssertFalse(try isWhole(result, addedTo: source, [1: XCTUnwrap(pages[1])]))
-        XCTAssertFalse(try isWhole(result, addedTo: source, [1: XCTUnwrap(pages[1]), 3: XCTUnwrap(pages[2])]))
+        let (source, result, pages, font) = try givenText()
+        XCTAssertFalse(try isWhole(result, addedTo: source, [2: XCTUnwrap(pages[1]), 1: XCTUnwrap(pages[2])], font))
+        XCTAssertFalse(try isWhole(result, addedTo: source, [1: XCTUnwrap(pages[1])], font))
+        XCTAssertFalse(try isWhole(result, addedTo: source, [1: XCTUnwrap(pages[1]), 3: XCTUnwrap(pages[2])], font))
     }
 
     /// The place in the document says one page, the reading came from another.
     func testTextReadFromAnotherPageIsNotWhole() throws {
-        let (source, result, pages) = try givenText()
+        let (source, result, pages, font) = try givenText()
         let before = try XCTUnwrap(PDFDocument(data: source)), after = try XCTUnwrap(PDFDocument(data: result))
         let read = try [1: 3, 2: 2].map { place, page in
             (place, AddedTextGuard.Page(source: try XCTUnwrap(before.page(at: page)?.pageRef?.dictionary),
                                         text: try XCTUnwrap(pages[place])))
         }
         XCTAssertFalse(try AddedTextGuard.isWhole(XCTUnwrap(after.documentRef), addedTo: XCTUnwrap(before.documentRef),
-                                                  pages: Dictionary(uniqueKeysWithValues: read)))
+                                                  pages: Dictionary(uniqueKeysWithValues: read), font: font))
     }
 
     /// More arrays than the limit, in three megabytes.
@@ -119,7 +119,7 @@ final class AddedTextGuardTests: XCTestCase {
     func testAnUpdateWhoseTableIsOffIsNotSound() throws {
         for asStream in [nil, 90] {
             let source = try MadeUpPDFs.write(asStream: asStream).data
-            let (_, result, _) = try givenText(source)
+            let (_, result, _, _) = try givenText(source)
             func isSound(_ data: Data) throws -> Bool {
                 let file = try Fixtures.uniqueURL("update.pdf")
                 try data.write(to: file)
@@ -142,19 +142,20 @@ final class AddedTextGuardTests: XCTestCase {
     // MARK: helpers
 
     /// A document given text on pages 1 and 2.
-    private func givenText(_ source: Data? = nil) throws -> (source: Data, result: Data, pages: [Int: SHA256.Digest]) {
+    private func givenText(_ source: Data? = nil) throws
+        -> (source: Data, result: Data, pages: [Int: SHA256.Digest], font: String) {
         let source = try source ?? MadeUpPDFs.write().data
         let file = try Fixtures.uniqueURL("source.pdf")
         let output = file.deletingLastPathComponent().appendingPathComponent("searchable.pdf")
         try source.write(to: file)
         let geometry = PageGeometry(mediaBox: CGRect(x: 0, y: 0, width: 300, height: 301), rotation: 0)
         let box = CGRect(x: 0.1, y: 0.8, width: 0.4, height: 0.1)
-        let pages = try PDFWriter().appendTextLayer(
+        let added = try PDFWriter().appendTextLayer(
             to: file, output: output,
             pageText: [1: [PositionedText(text: "Invoice", boundingBox: box)],
                        2: [PositionedText(text: "Receipt", boundingBox: box)]],
             geometry: [1: geometry, 2: geometry])
-        return (source, try Data(contentsOf: output), pages)
+        return (source, try Data(contentsOf: output), added.digests, added.font)
     }
 
     private func changed(_ data: Data, _ objects: [(Int, String)],
@@ -164,12 +165,13 @@ final class AddedTextGuardTests: XCTestCase {
         return pdf.data
     }
 
-    private func isWhole(_ result: Data, addedTo source: Data, _ pages: [Int: SHA256.Digest] = [:]) throws -> Bool {
+    private func isWhole(_ result: Data, addedTo source: Data, _ pages: [Int: SHA256.Digest] = [:],
+                         _ font: String = "") throws -> Bool {
         let before = try XCTUnwrap(PDFDocument(data: source)), after = try XCTUnwrap(PDFDocument(data: result))
         return try AddedTextGuard.isWhole(
             XCTUnwrap(after.documentRef), addedTo: XCTUnwrap(before.documentRef),
             pages: Dictionary(uniqueKeysWithValues: pages.map { index, text in
                 (index, AddedTextGuard.Page(source: try XCTUnwrap(before.page(at: index)?.pageRef?.dictionary), text: text))
-            }))
+            }), font: font)
     }
 }
