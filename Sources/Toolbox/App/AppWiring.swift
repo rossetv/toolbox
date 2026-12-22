@@ -20,6 +20,10 @@ enum AppWiring {
         menu.connect(model, updateChecker)
         openedFiles.connect { [weak model] in model?.add($0) }
         return [
+            // The model asks the updater whether Start is blocked but does not observe it, so
+            // whatever shows Start has to be told when the answer changes.
+            updater.$phase.map(\.isActiveUpdate).removeDuplicates().dropFirst()
+                .sink { [weak model] _ in model?.objectWillChange.send() },
             // On the next turn: the model announces a change before it makes it.
             model.objectWillChange.receive(on: DispatchQueue.main)
                 .sink { [weak model, weak updater] in

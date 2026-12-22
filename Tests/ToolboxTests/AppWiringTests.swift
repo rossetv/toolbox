@@ -93,6 +93,23 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(menu.updateChecker === checker)
     }
 
+    func testStartIsBlockedExactlyWhileAnUpdateDownloads() async throws {
+        try openFile()
+        try await waitUntil(timeout: 2) { self.menu.file.canStart }
+        var announced = 0
+        let watch = model.objectWillChange.sink { announced += 1 }
+        defer { watch.cancel() }
+
+        let download = Task { await updater.update(release: release) }
+        try await waitUntil(timeout: 2) { !self.menu.file.canStart }
+        XCTAssertTrue(model.isUpdatingNow)
+        XCTAssertGreaterThan(announced, 0, "the footer redraws only when the queue says it changed")
+
+        updater.cancel()
+        await download.value
+        try await waitUntil(timeout: 2) { self.menu.file.canStart }
+    }
+
     func testAQuitCountsTheFilesOfTheRunAndStopsThem() async throws {
         try openFile()
         model.compress()
