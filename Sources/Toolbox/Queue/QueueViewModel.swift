@@ -3434,6 +3434,11 @@ final class QueueViewModel: ObservableObject {
             return false
         }
 
+        // An "Original" is only a copy, so one that has gone is copied again, with no engine run.
+        if parked.variant == .original, !FileManager.default.fileExists(atPath: parked.url.path) {
+            guard await copyOriginalAgain(to: parked, for: job) else { return false }
+        }
+
         if FileManager.default.fileExists(atPath: parked.url.path) {
             do {
                 try await makeShipped(slot, for: job)
@@ -3486,6 +3491,35 @@ final class QueueViewModel: ObservableObject {
         // note. A caller needing the eventual result must not infer "landed" from there being none.
         handedOffToRerun = rerunForSwitch(job, wanting: parked)
         return false
+    }
+
+    /// Puts a parked copy of the original back, unless the original is no longer the one it was.
+    private func copyOriginalAgain(to parked: FileVersion, for job: ToolJob) async -> Bool {
+        let original = job.url.canonical
+        do {
+            try await offloadBlocking {
+                try FileManager.default.copyItem(at: original, to: parked.url)
+                FileManager.default.unlockCopy(at: parked.url)
+            }
+        } catch {
+            store.discard(parked.url)
+            if FileManager.default.fileExists(atPath: original.path) {
+                reportKeptVersion(job.id, saveFailure(error, saving: parked.url))
+            } else {
+                noteKept(job.id, "The original file is no longer where it was, "
+                                 + "so that version can't be made again.")
+                publishJobs()
+            }
+            return false
+        }
+        // Looked at after the copy, so that a save made during it counts.
+        guard parked.source == nil || FileStamp(original) == parked.source else {
+            store.discard(parked.url)
+            noteKept(job.id, "The original has changed, so that version can't be made again.")
+            publishJobs()
+            return false
+        }
+        return true
     }
 
     // MARK: the delivered file

@@ -657,6 +657,46 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(try desk.shipped().preset, .smallestSize)
     }
 
+    /// A finished row whose second version is a copy of the original, parked by the engine.
+    private func rowWithAParkedOriginal() async throws -> Desk {
+        let desk = try desk()
+        desk.engine.script = { _, _ in
+            .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 1_200,
+                                      compress: .compressed(before: 9_000, after: 1_200),
+                                      shippedVariant: .mrc,
+                                      runnerUp: RetainedVariant(kind: .original, bytes: 9_000,
+                                                                searchable: false)),
+                  shippedBytes: 1_200, runnerUpBytes: 9_000)
+        }
+        try await desk.run()
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+        return desk
+    }
+
+    func testAVanishedCopyOfTheOriginalIsCopiedAgainWithoutTheEngine() async throws {
+        let desk = try await rowWithAParkedOriginal()
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(desk.engine.callCount, 1)
+        XCTAssertEqual(try desk.shipped().variant, .original)
+        XCTAssertEqual(try Data(contentsOf: try desk.shipped().url), try Data(contentsOf: desk.input))
+    }
+
+    func testAVanishedCopyOfAReplacedOriginalIsNotMadeFromTheNewOne() async throws {
+        let desk = try await rowWithAParkedOriginal()
+        let before = try desk.shipped()
+        try replaceOriginal(desk)
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(try desk.shipped(), before)
+        XCTAssertEqual(try desk.names(in: desk.cache), [])
+        XCTAssertTrue(desk.note.contains("The original has changed"), desk.note)
+    }
+
     // MARK: text that cannot be written
 
     func testAPageNumberDoesNotCarryAPageOfLostLettersPast() async throws {
