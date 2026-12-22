@@ -2083,18 +2083,25 @@ final class QueueViewModel: ObservableObject {
         await makeChanges(changing.map { ($0, target) }, isQualityChange: true, engine: engine)?.value
     }
 
-    func canTryChangeAgain(_ id: ToolJob.ID) -> Bool { failedChanges[id] != nil && canChangeQuality }
+    /// This looks at the disk: without its original, a file can only take a version kept from earlier.
+    func canTryChangeAgain(_ id: ToolJob.ID) -> Bool {
+        guard canChangeQuality, let target = failedChanges[id] else { return false }
+        return !qualityChange(of: qualityFiles(only: [id]), to: target, ticked: [id]).changingIDs.isEmpty
+    }
 
     /// The same change once more for the one file it failed on.
     func tryChangeAgain(_ id: ToolJob.ID) async {
-        guard canTryChangeAgain(id), let target = failedChanges[id], let engine else { return }
-        let files = qualityFiles(only: [id])
-        guard !qualityChange(of: files, to: target, ticked: [id]).changingIDs.isEmpty else {
+        guard canTryChangeAgain(id), let target = failedChanges[id], let engine else {
+            // The original may have gone since the button was drawn: draw it again.
             publishJobs()
             return
         }
-        // An ordinary run since has ended the change it belonged to.
-        if qualityRun?.target != target || qualityRun?.before[id] == nil {
+        let files = qualityFiles(only: [id])
+        // The change it belonged to may have been ended by an ordinary run, or followed by another
+        // to the same quality, whose files stay counted.
+        if let run = qualityRun, run.target == target {
+            qualityRun = run.adding(files)
+        } else {
             qualityRun = QualityRun(target: target, files: files)
         }
         restingRows.remove(id)

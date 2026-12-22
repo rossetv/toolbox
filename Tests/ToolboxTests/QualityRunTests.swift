@@ -470,6 +470,36 @@ final class QualityRunTests: XCTestCase {
         XCTAssertEqual(env.engine.inputs, [])
     }
 
+    func testTryingAgainAfterALaterChangeKeepsTheFilesOfThatChange() async throws {
+        let env = try env(), model = env.model
+        let files = try await finished(2, env)
+        env.engine.failing = [files[0]]
+        await model.changeQuality(to: .smallestSize, ids: [id(0, model)])
+        try await finish(model)
+        await model.changeQuality(to: .smallestSize, ids: [id(1, model)])
+        try await finish(model)
+
+        env.engine.failing = []
+        await model.tryChangeAgain(id(0, model))
+        try await finish(model)
+
+        XCTAssertEqual(standings(model), [.changed, .changed])
+        XCTAssertEqual(model.qualityRun?.before[id(1, model)], .init(quality: .balanced, bytes: balanced))
+    }
+
+    func testAFailedFileWhoseOriginalHasGoneIsNotOfferedAnotherTry() async throws {
+        let env = try env(), model = env.model
+        let files = try await finished(1, env)
+        env.engine.failing = [files[0]]
+        await model.changeQuality(to: .smallestSize, ids: [id(0, model)])
+        try await finish(model)
+        XCTAssertTrue(model.canTryChangeAgain(id(0, model)), "precondition")
+
+        try FileManager.default.removeItem(at: files[0])
+
+        XCTAssertFalse(model.canTryChangeAgain(id(0, model)))
+    }
+
     func testAQualityThatMakesAFileNoSmallerLeavesItAsItWas() async throws {
         let env = try env(), model = env.model
         _ = try await finished(1, env)

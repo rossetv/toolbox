@@ -34,6 +34,13 @@ struct QualityRun: Equatable {
         })
     }
 
+    /// With more files. One it has already stays as it was before the change.
+    func adding(_ files: [QualityChange.File]) -> QualityRun {
+        var run = self
+        run.before.merge(QualityRun(target: target, files: files).before) { first, _ in first }
+        return run
+    }
+
     /// Nil once none of its files are left.
     func keeping(_ isKept: (ToolJob.ID) -> Bool) -> QualityRun? {
         var run = self
