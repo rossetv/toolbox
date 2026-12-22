@@ -93,18 +93,18 @@ enum QueueListItem: Identifiable {
     /// The space between two lines.
     static let spacing: CGFloat = 2
 
-    /// Whether a line, with the space after it, passes under the top edge. The half point keeps one
-    /// line there when the edge falls exactly between two.
-    static func crossesTop(minY: CGFloat, maxY: CGFloat) -> Bool {
-        minY < 0 && maxY + spacing > -0.5
+    /// The first line below the top edge, of those drawn, by the height of their tops.
+    static func next(_ tops: [ID: CGFloat]) -> ID? {
+        tops.filter { $0.value > -0.25 }.min { $0.value < $1.value }?.key
     }
 
-    /// The group whose lines are passing under the top edge.
-    static func group(in items: [QueueListItem], crossing: Set<ID>) -> SettledList.Group? {
+    /// The group under the top edge: that of the line before `next`. Told by the order and not by
+    /// that line itself, which a lazy list drops as it leaves.
+    static func group(in items: [QueueListItem], before next: ID?) -> SettledList.Group? {
         var current: SettledList.Group?
         for item in items {
+            if item.id == next { return current }
             if case .heading(let group) = item { current = group }
-            if crossing.contains(item.id) { return current }
         }
         return nil
     }
@@ -133,19 +133,62 @@ enum QueueListItem: Identifiable {
         return !isAtTop && returnsToTop(from: old.top, to: new.top)
     }
 
+    /// Whether a scrolled list takes its new lines at once, held where it is, as a run starts or
+    /// ends: names coming or going above would throw the rows in view about.
+    static func holds(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
+        !isAtTop && (old.top == nil) != (new.top == nil) && reorders(old.ids, new.ids)
+    }
+
+    /// A row in view when the list changed.
+    struct Place: Equatable {
+        let id: ID
+        let minY: CGFloat
+        let height: CGFloat
+        /// The list's height then.
+        let listHeight: CGFloat
+
+        /// Where to scroll the row to, as a share of the list's height, so that it stays where it is
+        /// in the window. The list's lower edge never moves, so a taller list starts higher up.
+        func anchor(in newHeight: CGFloat) -> CGFloat {
+            guard newHeight > height else { return 0 }
+            return min(1, max(0, (minY + newHeight - listHeight) / (newHeight - height)))
+        }
+    }
+
     /// What the list showed: its lines, and its first group, nil for a run at work.
-    struct Shown {
+    struct Shown: Equatable {
         let ids: [ID]
         let top: SettledList.Kind?
     }
 }
 
-/// The lines passing under the list's top edge. On its own, so scrolling redraws only the pinned
-/// name and not the rows.
+/// Where the list is scrolled to. On its own, so scrolling redraws only the pinned name and not the
+/// rows.
 @Observable
 private final class TopEdge {
-    var crossing: Set<QueueListItem.ID> = []
+    /// The first line below the edge.
+    private(set) var next: QueueListItem.ID?
     @ObservationIgnored var isAtTop = true
+    @ObservationIgnored var listHeight: CGFloat = 0
+    /// The lines drawn.
+    @ObservationIgnored private(set) var frames: [QueueListItem.ID: CGRect] = [:]
+
+    func move(_ id: QueueListItem.ID, to frame: CGRect?) {
+        frames[id] = frame
+        // With none below the edge, the last one known still tells the group.
+        if let found = QueueListItem.next(frames.mapValues(\.minY)), found != next { next = found }
+    }
+
+    /// The first whole row in view that is also in `ids`.
+    func place(in ids: [QueueListItem.ID]) -> QueueListItem.Place? {
+        let kept = Set(ids)
+        let rows = frames.filter { id, frame in
+            if case .row = id { frame.minY >= 0 && kept.contains(id) } else { false }
+        }
+        return rows.min { $0.value.minY < $1.value.minY }.map {
+            .init(id: $0.key, minY: $0.value.minY, height: $0.value.height, listHeight: listHeight)
+        }
+    }
 }
 
 /// What the list showed last. Kept up while the list is drawn, not after it, so a fade starts in
@@ -157,8 +200,12 @@ private final class ListHistory {
     private(set) var turn = 0
     /// Of the list of this turn. The one fading out keeps its own.
     private(set) var edge = TopEdge()
-    /// The line a new list starts at; nil for the top.
-    private(set) var place: QueueListItem.ID?
+    /// Counts the changes that hold the list where it is.
+    private(set) var holds = 0
+    /// Whether the last change of lines was one of them.
+    private(set) var isHeld = false
+    /// The row to keep in place, in a new list or a held one; nil for the top.
+    private(set) var place: QueueListItem.Place?
     private var shown: QueueListItem.Shown?
 
     func items(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
@@ -167,15 +214,19 @@ private final class ListHistory {
     }
 
     func show(_ new: QueueListItem.Shown, reduceMotion: Bool) {
-        if let old = shown,
-           QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
-            place = QueueListItem.returnsToTop(from: old.top, to: new.top) ? nil : old.ids.first {
-                if case .row = $0 { edge.crossing.contains($0) && new.ids.contains($0) } else { false }
-            }
+        defer { shown = new }
+        guard let old = shown, old != new else { return }
+        isHeld = false
+        if QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
+            let startsAtTop = edge.isAtTop || QueueListItem.returnsToTop(from: old.top, to: new.top)
+            place = startsAtTop ? nil : edge.place(in: new.ids)
             edge = TopEdge()
             turn += 1
+        } else if QueueListItem.holds(from: old, to: new, isAtTop: edge.isAtTop) {
+            place = edge.place(in: new.ids)
+            isHeld = true
+            holds += 1
         }
-        shown = new
     }
 }
 
@@ -210,7 +261,7 @@ private struct PinnedHeading: View {
     let onSkipAll: () -> Void
 
     var body: some View {
-        if let group = QueueListItem.group(in: items, crossing: edge.crossing) {
+        if let group = QueueListItem.group(in: items, before: edge.next) {
             GroupHeading(group: group, isWide: isWide, onSkipAll: onSkipAll)
                 .focusable(false)
                 .padding(.horizontal, Theme.Spacing.large)
@@ -243,12 +294,12 @@ struct QueueRowsView: View {
         let groups = state == .working ? nil : model.settled.groups
         let items = history.items(jobs: model.jobs, groups: groups)
         let _ = history.show(.init(ids: items.map(\.id), top: groups?.first?.kind), reduceMotion: reduceMotion)
-        let turn = history.turn, edge = history.edge, place = history.place
+        let turn = history.turn, edge = history.edge
         let risen = Set(groups?.first { $0.kind == .needsLook }?.ids ?? [])
         let stillMissing = Self.stillMissing(missing, jobs: model.jobs, switching: model.switchesInFlight)
         GeometryReader { area in
-            CrossFade(turn: turn, alignment: .bottom) {
-                list(items, risen: risen, edge: edge, place: place,
+            CrossFade(turn: turn) {
+                list(items, risen: risen, edge: edge, height: area.size.height,
                      isWide: area.size.width - 2 * Theme.Spacing.large >= 1100)
                     .frame(width: area.size.width, height: area.size.height)
             }
@@ -260,8 +311,9 @@ struct QueueRowsView: View {
     }
 
     private func list(_ items: [QueueListItem], risen: Set<ToolJob.ID>, edge: TopEdge,
-                      place: QueueListItem.ID?, isWide: Bool) -> some View {
+                      height: CGFloat, isWide: Bool) -> some View {
         let ids = items.map(\.id)
+        let place = history.place
         let hasHeadings = if case .heading = items.first { true } else { false }
         return ScrollViewReader { scroller in
             ScrollView {
@@ -270,17 +322,10 @@ struct QueueRowsView: View {
                 LazyVStack(spacing: QueueListItem.spacing) {
                     ForEach(items) { item in
                         line(item, isFirst: item.id == ids.first, isWide: isWide)
-                            .onGeometryChange(for: Bool.self) { line in
-                                let frame = line.frame(in: .scrollView)
-                                return QueueListItem.crossesTop(minY: frame.minY, maxY: frame.maxY)
-                            } action: { isCrossing in
-                                if isCrossing {
-                                    edge.crossing.insert(item.id)
-                                } else {
-                                    edge.crossing.remove(item.id)
-                                }
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
+                                edge.move(item.id, to: $0)
                             }
-                            .onDisappear { edge.crossing.remove(item.id) }
+                            .onDisappear { edge.move(item.id, to: nil) }
                             .zIndex(Self.depth(of: item, risen: risen))
                     }
                     if state == .ready || (state != .working && model.jobs.count <= 5) {
@@ -298,9 +343,9 @@ struct QueueRowsView: View {
             .overlay(alignment: .top) {
                 PinnedHeading(items: items, edge: edge, isWide: isWide, onSkipAll: model.skipAllBlocked)
             }
-            .onAppear {
-                if let place { scroller.scrollTo(place, anchor: .top) }
-            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
+            .onAppear { keep(place, in: height, with: scroller) }
+            .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
@@ -310,9 +355,15 @@ struct QueueRowsView: View {
         // from having to remember a `withAnimation`. Progress writes don't change the id
         // list, so a running batch doesn't re-trigger this.
         // Under Reduce Motion the other rows jump, and only once a removed row has faded.
-        .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
+        .animation(history.isHeld ? nil
+                                : reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
                                 : Theme.Motion.standard,
                    value: ids)
+    }
+
+    private func keep(_ place: QueueListItem.Place?, in height: CGFloat, with scroller: ScrollViewProxy) {
+        guard let place else { return }
+        scroller.scrollTo(place.id, anchor: UnitPoint(x: 0.5, y: place.anchor(in: height)))
     }
 
     /// Lines cross while they travel. Rows pass over the groups' names, and the rows that rise over
@@ -430,7 +481,8 @@ struct QueueRowsView: View {
         ) {
             AnyView(trailing(for: descriptor)
                 .id(descriptor.trailing.shape)
-                .transition(.swapping(reduceMotion: reduceMotion)))
+                // At once: the ×, the buttons and the name move into the old one's place.
+                .transition(.identity))
         }
         // A row that loses its capsule — a failed switch drops it to `.failed`, a re-run to
         // `.running` — takes its popover with it, so the binding above that clears this never
@@ -477,10 +529,6 @@ struct QueueRowsView: View {
         }
     }
 
-    /// Room for two sizes and the ×. A row that starts keeps it, or its name would run under the
-    /// sizes that are still fading out.
-    private static let startingWidth: CGFloat = 210
-
     /// The figures and mark at the row's end. Hidden from VoiceOver: the row's value says them.
     @ViewBuilder
     private func trailing(for descriptor: RowDescriptor) -> some View {
@@ -493,10 +541,8 @@ struct QueueRowsView: View {
                 }
             case .status(let text, let kind):
                 status(text, kind)
-                    .frame(minWidth: kind == .queued ? Self.startingWidth : nil, alignment: .trailing)
             case .working(let fraction, let secondsLeft):
                 status(secondsLeft.map { "\(DurationText.short($0)) left" }, .active(fraction))
-                    .frame(minWidth: Self.startingWidth, alignment: .trailing)
             case .problem:
                 StatusIndicator(kind: .problem)
             case .skipped, .question:
@@ -514,8 +560,7 @@ struct QueueRowsView: View {
             if let link { LinkButton(title: link.title, action: link.action) }
         }
         .id(descriptor.trailing.shape)
-        // Gone at once: the row's words move into their place.
-        .transition(.asymmetric(insertion: .swapping(reduceMotion: reduceMotion), removal: .identity)))
+        .transition(.identity))
     }
 
     // MARK: pure, testable derivation

@@ -213,9 +213,10 @@ struct QueueView: View {
                 onCancel: { model.cancel() },
                 qualityPresented: $qualityPresented, ocrPresented: $ocrPresented
             )
-            // The old header may be the taller one, and fades over the list that takes its room.
+            // Over the list, which may take its new place at once while the header is still moving.
+            .background(Theme.Colors.surface)
             .zIndex(1)
-            Divider()
+            Divider().zIndex(1)
             QueueRowsView(model: model, state: screenState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
@@ -323,20 +324,16 @@ struct QueueView: View {
     }
 }
 
-enum ScreenFade {
-    static let duration = 0.25
-}
-
 /// Shows `content`. When `turn` goes up, what was there stays on top, as it last looked, and fades
 /// away over the new content, which is complete from the first frame: nothing is ever blank.
 struct CrossFade<Content: View>: View {
     /// Only ever goes up: the older of two sides is the one on top.
     let turn: Int
-    var alignment = Alignment.topLeading
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ZStack(alignment: alignment) {
+        // The two sides may differ in height, and share their lower edge.
+        ZStack(alignment: .bottom) {
             content()
                 .background(Theme.Colors.surface)
                 .id(turn)
@@ -344,25 +341,8 @@ struct CrossFade<Content: View>: View {
                 // The same with Reduce Motion: nothing moves.
                 .transition(.asymmetric(
                     insertion: .identity,
-                    removal: .opacity.animation(.easeInOut(duration: ScreenFade.duration))))
+                    removal: .opacity.animation(.easeInOut(duration: 0.25))))
         }
-    }
-}
-
-/// Counts the changes of a value while a view is drawn, so the count changes in the same frame as
-/// what is drawn from it.
-@MainActor
-final class TurnCounter<Value: Equatable> {
-    private var last: Value?
-    private var turn = 0
-
-    /// Nil leaves the count as it is.
-    func turn(for value: Value?) -> Int {
-        if let value, value != last {
-            if last != nil { turn += 1 }
-            last = value
-        }
-        return turn
     }
 }
 

@@ -1192,39 +1192,49 @@ final class QueueViewStateTests: XCTestCase {
                        [.row(ids[1]), .row(ids[2]), .row(ids[0]), .row(ids[3])])
     }
 
-    /// Lines of 40 points, scrolled a half point at a time, so the edge also falls exactly between
-    /// two of them.
+    /// Half a point at a time past every edge. A lazy list drops a line as it leaves, so only those
+    /// still well in view are given.
     func testANameIsPinnedWhereverTheListIsScrolledTo() {
         let files = jobs("a", "b", "c")
         let items = QueueListItem.list(jobs: files, groups: [
             .init(kind: .needsLook, title: "1 needs a look", ids: [files[0].id]),
             .init(kind: .finished, title: "2 finished", ids: [files[1].id, files[2].id])])
+        // Tops: 0, 40, 102, 150, 212.
+        let heights: [CGFloat] = [38, 60, 46, 60, 60]
         func pinned(at offset: CGFloat) -> SettledList.Kind? {
-            let crossing = items.enumerated().filter { index, _ in
-                let top = CGFloat(index) * (40 + QueueListItem.spacing) - offset
-                return QueueListItem.crossesTop(minY: top, maxY: top + 40)
+            var tops: [QueueListItem.ID: CGFloat] = [:]
+            var top = -offset
+            for (item, height) in zip(items, heights) {
+                if top + height > 1 { tops[item.id] = top }
+                top += height + QueueListItem.spacing
             }
-            return QueueListItem.group(in: items, crossing: Set(crossing.map(\.element.id)))?.kind
+            return QueueListItem.group(in: items, before: QueueListItem.next(tops))?.kind
         }
 
         XCTAssertNil(pinned(at: 0), "at rest the name in the list shows")
-        let without = stride(from: 0.5, through: 200, by: 0.5).filter { pinned(at: $0) == nil }
-        XCTAssertEqual(without, [])
-        XCTAssertEqual(pinned(at: 60), .needsLook)
-        XCTAssertEqual(pinned(at: 100), .finished)
+        for offset in stride(from: 0.5, through: 200, by: 0.5) {
+            // The second name takes over once its own line has started to leave.
+            XCTAssertEqual(pinned(at: offset), offset <= 102 ? .needsLook : .finished, "\(offset) pt down")
+        }
+        XCTAssertNil(QueueListItem.group(in: QueueListItem.list(jobs: files, groups: nil),
+                                         before: .row(files[1].id)), "a run at work has no groups")
     }
 
-    func testThePinnedNameIsTheGroupPassingUnderTheTop() {
-        let files = jobs("a", "b")
-        let items = QueueListItem.list(jobs: files, groups: [
-            .init(kind: .needsLook, title: "1 needs a look", ids: [files[0].id]),
-            .init(kind: .finished, title: "1 finished", ids: [files[1].id])])
+    func testAScrolledListIsHeldAsARunStartsAndItsRowsStayInPlace() {
+        let a = QueueListItem.ID.row(UUID()), b = QueueListItem.ID.row(UUID())
+        let ready = QueueListItem.Shown(ids: [.heading(.needsLook), a, .heading(.ready), b], top: .needsLook)
+        let fewer = QueueListItem.Shown(ids: [.heading(.ready), b], top: .ready)
+        let working = QueueListItem.Shown(ids: [a, b], top: nil)
 
-        XCTAssertNil(QueueListItem.group(in: items, crossing: []), "at rest the name in the list shows")
-        XCTAssertEqual(QueueListItem.group(in: items, crossing: [.row(files[0].id)])?.kind, .needsLook)
-        XCTAssertEqual(QueueListItem.group(in: items, crossing: [.row(files[1].id)])?.kind, .finished)
-        XCTAssertNil(QueueListItem.group(in: QueueListItem.list(jobs: files, groups: nil),
-                                         crossing: [.row(files[0].id)]), "a run at work has no groups")
+        XCTAssertTrue(QueueListItem.holds(from: ready, to: working, isAtTop: false))
+        XCTAssertFalse(QueueListItem.holds(from: ready, to: working, isAtTop: true), "at the top the rows glide")
+        XCTAssertFalse(QueueListItem.holds(from: ready, to: fewer, isAtTop: false), "no run started or ended")
+
+        // The list grows upwards by 24, so a row 50 down is now 74 down: 74 of the 464 left over.
+        let place = QueueListItem.Place(id: b, minY: 50, height: 60, listHeight: 500)
+        XCTAssertEqual(place.anchor(in: 524), 74.0 / 464, accuracy: 0.0001)
+        XCTAssertEqual(QueueListItem.Place(id: b, minY: 5, height: 60, listHeight: 500).anchor(in: 476), 0,
+                       "never out of view")
     }
 
     /// Under Reduce Motion the whole list fades for a regrouping, and must not for one file.
