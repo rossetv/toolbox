@@ -257,8 +257,14 @@ final class SettledListTests: XCTestCase {
     func testAFileThatGotNoNewFileAndANoteIsNotCalledNothingToDo() {
         let list = SettledList(files: [row("faint", .note)])
 
-        XCTAssertEqual(list.headline, "This file couldn't be done")
+        XCTAssertEqual(list.headline, "Nothing new was made")
         XCTAssertEqual(list.mark, .note)
+
+        var searchable = row("a", .same)
+        searchable.alreadySearchable = true
+        XCTAssertEqual(SettledList(files: [searchable, row("faint", .note)]).headline, "Nothing new was made")
+        XCTAssertEqual(SettledList(files: [row("faint", .note), blocked("b", .locked)]).headline,
+                       "1 file needs a look")
     }
 
     // MARK: stopped part way

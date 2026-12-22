@@ -191,7 +191,10 @@ struct SettledList: Equatable {
 
         if made.isEmpty, missed > 0 || !fruitless.isEmpty {
             mark = rows.blocked.isEmpty ? .note : .blocked
-            headline = total == 1 ? "This file couldn't be done"
+            // A file with a note was worked on, and may hold text already: "couldn't be done"
+            // would not be true of it.
+            headline = !fruitless.isEmpty ? (look?.text ?? "Nothing new was made")
+                : total == 1 ? "This file couldn't be done"
                 : !rows.same.isEmpty ? (look?.text ?? "Finished")
                 : "None of the \(total) files could be done"
             line = total == 1 ? lines("Your original hasn't been changed")
