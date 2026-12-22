@@ -11,9 +11,9 @@ import Foundation
 /// exception to the no-network posture; see README "Good to know").
 ///
 /// On launch, fetches the latest GitHub release tag and compares it against the running
-/// version. If newer, the UI shows an update banner. The banner's button is user-initiated
-/// and performs a full self-update through `SelfUpdater` (spec §6.10) — download, checksum
-/// verification, mount, aside-swap, relaunch — mirroring `scripts/install.sh` step for step.
+/// version. If newer, the UI shows an update banner. Updating is the person's choice, in two
+/// steps through `SelfUpdater` (spec §6.10): one press downloads and checks the release, and a
+/// second, "Restart to update", swaps the app and relaunches.
 ///
 /// The trust anchor is HTTPS to GitHub and nothing else: the DMG is self-signed, so no code
 /// signature can be verified. Both URLs this type hands on — the release page and the DMG
