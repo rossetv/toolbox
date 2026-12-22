@@ -639,6 +639,24 @@ final class EstimatorTests: XCTestCase {
         try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
     }
 
+    @MainActor
+    func testTurningOnAlwaysRebuildingPricesTheScansAgain() async throws {
+        let model = try queue(engine: Self.photographsWin)
+        defer { model.jobs.forEach(model.remove) }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let size = Double(TestSupport.fileSize(input))
+        model.add([input])
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
+        }
+
+        model.rebuildWithoutAsking = true
+
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())
+        }
+    }
+
     // MARK: against the real engine
 
     func testPhotosOnUnevenPagesAreEstimatedCloseToTheRealResult() async throws {

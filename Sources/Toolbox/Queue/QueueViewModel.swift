@@ -99,6 +99,7 @@ final class QueueViewModel: ObservableObject {
         didSet {
             guard rebuildWithoutAsking != oldValue else { return }
             defaults.set(rebuildWithoutAsking, forKey: Self.rebuildWithoutAskingKey)
+            priceScansAgain()
         }
     }
     private static let rebuildWithoutAskingKey = "rebuildScansWithoutAsking"
@@ -2980,6 +2981,19 @@ final class QueueViewModel: ObservableObject {
             self.estimationTasks[job.id] = nil
             self.publishJobsSoon()
         }
+    }
+
+    /// A colour scan is priced at the version that would be delivered, which the rebuild preference
+    /// decides.
+    private func priceScansAgain() {
+        for job in queue.jobs where analyses[job.id]?.contentType == .scanColour
+            || analyses[job.id]?.isFinal != true {
+            if case .failed = job.state { continue }
+            // As for a row's rebuild setting: a finished row's old figures must not stay.
+            if case .done = job.state, !isRunning { analyses[job.id] = nil }
+            scheduleEstimate(for: job)
+        }
+        publishJobs()
     }
 
     private func isFarDownTheList(_ job: ToolJob) -> Bool {
