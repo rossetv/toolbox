@@ -15,8 +15,76 @@
 set -euo pipefail
 
 REPO="rossetv/toolbox"
+BUNDLE_ID="com.toolbox.app"
+QUIT_WAIT_SECONDS=60
+
+# Global, not local to main: the EXIT trap still needs them after main has returned.
+workdir="" target="" staged="" aside=""
 
 fail() { echo "error: $*" >&2; exit 1; }
+
+toolbox_is_running() {
+    [ "$(osascript -e "application id \"$BUNDLE_ID\" is running" 2>/dev/null)" = "true" ]
+}
+
+# Asks, never kills: Toolbox may have work in hand and want an answer first.
+quit_toolbox() {
+    toolbox_is_running || return 0
+    echo "Asking Toolbox to quit…"
+    # In the background: the request does not return while the app is showing a question.
+    osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 &
+    local deadline=$((SECONDS + QUIT_WAIT_SECONDS))
+    while toolbox_is_running; do
+        [ "$SECONDS" -lt "$deadline" ] ||
+            fail "Toolbox is still running, so nothing was changed. Quit it, then run the installer again."
+        sleep 1
+    done
+}
+
+# Copies beside the target first, so the installed app stays whole until the new one is ready.
+install_app() {
+    local source="$1" dest="$2"
+    target="$dest/Toolbox.app"
+    staged="$dest/.Toolbox-${workdir##*/}.staged.app"
+    aside="$dest/.Toolbox-${workdir##*/}.aside.app"
+
+    { ditto "$source" "$staged" && codesign --verify --deep --strict "$staged"; } ||
+        fail "could not copy Toolbox to ${dest}, so nothing was changed. Check the free space and try again."
+
+    # Builds are only notarised once the repo owner has added signing secrets (see
+    # .github/workflows/build.yml); until then Gatekeeper blocks the first launch, so strip
+    # quarantine only when the app isn't already Gatekeeper-accepted (i.e. isn't notarised).
+    if ! spctl -a -t exec "$staged" >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$staged"
+    fi
+
+    quit_toolbox
+
+    if [ -e "$target" ]; then
+        mv "$target" "$aside" || fail "could not move the old Toolbox aside, so nothing was changed."
+    fi
+    mv "$staged" "$target" || fail "could not put the new Toolbox in place."
+}
+
+# Runs on every way out, including an interrupt between the two renames of the swap.
+cleanup() {
+    if [ -n "$aside" ] && [ -e "$aside" ]; then
+        if [ -e "$target" ]; then
+            rm -rf "$aside" || echo "warning: could not delete the old version at $aside" >&2
+        elif mv "$aside" "$target"; then
+            echo "The version you had is still in place." >&2
+        else
+            echo "Your previous version is safe at $aside — move it to $target" >&2
+        fi
+    fi
+    if [ -n "$staged" ]; then
+        rm -rf "$staged" || true
+    fi
+    if [ -s "$workdir/mount" ]; then
+        hdiutil detach "$(cat "$workdir/mount")" -quiet 2>/dev/null || true
+    fi
+    rm -rf "$workdir"
+}
 
 main() {
     [ "$(uname -s)" = "Darwin" ] || fail "Toolbox is a macOS app."
@@ -40,11 +108,10 @@ main() {
     esac
     local sha_url="${dmg_url}.sha256"
 
-    local workdir mount=""
+    local mount=""
     workdir=$(mktemp -d)
-    # Expand workdir now; mount is re-read at trap time via the file.
-    # shellcheck disable=SC2064
-    trap '[ -s "$workdir/mount" ] && hdiutil detach "$(cat "$workdir/mount")" -quiet 2>/dev/null; rm -rf "$workdir"' EXIT
+    # The mount point is re-read at trap time via the file.
+    trap cleanup EXIT
 
     echo "Downloading $(basename "$dmg_url")…"
     "${curl_safe[@]}" -fL --progress-bar -o "$workdir/Toolbox.dmg" "$dmg_url"
@@ -68,15 +135,7 @@ main() {
     local dest="/Applications"
     [ -w "$dest" ] || { dest="$HOME/Applications"; mkdir -p "$dest"; }
     echo "Installing to ${dest}…"
-    rm -rf "${dest:?}/Toolbox.app"
-    ditto "$mount/Toolbox.app" "$dest/Toolbox.app"
-
-    # Builds are only notarised once the repo owner has added signing secrets (see
-    # .github/workflows/build.yml); until then Gatekeeper blocks the first launch, so strip
-    # quarantine only when the app isn't already Gatekeeper-accepted (i.e. isn't notarised).
-    if ! spctl -a -t exec "$dest/Toolbox.app" >/dev/null 2>&1; then
-        xattr -dr com.apple.quarantine "$dest/Toolbox.app"
-    fi
+    install_app "$mount/Toolbox.app" "$dest"
 
     # Best-effort: Spotlight can hold the volume busy for a moment; the EXIT trap retries,
     # and a still-mounted volume must not fail an install that has already succeeded.
