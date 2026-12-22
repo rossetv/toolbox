@@ -83,7 +83,9 @@ final class QuitGuard {
 final class CloseGuard: NSObject, NSWindowDelegate {
     private static var associationKey: UInt8 = 0
 
-    private weak var original: NSWindowDelegate?
+    // Strong: AppKit registers this guard for the notifications it forwards, so the target
+    // must not vanish while the window still posts them.
+    private let original: NSWindowDelegate?
     private let mayClose: @MainActor () -> Bool
 
     init(original: NSWindowDelegate?, mayClose: @escaping @MainActor () -> Bool) {

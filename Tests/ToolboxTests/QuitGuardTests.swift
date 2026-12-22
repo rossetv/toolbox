@@ -64,4 +64,31 @@ final class QuitGuardTests: XCTestCase {
         XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
         try await waitUntil(timeout: 2) { quit }
     }
+
+    private final class WindowDelegate: NSObject, NSWindowDelegate {
+        var resized: () -> Void = {}
+        func windowDidResize(_ notification: Notification) { resized() }
+    }
+
+    func testABusyCloseIsRefusedAndAnIdleOnePasses() {
+        var busy = true
+        let guardian = CloseGuard(original: nil) { !busy }
+        let window = NSWindow()
+
+        XCTAssertFalse(guardian.windowShouldClose(window))
+        busy = false
+        XCTAssertTrue(guardian.windowShouldClose(window))
+    }
+
+    func testOtherDelegateCallsStillArriveAfterTheirOwnerLetsGo() {
+        var resized = false
+        var original: WindowDelegate? = WindowDelegate()
+        original?.resized = { resized = true }
+        let guardian: NSWindowDelegate = CloseGuard(original: original) { true }
+        original = nil
+
+        guardian.windowDidResize?(Notification(name: NSWindow.didResizeNotification))
+
+        XCTAssertTrue(resized)
+    }
 }
