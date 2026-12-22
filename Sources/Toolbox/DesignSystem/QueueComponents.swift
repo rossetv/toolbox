@@ -131,6 +131,7 @@ struct StatusIndicator: View {
     var size: CGFloat = 18
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.statusCheckPops) private var pops
     @State private var hasAppeared = false
     @State private var isBreathing = false
 
@@ -168,10 +169,10 @@ struct StatusIndicator: View {
                 .font(.system(size: size * 0.42, weight: .bold))
                 .foregroundStyle(.white)
         }
-        .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
-        .opacity(hasAppeared || reduceMotion ? 1 : 0)
+        .scaleEffect(hasAppeared || reduceMotion || !pops ? 1 : 0.4)
+        .opacity(hasAppeared || reduceMotion || !pops ? 1 : 0)
         .onAppear {
-            guard !reduceMotion else { hasAppeared = true; return }
+            guard !reduceMotion, pops else { hasAppeared = true; return }
             // DESIGN.md §8: "row checks delay 0.25s after the header check" — every production
             // caller of `.finished` is a per-row check (`QueueRowsView`), never the screen 06/10
             // header disc (`QueueHeaderView.headlineGlyph` pops on its own, undelayed).
@@ -213,6 +214,18 @@ struct StatusIndicator: View {
                 .font(.system(size: size * 0.4, weight: .semibold))
                 .foregroundStyle(color)
         }
+    }
+}
+
+/// False while a row is still being built, so a check that is already there does not pop.
+private struct StatusCheckPopsKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    fileprivate var statusCheckPops: Bool {
+        get { self[StatusCheckPopsKey.self] }
+        set { self[StatusCheckPopsKey.self] = newValue }
     }
 }
 
@@ -596,6 +609,7 @@ struct QueueRow<Trailing: View>: View {
     @State private var isHovering = false
     @State private var isHoveringGear = false
     @State private var isHoveringRemove = false
+    @State private var isOnScreen = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -635,7 +649,7 @@ struct QueueRow<Trailing: View>: View {
                 .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
                 .modifier(OptionalPopover(isPresented: versionsPopoverPresented, content: versionsPopoverContent))
             }
-            trailing()
+            trailing().environment(\.statusCheckPops, isOnScreen)
             // Always drawn, never hover-revealed: it sits at the row's trailing END, so revealing
             // it on hover pushed the whole size column left and let it snap back on exit
             // (DESIGN.md §9 03). It rests quiet and animates under the pointer instead.
@@ -661,6 +675,8 @@ struct QueueRow<Trailing: View>: View {
         .focusable(onOpen != nil)
         .focused($isFocused)
         .continuousHover($isHovering)
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
         // The hover fill fades in (handoff `transition:background .15s`); the gear it also
         // reveals rides the same change, so both are keyed off one animation.
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
