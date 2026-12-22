@@ -1842,6 +1842,34 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(recorded.problem)
     }
 
+    func testFilesStillWaitingToBeReadAtACancelWereNotStarted() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        model.compressOn = false
+        let files = try copies(of: env.input, count: 4)
+        model.add(Array(files[0..<2]))
+        try await waitUntil(timeout: 10) { model.jobs.count == 2 }
+        ocr.hold(allBut: files[0])
+        model.compress()
+        // One read and one being read, whichever order they started in.
+        try await waitUntil(timeout: 20) { ocr.heldCount == 1 && model.runFinishedCount == 1 }
+        model.add(Array(files[2...]))
+        // Of the two that join, one takes the free slot and one waits for a slot.
+        try await waitUntil(timeout: 20) {
+            ocr.heldCount == 2
+                && model.jobs.contains { model.legLabel(for: $0.id) == "Waiting to read" }
+        }
+        model.cancel()
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.successCount, 1)
+        XCTAssertEqual(recorded.failureNote, "cancelled, one not started")
+    }
+
     func testASkippedFileDroppedAgainDuringARunIsProcessedByIt() async throws {
         let env = try HeavyEnv()
         let model = env.model

@@ -1917,6 +1917,13 @@ final class QueueViewModel: ObservableObject {
         // `OCRViewModel` pinned, inherited here with its rationale).
         await acquireOCRSlot(for: job.id, start: ocrStart, width: ocrWidth)
         defer { releaseOCRSlot(for: job.id) }
+        // Cancelled while waiting, with nothing delivered: the file was never started.
+        if Task.isCancelled, ocrDelivers {
+            rowStartTimes[job.id] = nil
+            releaseDelivery(for: job.id)
+            releaseAlternate(for: job.id)
+            throw CancellationError()
+        }
 
         // `delivers: true` means this leg is the ONLY thing the row will ship: a recognise or
         // append failure here must fail the whole job and give back both reserved names, exactly
