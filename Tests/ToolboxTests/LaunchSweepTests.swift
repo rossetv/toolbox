@@ -37,8 +37,43 @@ final class LaunchSweepTests: XCTestCase {
     }
 
     private func sweep(launchedAt launch: Date = Date(timeIntervalSinceNow: 60),
-                       running: () -> [(pid: pid_t, bundleID: String?)] = { [] }) {
-        LaunchSweep.sweep(temporary, launchedAt: launch, me: 1, running: running)
+                       running: () -> [(pid: pid_t, bundleID: String?)] = { [] },
+                       hdiutil: (([String]) -> Data?)? = nil) {
+        LaunchSweep.sweep(temporary, launchedAt: launch, me: 1, running: running,
+                          hdiutil: hdiutil ?? FakeImages([]).run)
+    }
+
+    /// Stands in for `hdiutil`: lists the given images and records what it is asked to detach.
+    private final class FakeImages {
+        var detached: [String] = []
+        var detachSucceeds = true
+        private let images: [(path: String, device: String)]
+
+        init(_ images: [(path: String, device: String)]) { self.images = images }
+
+        func run(_ arguments: [String]) -> Data? {
+            if arguments.first == "detach" {
+                detached.append(arguments[1])
+                return detachSucceeds ? Data() : nil
+            }
+            let list = images.map { image in
+                ["image-path": image.path,
+                 "system-entities": [["dev-entry": image.device + "s1"], ["dev-entry": image.device]]]
+                    as [String: Any]
+            }
+            return try? PropertyListSerialization.data(fromPropertyList: ["images": list],
+                                                       format: .xml, options: 0)
+        }
+    }
+
+    /// An update folder holding a disk image, and that image's path as `hdiutil` reports it: with
+    /// every link resolved.
+    private func makeUpdate() throws -> (folder: String, image: String) {
+        let folder = "Toolbox-update-\(UUID().uuidString)"
+        try make([folder])
+        let image = temporary.appendingPathComponent("\(folder)/Toolbox.dmg")
+        try Data().write(to: image)
+        return (folder, image.canonicalPath)
     }
 
     func testOnlyToolboxsOwnLeftoversAreRemoved() throws {
@@ -104,5 +139,61 @@ final class LaunchSweepTests: XCTestCase {
         }
 
         XCTAssertEqual(names.filter(exists).count, 1)
+    }
+
+    func testOurMountedUpdateImageIsDetachedAndAStrangersIsNot() throws {
+        let update = try makeUpdate()
+        try make(["Toolbox-update-notes"])
+        let lookalike = temporary.appendingPathComponent("Toolbox-update-notes/Toolbox.dmg")
+        try Data().write(to: lookalike)
+        let images = FakeImages([(update.image, "/dev/disk4"), ("/Users/Shared/Toolbox.dmg", "/dev/disk5"),
+                                 (lookalike.canonicalPath, "/dev/disk6")])
+
+        sweep(hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, ["/dev/disk4"])
+        XCTAssertFalse(exists(update.folder))
+    }
+
+    func testNoImageIsDetachedWhileAnotherCopyRuns() throws {
+        let update = try makeUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        sweep(running: { [app(2, "com.toolbox.app")] }, hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, [])
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testAnImageMountedSinceTheLaunchIsLeft() throws {
+        let update = try makeUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        sweep(launchedAt: Date(timeIntervalSinceNow: -60), hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, [])
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testAFolderWhoseImageWillNotDetachIsKept() throws {
+        let update = try makeUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+        images.detachSucceeds = false
+
+        sweep(hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, ["/dev/disk4"])
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testUpdateFoldersAreKeptWhenTheMountedImagesCannotBeListed() throws {
+        let update = try makeUpdate()
+        let other = "toolbox-gs-\(UUID().uuidString)"
+        try make([other])
+
+        sweep(hdiutil: { _ in nil })
+
+        XCTAssertTrue(exists(update.folder))
+        XCTAssertFalse(exists(other))
     }
 }
