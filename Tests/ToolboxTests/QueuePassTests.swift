@@ -1705,6 +1705,111 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.pendingConsents, [id], "the question is still there to answer")
     }
 
+    // MARK: names in use
+
+    /// Writes what it was asked to compress into both files, so a mix-up shows in the content. The
+    /// second file is best-effort, as in the real engine.
+    private struct ContentEngine: Compressing {
+        func compress(_ input: URL, preset: CompressPreset, to output: URL, alternateOutput: URL?,
+                      rebuildScan: Bool?, mrcReport: ((MRCDocumentReport) -> Void)?,
+                      progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+            let document = input.deletingLastPathComponent().lastPathComponent
+            let plain = Data("\(document) plain".utf8), rebuilt = Data("\(document) rebuilt".utf8)
+            try plain.write(to: output, options: .withoutOverwriting)
+            if let alternateOutput {
+                try? rebuilt.write(to: alternateOutput, options: .withoutOverwriting)
+            }
+            return RowOutcome(originalBytes: 9_000, finalBytes: plain.count,
+                              compress: .compressed(before: 9_000, after: plain.count),
+                              shippedVariant: .plain,
+                              runnerUp: RetainedVariant(kind: .mrc, bytes: rebuilt.count,
+                                                        searchable: false))
+        }
+    }
+
+    /// `first/scan.pdf` and `second/scan.pdf`.
+    private func sameNamedFiles() throws -> [URL] {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("same-name-\(UUID().uuidString)", isDirectory: true)
+        let source = try Fixtures.imagePDF()
+        return try ["first", "second"].map { name in
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("scan.pdf")
+            try FileManager.default.copyItem(at: source, to: file)
+            return file
+        }
+    }
+
+    func testASameNamedFileAddedDuringAQualityChangeNeverMixesTheTwoDocuments() async throws {
+        let files = try sameNamedFiles()
+        let root = files[0].deletingLastPathComponent().deletingLastPathComponent()
+        let output = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let model = QueueViewModel(
+            engine: ContentEngine(),
+            store: RunnerUpStore(rootOverride: root.appendingPathComponent("cache")),
+            history: HistoryStore(directory: root.appendingPathComponent("history")))
+        model.outputFolder = output
+        model.add([files[0]])
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        model.preset = .smallestSize
+        model.compress()
+        model.add([files[1]])
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        func delivered() throws -> [String] {
+            try model.jobs.map { job in
+                let url = try XCTUnwrap(model.versions(for: job)?.shipped?.url)
+                return String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            }
+        }
+        XCTAssertEqual(try delivered(), ["first plain", "second plain"])
+        for job in model.jobs { await model.useVersion(.runnerUp, for: job) }
+        XCTAssertEqual(try delivered(), ["first rebuilt", "second rebuilt"])
+    }
+
+    func testACancelledQualityChangeGivesItsNamesBack() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let files = try sameNamedFiles()
+        _ = try await env.addRow(files[0])
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let added = try await env.addRow(files[1])
+
+        XCTAssertEqual(model.reservedAlternate(for: added)?.lastPathComponent,
+                       "scan-runner-up-1.pdf", "the first free name after the finished row's own")
+    }
+
+    func testASecondVersionThatWasNeverWrittenIsNotOffered() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in
+            .init(outcome: Self.gsWonPair().outcome,
+                  shippedBytes: HeavyEnv.normalBytes, runnerUpBytes: nil)
+        }
+        let model = env.model
+        let id = try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let row = try XCTUnwrap(model.versions(for: try job(model, id)))
+        XCTAssertNotNil(row.shipped)
+        XCTAssertNil(row.runnerUp)
+        XCTAssertTrue(model.pendingConsents.isEmpty)
+    }
+
     // MARK: recent-batches history (spec §6.9, F6)
 
     /// A plain single-row batch records one history entry with the batch's own facts.

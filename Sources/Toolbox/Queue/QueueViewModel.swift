@@ -173,6 +173,9 @@ final class QueueViewModel: ObservableObject {
         var alternate: URL?
     }
     private var reservations: [ToolJob.ID: Reservation] = [:]
+    /// Names that work in flight will write to and that no row's record shows yet. A file can be
+    /// added at any moment, so a name held only by the work itself would be given out twice.
+    private var heldNames: Set<String> = []
 
     /// The batch settings a run locks at its start (spec §6.5). Non-nil for exactly the duration
     /// of a run: every one of that run's jobs — the ones added while it is live included — reads
@@ -1061,14 +1064,15 @@ final class QueueViewModel: ObservableObject {
 
     /// Every filename the queue currently owns, as reservation keys.
     ///
-    /// Two sources, both load-bearing: the live ledger, and every version a row still holds. The
-    /// second is R11's rule — a recompress commit makes the shipped file transiently absent, and
-    /// `promote`'s cache-slot step is best-effort, so a row's files can be missing from disk while
-    /// the row still owns their paths. The `.originalReference` card is deliberately EXCLUDED: it
-    /// names the user's own input file, which no output ever lands on, and seeding it would push
-    /// unrelated allocations onto a suffixed name for nothing.
+    /// Three sources, all load-bearing: the names held for work in flight, the live ledger, and
+    /// every version a row still holds. The last is R11's rule — a recompress commit makes the
+    /// shipped file transiently absent, and `promote`'s cache-slot step is best-effort, so a row's
+    /// files can be missing from disk while the row still owns their paths. The
+    /// `.originalReference` card is deliberately EXCLUDED: it names the user's own input file,
+    /// which no output ever lands on, and seeding it would push unrelated allocations onto a
+    /// suffixed name for nothing.
     private func reservedKeys(excluding ids: Set<ToolJob.ID> = []) -> Set<String> {
-        var keys: Set<String> = []
+        var keys = heldNames
         for (rowID, reservation) in reservations where !ids.contains(rowID) {
             if let delivered = reservation.delivered {
                 keys.insert(FileNaming.reservationKey(for: delivered))
@@ -1427,7 +1431,8 @@ final class QueueViewModel: ObservableObject {
         // (or `runnerUp`) file can be transiently OR permanently absent while its row still owns
         // that path. Either way an allocation here must be kept off it by the reservation, never
         // by the file happening to exist now.
-        var reserved = reservedKeys()
+        let owned = reservedKeys()
+        var reserved = owned
         // Only the rows this batch will actually run: `ToolQueue.execute` picks up `.queued` jobs
         // only, so recording a preset against a finished row from an earlier batch would
         // misattribute it — and a later R10 re-run would rewrite that row's delivered file under a
@@ -1456,6 +1461,7 @@ final class QueueViewModel: ObservableObject {
                 parked: versionStore.reservePreviousURL(for: job.url, reserving: &reserved),
                 runnerUp: store.reserveURL(for: job.url, reserving: &reserved))
         }
+        heldNames = reserved.subtracting(owned)
         let queuedIDs = runnableIDs
         let unread = unreadJobs.map(\.id)
         // The batch's runner-up names, snapshotted from the ledger for a cancel's discard sweep.
@@ -1522,6 +1528,7 @@ final class QueueViewModel: ObservableObject {
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
             recordBatchHistory()
+            heldNames = []
             lockedRun = nil
             runIDs = []
             runQueuedIDs = []
@@ -1543,6 +1550,15 @@ final class QueueViewModel: ObservableObject {
         runCancelled = true
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
+    }
+
+    /// The engine writes the second version best-effort and describes it even when that copy
+    /// failed. A version with no file behind it is not offered.
+    private func droppingUnwrittenRunnerUp(_ outcome: RowOutcome, at url: URL?) -> RowOutcome {
+        if let url, FileManager.default.fileExists(atPath: url.path) { return outcome }
+        var outcome = outcome
+        outcome.runnerUp = nil
+        return outcome
     }
 
     // MARK: the single pass (spec §6.2/§6.4/§6.5/§6.8)
@@ -1610,7 +1626,8 @@ final class QueueViewModel: ObservableObject {
                                                         mrcReport: { mrcReport = $0 }) { raw in
                     report(min(1, max(0, raw)) * compressWeight)
                 }
-                state = PassState(outcome: outcome, mrcReport: mrcReport)
+                state = PassState(outcome: droppingUnwrittenRunnerUp(outcome, at: alternate),
+                                  mrcReport: mrcReport)
                 // Recorded on this, the SUCCESS path, only: a leg that threw (the rescue below)
                 // completed nothing, and `measuredPageRate` must never be fed a partial measurement
                 // as though it were a genuine one.
@@ -1623,7 +1640,7 @@ final class QueueViewModel: ObservableObject {
                     versionStore.noteDelivered(output)
                     // Attached whenever the DESCRIPTOR says a second variant was retained, never
                     // keyed on which one won the gate (spec §5's R7 reversal).
-                    if outcome.runnerUp != nil { state.runnerUpFile = alternate }
+                    if state.outcome.runnerUp != nil { state.runnerUpFile = alternate }
                 }
             } catch let error as CompressError {
                 switch error {
@@ -2124,6 +2141,7 @@ final class QueueViewModel: ObservableObject {
             // in that window arrives here as a successful outcome — committing it would overwrite
             // the file the user already has, which is exactly what R9 forbids.
             try Task.checkCancellation()
+            outcome = droppingUnwrittenRunnerUp(outcome, at: plan.runnerUp)
             // The layer goes back onto what this run just regenerated (spec §6.4). A no-gain (or
             // skipped) verdict wrote no artefact, so there is nothing to append to and nothing to
             // commit — `commit`'s own arms take those.
@@ -2747,6 +2765,9 @@ final class QueueViewModel: ObservableObject {
         let parked = slot == .runnerUp
             ? store.reserveURL(for: job.url, reserving: &reserved)
             : versionStore.reservePreviousURL(for: job.url, reserving: &reserved)
+        let parkedName = FileNaming.reservationKey(for: parked)
+        heldNames.insert(parkedName)
+        defer { heldNames.remove(parkedName) }
         do {
             try await store.promote(fresh: temp, to: shipped.url, parking: parked)
         } catch let stranded as RunnerUpStore.SwitchError {
@@ -3050,6 +3071,7 @@ final class QueueViewModel: ObservableObject {
             // in — the row keeps offering a switch the user can retry.
             return
         }
+        outcome = droppingUnwrittenRunnerUp(outcome, at: runnerUp)
         // The re-run has to reproduce a PAIR — a second version is the entire reason it ran. A
         // no-gain verdict, or a regeneration that retained nothing, leaves nothing to switch to,
         // and the slot must stop advertising the file deleted above. That the pair came back at
