@@ -96,6 +96,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private nonisolated static let savedCopyKey = "updateSavedCopyPath"
 
     @Published private(set) var phase: Phase = .idle
+    /// The release the current phase is about, which a later check may have moved past.
+    @Published private(set) var version: String?
 
     private let isBusy: () -> Bool
     private let sessionConfiguration: URLSessionConfiguration
@@ -175,6 +177,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         case .idle, .blockedByRun, .downloading, .verifying, .degradedToReleasePage, .failed: break
         }
 
+        version = release.version
         // Before any temp directory or request: a swap mid-batch would pull the bundled gs out
         // from under the running jobs.
         guard !isBusy() else { phase = .blockedByRun; return }

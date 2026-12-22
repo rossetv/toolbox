@@ -75,6 +75,11 @@ struct UpdateBannerView: View {
         case none
     }
 
+    /// An update already begun keeps its own version, whatever has been released since.
+    static func shownVersion(phase: SelfUpdater.Phase, working: String?, latest: String) -> String {
+        phase == .idle ? latest : working ?? latest
+    }
+
     static func isHidden(_ version: String, dismissed: String, hiddenForNow: String?) -> Bool {
         version == dismissed || version == hiddenForNow
     }
@@ -135,7 +140,9 @@ struct UpdateBannerView: View {
     }
 
     private var content: Content {
-        Self.content(for: updater.phase, version: release.version, isBusy: isBusy,
+        let version = Self.shownVersion(phase: updater.phase, working: updater.version,
+                                        latest: release.version)
+        return Self.content(for: updater.phase, version: version, isBusy: isBusy,
                      hasList: hasList, isCancelling: isCancelling)
     }
 

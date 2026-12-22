@@ -15,8 +15,8 @@ import Foundation
 /// steps through `SelfUpdater` (spec §6.10): one press downloads and checks the release, and a
 /// second, "Restart to update", swaps the app and relaunches.
 ///
-/// The trust anchor is HTTPS to GitHub and nothing else: the DMG is self-signed, so no code
-/// signature can be verified. Both URLs this type hands on — the release page and the DMG
+/// The trust anchor is HTTPS to GitHub and nothing else. The app is self-signed: verifying its
+/// signature proves the copy is whole, not who made it. Both URLs this type hands on — the release page and the DMG
 /// asset — are therefore pinned to `https` + `github.com` exactly, here, at the one place a
 /// hostile API response could redirect the user or the downloader. (`pinnedDMGURL` carries a
 /// DEBUG-only, env-gated loopback carve-out for spec §11's empirical relaunch verification —

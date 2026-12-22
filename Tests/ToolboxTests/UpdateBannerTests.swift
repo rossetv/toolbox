@@ -49,6 +49,13 @@ final class UpdateBannerTests: XCTestCase {
                        "Version 2.0 wasn't installed")
     }
 
+    func testAnUpdateUnderWayKeepsItsOwnVersion() {
+        XCTAssertEqual(Banner.shownVersion(phase: .installing, working: "2.0", latest: "3.0"), "2.0")
+        XCTAssertEqual(Banner.shownVersion(phase: .failed(message: "m", canRetry: true),
+                                           working: "2.0", latest: "3.0"), "2.0")
+        XCTAssertEqual(Banner.shownVersion(phase: .idle, working: "2.0", latest: "3.0"), "3.0")
+    }
+
     func testBusyDisablesUpdatingAndSaysWhy() {
         let idle = content(.idle, isBusy: true)
         XCTAssertFalse(idle.isButtonEnabled)

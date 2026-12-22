@@ -342,6 +342,7 @@ final class SelfUpdaterTests: XCTestCase {
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
         XCTAssertEqual(updater.phase, .readyToRestart)
+        XCTAssertEqual(updater.version, Self.newVersion)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion,
                        "nothing is swapped until the second, explicit action")
         XCTAssertTrue(relaunches.recorded.isEmpty)
