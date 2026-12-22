@@ -38,6 +38,31 @@ final class OpenedFilesTests: XCTestCase {
         XCTAssertEqual(added, [[file]])
     }
 
+    /// Left to SwiftUI, this event closes the only window, and with it the app.
+    func testAnOpenEventInTheRunningAppKeepsTheWindowAndDeliversTheFiles() throws {
+        OpenedFiles.shared.connect { self.added.append($0) }
+        addTeardownBlock { @MainActor in OpenedFiles.shared.connect { _ in } }
+        let shown = NSApp.windows.filter(\.isVisible)
+        let other = URL(fileURLWithPath: "/tmp/b.pdf")
+        let files = NSAppleEventDescriptor.list()
+        files.insert(NSAppleEventDescriptor(fileURL: file), at: 0)
+        files.insert(NSAppleEventDescriptor(fileURL: other), at: 0)
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenDocuments),
+            targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(files, forKeyword: keyDirectObject)
+        var reply = AppleEvent()
+
+        let status = NSAppleEventManager.shared().dispatchRawAppleEvent(
+            try XCTUnwrap(event.aeDesc), withRawReply: &reply,
+            handlerRefCon: UnsafeMutableRawPointer(bitPattern: 1)!)
+
+        XCTAssertEqual(OSStatus(status), noErr)
+        XCTAssertEqual(added.map { $0.map(\.path) }, [[file.path, other.path]])
+        XCTAssertEqual(NSApp.windows.filter(\.isVisible), shown)
+    }
+
     func testFilesOpenedUnderASheetWaitForItToClose() {
         let files = makeFiles()
         files.connect { self.added.append($0) }

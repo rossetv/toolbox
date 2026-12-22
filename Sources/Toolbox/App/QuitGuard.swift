@@ -149,11 +149,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSApp.windows.forEach(CloseGuard.install)
+        takeOverOpenEvents()
         LaunchSweep.run()
     }
 
+    /// The files the app was launched with. Later ones come to `openFiles`.
     func application(_ application: NSApplication, open urls: [URL]) {
         OpenedFiles.shared.open(urls)
+    }
+
+    /// SwiftUI answers an open event in a running app by closing its one `Window`, which quits the
+    /// app. So from launch on, the event never reaches SwiftUI.
+    private func takeOverOpenEvents() {
+        NSAppleEventManager.shared().setEventHandler(
+            self, andSelector: #selector(openFiles(_:reply:)),
+            forEventClass: AEEventClass(kCoreEventClass), andEventID: AEEventID(kAEOpenDocuments))
+    }
+
+    @MainActor @objc private func openFiles(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
+        guard let files = event.paramDescriptor(forKeyword: keyDirectObject)?
+            .coerce(toDescriptorType: typeAEList) else { return }
+        // Apple event lists count from one.
+        OpenedFiles.shared.open((0..<files.numberOfItems).compactMap { files.atIndex($0 + 1)?.fileURLValue })
+        WindowSetup.bringBack()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

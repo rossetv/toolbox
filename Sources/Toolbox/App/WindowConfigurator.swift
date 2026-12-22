@@ -87,6 +87,12 @@ enum WindowSetup {
         }
     }
 
+    /// Shows a hidden or minimised window again. Leaves alone which app is in front.
+    static func bringBack() {
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
+        for window in NSApp.windows where window.isMiniaturized { window.deminiaturize(nil) }
+    }
+
     static func applyMinimumSize(_ minSize: NSSize) {
         installArmingObserver()
         DispatchQueue.main.async {
