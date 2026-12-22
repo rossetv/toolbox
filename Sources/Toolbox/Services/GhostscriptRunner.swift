@@ -38,10 +38,26 @@ protocol GhostscriptRunning {
              readPaths: [URL],
              writePaths: [URL],
              onProgress: ((Int) -> Void)?) async throws -> ProcessResult
+    /// The same with `script` on gs's standard input, which `arguments` must name as `-`. This is the
+    /// only way to give gs a password: the arguments and the environment of a process are there for
+    /// others to read.
+    ///
+    /// gs repeats passwords when it fails, whole, cut short or escaped. So nothing it says is returned
+    /// but `GhostscriptRunner.cutShortMessage`, and of that only whether it said it.
+    func run(arguments: [String],
+             script: Data,
+             readPaths: [URL],
+             writePaths: [URL],
+             onProgress: ((Int) -> Void)?) async throws -> ProcessResult
 }
 
 extension GhostscriptRunning {
     func allowing(pages: Int) -> any GhostscriptRunning { self }
+
+    func run(arguments: [String], script: Data, readPaths: [URL], writePaths: [URL],
+             onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+        throw GhostscriptError.launchFailed("This runner takes no script.")
+    }
 }
 
 /// Shared, lock-guarded handle on the launched gs child.
@@ -143,6 +159,31 @@ struct GhostscriptRunner {
              readPaths: [URL],
              writePaths: [URL],
              onProgress: ((Int) -> Void)? = nil) async throws -> ProcessResult {
+        try await run(arguments: arguments, input: nil, readPaths: readPaths, writePaths: writePaths,
+                      onProgress: onProgress)
+    }
+
+    func run(arguments: [String],
+             script: Data,
+             readPaths: [URL],
+             writePaths: [URL],
+             onProgress: ((Int) -> Void)? = nil) async throws -> ProcessResult {
+        // `-dSAFER` only lets a script open what is named here.
+        let result = try await run(arguments: readPaths.map { "--permit-file-read=\($0.path)" } + arguments,
+                                   input: script, readPaths: readPaths, writePaths: writePaths,
+                                   onProgress: onProgress)
+        return ProcessResult(exitCode: result.exitCode, stdout: "",
+                             stderr: result.stderr.contains(Self.cutShortMessage) ? Self.cutShortMessage : "")
+    }
+
+    /// What gs says when it could not finish writing its output.
+    static let cutShortMessage = "on closing pdfwrite device"
+
+    private func run(arguments: [String],
+                     input: Data?,
+                     readPaths: [URL],
+                     writePaths: [URL],
+                     onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
         let control = RunControl()
         let qos = EngineWork.qos
         return try await withTaskCancellationHandler {
@@ -150,7 +191,7 @@ struct GhostscriptRunner {
             return try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: qos).async {
                     do {
-                        let result = try self.runBlocking(arguments: arguments, readPaths: readPaths,
+                        let result = try self.runBlocking(arguments: arguments, input: input, readPaths: readPaths,
                                                           writePaths: writePaths, onProgress: onProgress,
                                                           qos: qos, control: control)
                         continuation.resume(returning: result)
@@ -267,7 +308,26 @@ struct GhostscriptRunner {
         return process
     }
 
+    /// A pipe that already holds all of `input`, with its writing end closed.
+    ///
+    /// Filled before gs starts, while this process holds the reading end: however early gs ends, it
+    /// can neither leave the writer waiting nor kill the app with SIGPIPE.
+    private static func pipe(holding input: Data) throws -> Pipe {
+        let pipe = Pipe()
+        let writer = pipe.fileHandleForWriting
+        defer { try? writer.close() }
+        // More than the pipe has room for is refused, not waited for.
+        _ = fcntl(writer.fileDescriptor, F_SETFL, O_NONBLOCK)
+        let written = input.withUnsafeBytes { write(writer.fileDescriptor, $0.baseAddress, $0.count) }
+        guard written == input.count else {
+            try? pipe.fileHandleForReading.close()
+            throw GhostscriptError.launchFailed("Its script could not be passed on.")
+        }
+        return pipe
+    }
+
     private func runBlocking(arguments: [String],
+                             input: Data?,
                              readPaths: [URL],
                              writePaths: [URL],
                              onProgress: ((Int) -> Void)?,
@@ -293,16 +353,19 @@ struct GhostscriptRunner {
         let process = makeProcess(profile: profile, arguments: arguments,
                                   scratchDir: scratchDir, qos: qos)
 
+        let inPipe = try input.map(Self.pipe(holding:))
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
+        if let inPipe { process.standardInput = inPipe }
 
         // Closed here, not left to deallocation: anything still holding the process or a pipe would
         // keep the descriptors open long after the run.
         defer {
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
+            try? inPipe?.fileHandleForReading.close()
         }
 
         do {

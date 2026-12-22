@@ -121,6 +121,51 @@ final class GhostscriptRunnerTests: XCTestCase {
         XCTAssertLessThan(openPipes() - before, 6)
     }
 
+    func testAScriptIsReadButNothingItMakesGhostscriptSayIsReturned() async throws {
+        var pages: [Int] = []
+        let result = try await GhostscriptRunner().run(
+            arguments: ["-dNODISPLAY", "-f", "-"],
+            script: Data("(Page 1) = flush (madeup-secret) = (madeup-secret) nosuchoperator\n".utf8),
+            readPaths: [], writePaths: [], onProgress: { pages.append($0) })
+        XCTAssertEqual(pages, [1])
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertEqual(result.stdout + result.stderr, "")
+    }
+
+    func testAFullDiskIsStillToldFromTheOutputOfAScript() async throws {
+        let result = try await GhostscriptRunner().run(
+            arguments: ["-dNODISPLAY", "-f", "-"],
+            script: Data("(madeup-secret \(GhostscriptRunner.cutShortMessage)) print flush (%stderr) (w) file dup ".utf8)
+                + Data("(madeup-secret \(GhostscriptRunner.cutShortMessage)) writestring flushfile quit\n".utf8),
+            readPaths: [], writePaths: [])
+        XCTAssertEqual(result.stderr, GhostscriptRunner.cutShortMessage)
+    }
+
+    /// Neither may a script stop the app, which would wait for ever or end with SIGPIPE.
+    func testAScriptThatIsNotReadIsDroppedWithItsPipe() async throws {
+        let runner = try GhostscriptRunner()
+        let before = openPipes()
+
+        for _ in 0..<10 {
+            let unread = try await runner.run(arguments: ["-dNODISPLAY", "-c", "quit"],
+                                              script: Data(repeating: 0x20, count: 4096), readPaths: [], writePaths: [])
+            XCTAssertEqual(unread.exitCode, 0)
+            let failed = try await runner.run(arguments: ["-sDEVICE=nosuchdevice"],
+                                              script: Data(repeating: 0x20, count: 4096), readPaths: [], writePaths: [])
+            XCTAssertNotEqual(failed.exitCode, 0)
+
+            for (argument, script) in [(String(repeating: "x", count: 2_000_000), 1), ("-", 2_000_000)] {
+                do {
+                    _ = try await runner.run(arguments: [argument], script: Data(repeating: 0x20, count: script),
+                                             readPaths: [], writePaths: [])
+                    XCTFail("expected the launch to fail")
+                } catch GhostscriptError.launchFailed {}
+            }
+        }
+
+        XCTAssertLessThan(openPipes() - before, 5)
+    }
+
     func testTheChildIsGivenThePriorityOfTheRun() throws {
         let runner = try GhostscriptRunner()
         func priority(_ qos: DispatchQoS.QoSClass) -> QualityOfService {
