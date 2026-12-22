@@ -95,13 +95,16 @@ extension QueueViewModel {
         if version.isFromAnotherOriginal(than: original) { return .originalChanged }
         // A copy of the original is taken again from either slot.
         if version.variant == .original { return .remake }
-        if key == .runnerUp {
-            // The file's own setting can have ruled the rebuild out since.
-            let isRuledOut = version.variant == .mrc && overrides[job.id]?.rebuildScan == false
-            return isRuledOut ? .lost(remakeAt: nil) : .remake
-        }
+        let isRuledOut = isRebuildRuledOut(for: version, of: job.id)
+        if key == .runnerUp { return isRuledOut ? .lost(remakeAt: nil) : .remake }
         // Only another change of quality makes a previous version again.
-        let canBeAsked = version.preset != row.rowPreset && !isFutileAttempt(job.id, at: version.preset)
+        let canBeAsked = version.preset != row.rowPreset && !isRuledOut
+            && !isFutileAttempt(job.id, at: version.preset)
         return .lost(remakeAt: canBeAsked ? version.preset : nil)
+    }
+
+    /// Whether this is a rebuilt scan and the file's own setting has turned the rebuild off since.
+    func isRebuildRuledOut(for version: FileVersion, of id: ToolJob.ID) -> Bool {
+        version.variant == .mrc && overrides[id]?.rebuildScan == false
     }
 }

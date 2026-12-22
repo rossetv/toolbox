@@ -311,6 +311,21 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertEqual(try facts(model, id)[.previous]?.state, .lost(remakeAt: .balanced))
     }
 
+    func testALostPreviousSharpTextIsNotPromisedOnceTheRebuildIsTurnedOff() async throws {
+        let env = try env(), model = env.model
+        model.preset = .balanced
+        let id = try await finishedRow(env)
+        model.preset = .smallestSize
+        try await finish(model)
+        try FileManager.default.removeItem(at: try XCTUnwrap(row(model, id).previous?.url))
+
+        model.setOverride(RowOverride(rebuildScan: false), for: id)
+
+        XCTAssertEqual(try facts(model, id)[.previous]?.state, .lost(remakeAt: nil))
+        await model.useVersion(.previous, for: try job(model, id))
+        XCTAssertEqual(model.recompressErrors[id], "That version is no longer available.")
+    }
+
     // MARK: the finished file
 
     func testAMovedFinishedFileIsFoundWithoutFailingTheRow() async throws {

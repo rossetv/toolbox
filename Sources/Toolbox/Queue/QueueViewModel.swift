@@ -4045,6 +4045,7 @@ final class QueueViewModel: ObservableObject {
             // Offered only where it can be done: not at the quality in use, which has nothing to redo,
             // and not for a copy of the original, which no quality makes.
             let canRemake = parked.preset != row.rowPreset && parked.variant != .original
+                && !isRebuildRuledOut(for: parked, of: job.id)
                 && !isFutileAttempt(job.id, at: parked.preset)
                 && FileStamp(job.url) != nil && !Self.isFromAnotherOriginal(parked, now: FileStamp(job.url))
             noteKept(job.id, "That version is no longer available"
