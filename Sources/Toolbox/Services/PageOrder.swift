@@ -47,17 +47,44 @@ extension PDFDocument {
         }
     }
 
-    /// Whether files are attached to the document as a whole (not through an annotation on a page).
-    var hasAttachedFiles: Bool {
+    /// Whether the catalog makes the document a portfolio: a cover around its attached files.
+    var isPortfolio: Bool {
+        var collection: CGPDFDictionaryRef?
+        guard let catalog = documentRef?.catalog else { return false }
+        return CGPDFDictionaryGetDictionary(catalog, "Collection", &collection)
+    }
+
+    /// How many files are attached to the document as a whole (not through an annotation on a page).
+    var attachedFileCount: Int {
         var names: CGPDFDictionaryRef?
         var files: CGPDFDictionaryRef?
         guard let catalog = documentRef?.catalog,
               CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
-              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files else { return false }
-        return ["Names", "Kids"].contains { key in
+              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files else { return 0 }
+        var count = 0
+        var seen: Set<CGPDFDictionaryRef> = []   // a damaged tree may hold itself
+        var pending = [files]
+        while let node = pending.popLast() {
+            guard seen.insert(node).inserted else { continue }
             var entries: CGPDFArrayRef?
-            return CGPDFDictionaryGetArray(files, key, &entries) && entries.map(CGPDFArrayGetCount) ?? 0 > 0
+            if CGPDFDictionaryGetArray(node, "Names", &entries), let entries {
+                // Names and file specifications alternate.
+                for index in stride(from: 1, to: CGPDFArrayGetCount(entries), by: 2) {
+                    var specification: CGPDFDictionaryRef?
+                    var contents: CGPDFDictionaryRef?
+                    if CGPDFArrayGetDictionary(entries, index, &specification), let specification,
+                       CGPDFDictionaryGetDictionary(specification, "EF", &contents) { count += 1 }
+                }
+            }
+            var kids: CGPDFArrayRef?
+            if CGPDFDictionaryGetArray(node, "Kids", &kids), let kids {
+                for index in 0..<CGPDFArrayGetCount(kids) {
+                    var kid: CGPDFDictionaryRef?
+                    if CGPDFArrayGetDictionary(kids, index, &kid), let kid { pending.append(kid) }
+                }
+            }
         }
+        return count
     }
 
     /// The page dictionaries in page-tree order, or nil when the tree is damaged. The same node may

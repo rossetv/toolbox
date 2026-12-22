@@ -297,8 +297,10 @@ enum Fixtures {
         return url
     }
 
-    /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole.
-    static func attaching(_ contents: String, to source: URL) throws -> URL {
+    /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
+    /// each of `names`, as a portfolio when `portfolio`.
+    static func attaching(_ contents: String, to source: URL, names: [String] = ["note.txt"],
+                          portfolio: Bool = false) throws -> URL {
         var data = try Data(contentsOf: source)
         func last(_ pattern: String) throws -> Int {
             let text = String(decoding: data, as: Unicode.ASCII.self)
@@ -311,10 +313,12 @@ enum Fixtures {
         }
         let size = try last(#"/Size (\d+)"#), root = try last(#"/Root (\d+) 0 R"#)
         let pages = try last(#"/Pages (\d+) 0 R"#), previous = try last(#"startxref\s+(\d+)"#)
+        let entries = names.map { "(\($0)) \(size) 0 R" }.joined(separator: " ")
+        let collection = portfolio ? "/Collection << /Type /Collection /View /D >> " : ""
         var sections = ""
         for (number, body) in [
-            (root, "<< /Type /Catalog /Pages \(pages) 0 R /Names << /EmbeddedFiles << /Names "
-                + "[(note.txt) \(size) 0 R] >> >> >>"),
+            (root, "<< /Type /Catalog /Pages \(pages) 0 R \(collection)/Names << /EmbeddedFiles "
+                + "<< /Names [\(entries)] >> >> >>"),
             (size, "<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F \(size + 1) 0 R >> >>"),
             (size + 1, "<< /Type /EmbeddedFile /Length \(contents.utf8.count) >>\nstream\n"
                 + "\(contents)\nendstream"),

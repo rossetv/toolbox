@@ -26,6 +26,12 @@ enum CompressError: Error, LocalizedError {
     }
 }
 
+/// Compressing would lose the files attached to the PDF. Not a `CompressError`: the queue shows
+/// those as "Couldn't be compressed", and here the user needs the reason.
+struct AttachedFilesError: LocalizedError {
+    var errorDescription: String? { "Has files attached that compressing would lose. Left unchanged." }
+}
+
 /// A page attempt that cannot even fall back — the full-page render itself failed, so there is
 /// no JPEG to ship. Thrown by `mrcPage` and caught in `mrcCompress`, where it becomes a
 /// whole-document decline (D10): a hybrid missing one page is never composed.
@@ -127,6 +133,10 @@ struct CompressEngine {
         case .ok(let count): pageCount = count
         case .encrypted: throw CompressError.encrypted
         case .corrupt: throw CompressError.corrupt
+        }
+        // Ghostscript turns a portfolio into one of its attached files, without the cover.
+        if let document = PDFDocument(url: input), document.isPortfolio, document.attachedFileCount > 0 {
+            throw AttachedFilesError()
         }
 
         let inputSize = Self.fileSize(input)
@@ -359,6 +369,10 @@ struct CompressEngine {
         guard try await offloadBlocking({ [validator] in
             try validator.validate(input: workIn, output: workOut, samplePages: 3)
         }) else {
+            if let before = PDFDocument(url: workIn), let after = PDFDocument(url: workOut),
+               after.attachedFileCount < before.attachedFileCount {
+                throw AttachedFilesError()
+            }
             throw CompressError.validationFailed
         }
 
@@ -444,7 +458,7 @@ struct CompressEngine {
         // silently stripping that would be a regression. Bookmarks: a fresh document cannot hold an
         // outline, so a bookmarked scan takes gs.
         // Attached files belong to the document, not to a page, so they decline for the same reason.
-        guard document.outlineRoot == nil, !document.hasAttachedFiles else { return nil }
+        guard document.outlineRoot == nil, document.attachedFileCount == 0 else { return nil }
 
         var pages: [BilevelPDFComposer.Page] = []
         pages.reserveCapacity(document.pageCount)
@@ -568,7 +582,7 @@ struct CompressEngine {
               // The composed output is a fresh document: bookmarks and attached files cannot be
               // carried, so a scan with either must take the gs path or it silently loses them —
               // the same guard, for the same reason, as `bilevelCompress`.
-              document.outlineRoot == nil, !document.hasAttachedFiles else { return nil }
+              document.outlineRoot == nil, document.attachedFileCount == 0 else { return nil }
 
         // R2 structural sweep first — cheap, and one complex page kills the whole attempt before
         // any rasterising, because the fallback path rasterises and rasterising text is destruction.

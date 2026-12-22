@@ -457,14 +457,46 @@ extension CompressEngineTests {
         XCTAssertEqual(try Data(contentsOf: input), original, "the original is never written to")
     }
 
-    /// The rebuild would win on size, and cannot carry an attached file over.
+    /// The rebuild would win on size, and cannot carry an attached file over. Ghostscript makes this
+    /// scan larger, so nothing may be written and the user is left holding the original.
     func testABlackAndWhiteScanKeepsItsAttachedFile() async throws {
-        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleScanPDF())
+        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleBilevelScanPDF())
         let output = input.deletingLastPathComponent().appendingPathComponent("attached-out.pdf")
 
         _ = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
 
-        XCTAssertEqual(Fixtures.attachedText(in: output), "kept")
+        let kept = FileManager.default.fileExists(atPath: output.path) ? output : input
+        XCTAssertEqual(Fixtures.attachedText(in: kept), "kept")
+    }
+
+    /// Ghostscript would deliver one of the attached files in place of the document.
+    func testAPortfolioIsLeftAloneWithAReason() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleBilevelScanPDF(), portfolio: true)
+        try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+    }
+
+    /// The candidate is the same page, smaller, and without the attached file.
+    func testAResultThatLostAnAttachedFileIsNotDelivered() async throws {
+        let page = try Fixtures.greyscaleBilevelScanPDF()
+        let input = try Fixtures.attaching("kept", to: page)
+        let candidate = try Data(contentsOf: page)
+        try await assertLeftForItsAttachedFiles(
+            input, engine: CompressEngine(runner: TestSupport.BytesRunner(bytes: candidate)))
+    }
+
+    private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
+                                               line: UInt = #line) async throws {
+        let original = try Data(contentsOf: input)
+        let output = input.deletingLastPathComponent().appendingPathComponent("left-out.pdf")
+        do {
+            let outcome = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a refusal, got \(outcome)", line: line)
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("files attached"),
+                          error.localizedDescription, line: line)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), line: line)
+        XCTAssertEqual(try Data(contentsOf: input), original, line: line)
     }
 
     /// Size race, both directions, via a stubbed gs candidate of a chosen size. Rung 2's CCITT

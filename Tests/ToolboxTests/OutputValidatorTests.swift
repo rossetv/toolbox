@@ -43,6 +43,14 @@ final class OutputValidatorTests: XCTestCase {
         }
     }
 
+    func testOutputWithFewerAttachedFilesFails() throws {
+        let page = try Fixtures.bornDigitalPDF(pages: 1)
+        let two = try Fixtures.attaching("kept", to: page, names: ["a.txt", "b.txt"])
+        let one = try Fixtures.attaching("kept", to: page, names: ["a.txt"])
+        XCTAssertFalse(try validator.validate(input: two, output: one))
+        XCTAssertTrue(try validator.validate(input: two, output: two))
+    }
+
     func testPageCountMismatchFails() throws {
         let input = try Fixtures.bornDigitalPDF(pages: 3)
         let output = try Fixtures.bornDigitalPDF(pages: 2)

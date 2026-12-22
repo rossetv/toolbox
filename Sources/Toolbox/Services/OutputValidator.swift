@@ -13,7 +13,8 @@ import PDFKit
 /// output opens, has the **same page count** as the input, and that N sample pages **render
 /// without error and are non-blank** — catching blank-page / stream corruption that "it opens"
 /// alone would miss. An output whose pages PDFKit returns in another order than its page tree is
-/// refused too: the user would see one page twice and another not at all. It does **not**
+/// refused too: the user would see one page twice and another not at all. So is one that holds
+/// fewer attached files than the input. It does **not**
 /// pixel-compare against the input: lossy compression legitimately changes appearance.
 struct OutputValidator {
     let service: PDFService
@@ -29,6 +30,7 @@ struct OutputValidator {
             return false
         }
         guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount,
+              outputDoc.attachedFileCount >= inputDoc.attachedFileCount,
               !outputDoc.hasMisplacedPages() else {
             return false
         }
