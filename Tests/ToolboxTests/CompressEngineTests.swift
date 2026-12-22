@@ -767,6 +767,27 @@ extension CompressEngineTests {
         XCTAssertEqual(Fixtures.attachedText(in: output), contents)
     }
 
+    /// A copy cut short, as on a full disk, must not be offered to the person. A large Ghostscript
+    /// result loses to the rebuild and parks the original; a tiny one wins and parks the rebuild.
+    func testAVersionCopiedShortIsNotOffered() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 1)
+        let results = [try Data(contentsOf: input), try TestSupport.tinyValidPDF(matching: input)]
+        for (index, result) in results.enumerated() {
+            let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: result),
+                                        copyVersion: { try Data(contentsOf: $0).dropLast().write(to: $1) })
+            let folder = input.deletingLastPathComponent()
+            let slot = folder.appendingPathComponent("slot-\(index).pdf")
+
+            let outcome = try await engine.compress(input, preset: .balanced,
+                                                    to: folder.appendingPathComponent("short-\(index).pdf"),
+                                                    alternateOutput: slot) { _ in }
+
+            guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+            XCTAssertNil(outcome.runnerUp, "run \(index)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: slot.path), "run \(index)")
+        }
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)
