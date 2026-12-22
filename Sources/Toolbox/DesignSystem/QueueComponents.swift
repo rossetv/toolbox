@@ -171,6 +171,7 @@ struct StatusIndicator: View {
                 .foregroundStyle(.white)
         }
         .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
+        .opacity(hasAppeared || reduceMotion ? 1 : 0)
         .onAppear {
             guard !reduceMotion else { hasAppeared = true; return }
             // DESIGN.md §8: "row checks delay 0.25s after the header check" — every production
@@ -292,7 +293,10 @@ private struct CapsuleGlowAndSweep: View {
                 .frame(width: clampedCapWidth)
                 .offset(x: width - clampedCapWidth)
             Capsule()
-                .fill(Color.white.opacity(0.4))
+                .fill(LinearGradient(
+                    colors: [.clear, Color.white.opacity(0.4), .clear],
+                    startPoint: .leading, endPoint: .trailing
+                ))
                 .frame(width: totalWidth * 0.26)
                 .offset(x: sweepX * totalWidth)
                 .frame(width: width, alignment: .leading)
