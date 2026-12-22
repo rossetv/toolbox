@@ -3062,7 +3062,11 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func holdEstimates() {
-        for task in estimationTasks.values { task.cancel() }
+        for (id, task) in estimationTasks {
+            task.cancel()
+            // A row being priced again still has its old figures, and is owed new ones.
+            analyses[id]?.isFinal = false
+        }
         estimationTasks = [:]
         analysingIDs = []
     }

@@ -639,6 +639,76 @@ final class EstimatorTests: XCTestCase {
         try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
     }
 
+    /// Far down the list, so that a quality chosen just before Start still has to be priced.
+    @MainActor
+    private func startWhilePricingAgain(_ model: QueueViewModel, run: StubCompressEngine) async throws {
+        model.add(try copies(62))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: patience) { run.callCount > 0 }
+    }
+
+    @MainActor
+    func testAPricingStoppedByARunIsDoneAfterItIsCancelled() async throws {
+        let run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: SampleEngine(), run: run)
+        defer { model.jobs.forEach(model.remove) }
+        try await startWhilePricingAgain(model, run: run)
+
+        model.cancel()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) {
+            !model.isRunning && model.jobs.allSatisfy { model.analysis(for: $0)?.estimates[.smallestSize] != nil }
+        }
+    }
+
+    @MainActor
+    func testAPricingStoppedByARunIsDoneAfterIt() async throws {
+        let run = runEngine()
+        let model = try queue(engine: SampleEngine(), run: run)
+        defer { model.jobs.forEach(model.remove) }
+        try await startWhilePricingAgain(model, run: run)
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+    }
+
+    /// A rebuilt scan comes out smaller than one left as photographs.
+    private struct RebuildSensitive: Compressing {
+        func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                      alternateOutput: URL?, rebuildScan: Bool?,
+                      mrcReport: ((MRCDocumentReport) -> Void)?,
+                      progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+            .compressed(before: 1000, after: rebuildScan == false ? 650 : 400)
+        }
+    }
+
+    @MainActor
+    func testARebuildTurnedOffJustBeforeAStoppedRunIsPricedWithoutIt() async throws {
+        let run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: RebuildSensitive(), run: run, lanes: 1)
+        defer { model.jobs.forEach(model.remove) }
+        let files = try copies(2)
+        let size = Double(TestSupport.fileSize(files[1]))
+        model.add(files)
+        try await waitUntil(timeout: patience) {
+            model.jobs.last?.estimate?.predictedBytes == Int((size * 0.4).rounded())
+        }
+
+        model.setOverride(RowOverride(rebuildScan: false), for: try XCTUnwrap(model.jobs.last).id)
+        model.compress()
+        try await waitUntil(timeout: patience) { run.callCount == 1 }
+        model.cancel()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) {
+            !model.isRunning && model.jobs.last?.estimate?.predictedBytes == Int((size * 0.65).rounded())
+        }
+    }
+
     @MainActor
     func testTurningOnAlwaysRebuildingPricesTheScansAgain() async throws {
         let model = try queue(engine: Self.photographsWin)
@@ -768,8 +838,8 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    private func queue(engine: any Compressing,
-                       run: (any Compressing)? = nil) throws -> QueueViewModel {
+    private func queue(engine: any Compressing, run: (any Compressing)? = nil,
+                       lanes: Int = SystemInfo.performanceCoreCount) throws -> QueueViewModel {
         let folder = try Fixtures.uniqueURL("history")
         return QueueViewModel(
             engine: run,
@@ -778,7 +848,8 @@ final class EstimatorTests: XCTestCase {
                                          inspections: Slots(count: 4)),
             store: RunnerUpStore(rootOverride: folder.appendingPathComponent("cache", isDirectory: true)),
             history: HistoryStore(directory: folder),
-            defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")))
+            defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")),
+            lanes: lanes)
     }
 
     /// `missing` is an attachment entry that points at a file that is not there.
