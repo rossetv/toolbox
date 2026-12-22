@@ -576,6 +576,34 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(env.model.jobs.count, 2)
     }
 
+    // MARK: a finished row with work still to come
+
+    func testARowStillToBeReadIsNotAddedASecondTime() async throws {
+        let (env, _, _) = try await deliveredUnread()
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 1)
+    }
+
+    func testARowStillToBeRedoneIsNotAddedASecondTime() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
+
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 1)
+
+        let gate = Gate()
+        env.stub.gate = gate
+        env.model.compress()
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 1, "nor while it is being redone")
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+    }
+
 
     // MARK: removing and cancelling around work in flight
 

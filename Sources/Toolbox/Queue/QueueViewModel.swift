@@ -1319,7 +1319,11 @@ final class QueueViewModel: ObservableObject {
         // which would otherwise be handed to the engine as if it were a local path.
         let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
         guard !dropped.isEmpty else { return }
-        let listed = Dictionary(queue.jobs.filter { !isFinished($0) }.map { ($0.url.canonical.path, $0) },
+        // A finished row still to be read or redone would give the same file a second output.
+        let waiting = Set((unreadJobs + armedJobs).map(\.id))
+            .union(runIDs.filter { !runCompleted.contains($0) })
+        let listed = Dictionary(queue.jobs.filter { !isFinished($0) || waiting.contains($0.id) }
+                                    .map { ($0.url.canonical.path, $0) },
                                 uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
         var pdfs: [URL] = []

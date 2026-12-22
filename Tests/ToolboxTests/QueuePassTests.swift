@@ -1691,7 +1691,7 @@ final class QueuePassTests: XCTestCase {
         model.preset = .smallestSize
         model.compress()
         try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
-        let added = try await env.addRow()
+        let added = try await env.addRow(try copies(of: env.input, count: 1)[0])
         await gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
 
