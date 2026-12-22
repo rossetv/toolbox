@@ -35,7 +35,7 @@ struct VerbChip: View {
             Button(action: toggle) {
                 HStack(spacing: 7) {
                     icon.font(.system(size: 13, weight: .semibold))
-                    Text(title).themeFont(.bodyStrong)
+                    Text(title).themeFont(.bodyStrong).lineLimit(1).fixedSize()
                 }
                 .foregroundStyle(isOn ? .white : Theme.Colors.textSecondary)
                 .contentShape(Rectangle())
@@ -50,6 +50,7 @@ struct VerbChip: View {
                     HStack(spacing: 0) {
                         if let suffix {
                             Text(" · \(suffix)").themeFont(.body13).opacity(0.75)
+                                .lineLimit(1).fixedSize()
                                 .foregroundStyle(.white)
                         }
                         Image(systemName: "chevron.down")

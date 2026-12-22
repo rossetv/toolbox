@@ -215,6 +215,7 @@ struct QueueRowsView: View {
             return AnyView(HStack(spacing: 9) {
                 if let text {
                     Text(text).themeFont(statusTextFont(kind)).foregroundStyle(statusTextColor(kind))
+                        .lineLimit(1).fixedSize()
                 }
                 StatusIndicator(kind: kind)
             }
