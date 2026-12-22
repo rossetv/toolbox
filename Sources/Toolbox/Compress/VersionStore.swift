@@ -14,6 +14,9 @@ struct FileVersion: Equatable {
     let bytes: Int
     let preset: CompressPreset
     let variant: EngineVariant
+    /// What the original looked like when this version was made from it. The original can be
+    /// replaced between two versions of one row.
+    var source: FileStamp?
 }
 
 /// The two parked slots a row can hold. The shipped version has no slot — it is the user's
@@ -42,7 +45,7 @@ enum VersionCardKey: Hashable {
 /// Every version a row knows about, plus the original size every aggregate is measured against.
 struct RowVersions: Equatable {
     /// The input's size — the `before` behind every badge, pill and banner total.
-    let originalBytes: Int
+    var originalBytes: Int
     /// The preset of the row's most recent COMPLETED attempt (a shipped result or a no-gain). A
     /// FAILED attempt never records here, so a transient failure stays retryable at the same
     /// preset rather than silently disarming the row (R1).
@@ -95,6 +98,24 @@ struct RowVersions: Equatable {
     var capsuleTitle: String { "\(cards.count) versions" }
 }
 
+/// Cheap facts that change when a file is edited or replaced.
+struct FileStamp: Equatable {
+    let size: Int
+    let modified: Date
+    let fileNumber: Int
+
+    init?(_ url: URL) {
+        // Not `URL.resourceValues`, which caches on the URL value.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.canonicalPath),
+              let size = attributes[.size] as? Int,
+              let modified = attributes[.modificationDate] as? Date,
+              let fileNumber = attributes[.systemFileNumber] as? Int else { return nil }
+        self.size = size
+        self.modified = modified
+        self.fileNumber = fileNumber
+    }
+}
+
 /// The display authority for every row's versions (R14), and the only path that discards a parked
 /// file — with one documented exception: `QueueViewModel.rerunForSwitch` clears and
 /// regenerates the runner-up FILE directly at its existing URL, leaving the row's `FileVersion`
@@ -108,12 +129,44 @@ struct RowVersions: Equatable {
 final class VersionStore {
     private let cache: RunnerUpStore
     private var rows: [ToolJob.ID: RowVersions] = [:]
+    /// Every file this session delivered, as it was left. Nil when it could not be read.
+    private var delivered: [URL: FileStamp?] = [:]
 
     init(cache: RunnerUpStore) {
         self.cache = cache
     }
 
     func versions(for id: ToolJob.ID) -> RowVersions? { rows[id] }
+
+    /// Call after every write to a delivered file.
+    func noteDelivered(_ url: URL) { delivered.updateValue(FileStamp(url), forKey: url) }
+
+    func wasDelivered(_ url: URL) -> Bool { delivered.index(forKey: url) != nil }
+
+    /// False for anything that cannot be shown to be what was written, a missing file included:
+    /// such a file may hold the user's own work.
+    func isAsDelivered(_ url: URL) -> Bool {
+        guard let noted = delivered[url] ?? nil else { return false }
+        return FileStamp(url) == noted
+    }
+
+    /// The present size of the untouched input, which may have been replaced since it was added.
+    func setOriginalBytes(_ bytes: Int, for id: ToolJob.ID) { rows[id]?.originalBytes = bytes }
+
+    /// A parked version has been written to `url` as the row's new file. The old shipped file is
+    /// the user's now, so it is not parked.
+    func ship(_ slot: VersionSlot, at url: URL, for id: ToolJob.ID) {
+        guard var row = rows[id],
+              let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
+        row.shipped = FileVersion(url: url, bytes: parked.bytes,
+                                  preset: parked.preset, variant: parked.variant,
+                                  source: parked.source)
+        let key: VersionCardKey = slot == .runnerUp ? .runnerUp : .previous
+        row.searchableByCard[.shipped] = row.searchableByCard[key]
+        row.searchableByCard[key] = nil
+        rows[id] = row
+        setSlot(slot, to: nil, for: id)
+    }
 
     /// Record a completed attempt's versions wholesale (the batch-ingest path). Any parked file the
     /// old entry held and the new one does not is discarded here.
@@ -177,9 +230,11 @@ final class VersionStore {
         guard var row = rows[id], let shipped = row.shipped else { return }
         guard let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         row.shipped = FileVersion(url: shipped.url, bytes: parked.bytes,
-                                  preset: parked.preset, variant: parked.variant)
+                                  preset: parked.preset, variant: parked.variant,
+                                  source: parked.source)
         let demoted = FileVersion(url: parked.url, bytes: shipped.bytes,
-                                  preset: shipped.preset, variant: shipped.variant)
+                                  preset: shipped.preset, variant: shipped.variant,
+                                  source: shipped.source)
         switch slot {
         case .runnerUp: row.runnerUp = demoted
         case .previous: row.previous = demoted

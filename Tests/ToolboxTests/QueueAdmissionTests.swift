@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import Combine
 import XCTest
 @testable import Toolbox
 
@@ -42,6 +43,790 @@ final class QueueAdmissionTests: XCTestCase {
         env.model.add([url ?? env.input])
         try await waitUntil(timeout: 5) { env.model.jobs.count == before + 1 }
         return try XCTUnwrap(env.model.jobs.last).id
+    }
+
+    // MARK: removing and clearing
+
+    func testClearTakesASkippedRow() async throws {
+        let env = try HeavyEnv()
+        let id = try await addOne(env)
+        env.model.setSkipped(true, for: id)
+
+        XCTAssertTrue(env.model.canClearFinished, "a skipped row has nothing left to wait for")
+        env.model.clearFinished()
+
+        XCTAssertTrue(env.model.jobs.isEmpty)
+    }
+
+    func testRemovingAFinishedRowKeepsItsDeliveredFile() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let delivered = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+
+        env.model.remove(job)
+
+        XCTAssertTrue(env.model.jobs.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: delivered.path))
+    }
+
+    // MARK: adding many
+
+    func testAFileStillWaitingIsNotListedTwiceAndTheOrderIsKept() async throws {
+        let env = try HeavyEnv()
+        let second = try Fixtures.blankPDF()
+
+        env.model.add([env.input, second, env.input])
+        env.model.add([second])
+
+        XCTAssertEqual(env.model.jobs.map(\.url), [env.input, second])
+    }
+
+    func testAFinishedFileCanBeAddedAgain() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+    }
+
+    /// Rows that list a file without having to read one.
+    private func absentFiles(_ count: Int) -> [URL] {
+        (0..<count).map { URL(fileURLWithPath: "/absent-\(UUID().uuidString)/\($0).pdf") }
+    }
+
+    /// How often the list is rebuilt, each time from every row, while `work` runs.
+    private func rebuilds(of model: QueueViewModel, during work: () -> Void) -> Int {
+        var count = 0
+        let watching = model.$jobs.dropFirst().sink { _ in count += 1 }
+        defer { watching.cancel() }
+        work()
+        return count
+    }
+
+    func testAddingManyFilesDoesNotRebuildTheListForEachOne() throws {
+        let model = try HeavyEnv().model
+        XCTAssertLessThan(rebuilds(of: model) { model.add(absentFiles(40)) }, 5)
+        XCTAssertEqual(model.jobs.count, 40)
+    }
+
+    func testClearingManySkippedFilesDoesNotRebuildTheListForEachOne() throws {
+        let model = try HeavyEnv().model
+        model.add(absentFiles(40))
+        for job in model.jobs { model.setSkipped(true, for: job.id) }
+
+        XCTAssertLessThan(rebuilds(of: model) { model.clearFinished() }, 5)
+
+        XCTAssertTrue(model.jobs.isEmpty)
+        XCTAssertTrue(model.skippedRows.isEmpty)
+    }
+
+    /// Comparing every row's names with every other's takes many seconds at this size, all of it
+    /// on the main thread. The limit is far above what one look at each name needs.
+    func testCancellingALongListDoesNotHoldTheWindow() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        _ = try await addOne(env)
+        model.add(absentFiles(300))
+        try await waitUntil(timeout: 60) {
+            model.inspections.count == 301 && model.jobs.allSatisfy { $0.state != .analysing }
+        }
+        let gate = Gate()
+        env.stub.gate = gate
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount >= 1 }
+
+        model.cancel()
+        let start = Date()
+        await gate.open()
+        try await waitUntil(timeout: 120) { !model.isRunning }
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
+    }
+
+    // MARK: a file with a problem, dropped again
+
+    func testARepairedFileDroppedAgainIsLookedAtAgain() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let file = try Fixtures.corruptPDF()
+        let id = try await addOne(env, file)
+        try await waitUntil(timeout: 5) { model.inspections[id]?.problem != nil }
+        XCTAssertFalse(model.canStart)
+
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: file)
+        model.add([file])
+
+        try await waitUntil(timeout: 5) { model.inspections[id]?.pageCount == 1 }
+        XCTAssertNil(model.inspections[id]?.problem)
+        XCTAssertTrue(model.canStart)
+        XCTAssertEqual(model.jobs.map(\.id), [id], "the same row, not a second one")
+    }
+
+    func testASkippedFileDroppedAgainIsNoLongerSkipped() async throws {
+        let env = try HeavyEnv()
+        let id = try await addOne(env)
+        env.model.setSkipped(true, for: id)
+        XCTAssertFalse(env.model.canStart)
+
+        env.model.add([env.input])
+
+        XCTAssertTrue(env.model.skippedRows.isEmpty)
+        XCTAssertTrue(env.model.canStart)
+        XCTAssertEqual(env.model.jobs.map(\.id), [id])
+    }
+
+    // MARK: staying awake
+
+    func testTheMacIsKeptAwakeForARunAndReleasedAfterACancel() async throws {
+        let env = try HeavyEnv()
+        let gate = Gate()
+        env.stub.gate = gate
+        _ = try await addOne(env)
+        XCTAssertFalse(env.model.isKeepingAwake)
+
+        env.model.compress()
+        XCTAssertTrue(env.model.isKeepingAwake)
+        env.model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertFalse(env.model.isKeepingAwake)
+    }
+
+    func testTheMacIsKeptAwakeWhileAVanishedVersionIsRebuilt() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let parked = try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url)
+        try FileManager.default.removeItem(at: parked)
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await env.model.useVersion(.runnerUp, for: job)
+        XCTAssertTrue(env.model.isKeepingAwake)
+        await gate.open()
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        XCTAssertFalse(env.model.isKeepingAwake)
+    }
+
+    // MARK: a delivered file the user has changed
+
+    private let notes = Data("my own notes".utf8)
+
+    /// Runs a file through, then saves over the result as an editor would.
+    private func deliveredThenEdited() async throws -> (env: HeavyEnv, job: ToolJob, url: URL) {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        try notes.write(to: url, options: .atomic)
+        return (env, job, url)
+    }
+
+    private func assertKeptAndMovedOn(_ env: HeavyEnv, _ job: ToolJob, _ url: URL,
+                                      file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try Data(contentsOf: url), notes, file: file, line: line)
+        let now = try XCTUnwrap(env.model.versions(for: job)?.shipped, file: file, line: line)
+        XCTAssertNotEqual(now.url, url, file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: now.url).count, now.bytes, file: file, line: line)
+    }
+
+    func testAQualityChangeLeavesAnEditedFileAndDeliversUnderANewName() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        try assertKeptAndMovedOn(env, job, url)
+        XCTAssertEqual(env.model.versions(for: job)?.shipped?.preset, .smallestSize)
+    }
+
+    func testAVersionSwitchLeavesAnEditedFileAndDeliversUnderANewName() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        try assertKeptAndMovedOn(env, job, url)
+        XCTAssertEqual(env.model.versions(for: job)?.shipped?.bytes, HeavyEnv.normalBytes)
+    }
+
+    func testSwitchingToTheOriginalLeavesAnEditedFile() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+
+        await env.model.useCard(.originalReference, for: job)
+
+        try assertKeptAndMovedOn(env, job, url)
+        XCTAssertEqual(env.model.versions(for: job)?.shipped?.variant, .original)
+    }
+
+    func testRebuildingAVanishedVersionLeavesAnEditedFile() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+
+        await env.model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        try assertKeptAndMovedOn(env, job, url)
+    }
+
+    func testTextIsNotAddedToAFileEditedWhileItWasBeingRead() async throws {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: [PositionedText(text: "HELLO",
+                                          boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        let gate = Gate()
+        ocr.gate = gate
+        ocr.growthBytes = 10
+        let env = try HeavyEnv(ocrEngine: ocr)
+        env.model.ocrOn = true
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+
+        try notes.write(to: url, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    /// Someone saves over the target while its text is being added.
+    private struct EditedDuringAppend: OCRing {
+        let base: StubOCREngine
+        let edit: Data
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            try await base.recognise(input, options: options, progress: progress)
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try base.append(recognised, to: target, output: output)
+            try edit.write(to: target, options: .atomic)
+        }
+    }
+
+    func testAFileEditedWhileItsTextIsBeingAddedKeepsTheEdit() async throws {
+        let (_, ocr) = try readingEnv()
+        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
+        env.model.ocrOn = true
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    func testAReplacedOriginalIsMeasuredAtItsPresentSize() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        env.stub.script = { _, _ in
+            .init(outcome: .compressedHeavy(before: 5000, after: 900, runnerUpBytes: 1000),
+                  shippedBytes: 900, runnerUpBytes: 1000)
+        }
+
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(env.model.versions(for: job)?.originalBytes, 5000)
+    }
+
+    // MARK: a read cancelled and resumed
+
+    private func readingEnv() throws -> (env: HeavyEnv, ocr: StubOCREngine) {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: [PositionedText(text: "HELLO",
+                                          boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        ocr.growthBytes = 10
+        let env = try HeavyEnv(ocrEngine: ocr)
+        env.model.ocrOn = true
+        return (env, ocr)
+    }
+
+    /// A delivered row whose read was cancelled, so Start offers to read it again.
+    private func deliveredUnread() async throws
+        -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
+        let (env, ocr) = try readingEnv()
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        _ = try await addOne(env)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        return (env, ocr, try XCTUnwrap(env.model.jobs.first))
+    }
+
+    func testAResumedReadLeavesAFileEditedWhileItWasBeingRead() async throws {
+        let (env, ocr, job) = try await deliveredUnread()
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        let gate = Gate()
+        ocr.gate = gate
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 2 }
+
+        try notes.write(to: url, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    private func assertOriginalChanged(_ env: HeavyEnv, _ url: URL,
+                                       file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(TestSupport.fileSize(url), HeavyEnv.heavyBytes, file: file, line: line)
+        guard case .done(let outcome) = try XCTUnwrap(env.model.jobs.first).state,
+              case .failed(let reason) = outcome.ocr else {
+            return XCTFail("the row must say why it has no text", file: file, line: line)
+        }
+        XCTAssertTrue(reason.contains("original"), reason, file: file, line: line)
+    }
+
+    func testAResumedReadNeverAddsTheTextOfAReplacedOriginal() async throws {
+        let (env, ocr, job) = try await deliveredUnread()
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+        XCTAssertFalse(env.model.canStart, "reading it again would end the same way")
+    }
+
+    func testTheTextOfAnOriginalReplacedWhileItWasBeingReadIsNotAdded() async throws {
+        let (env, ocr) = try readingEnv()
+        let gate = Gate()
+        ocr.gate = gate
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+    }
+
+    /// Changing quality makes the delivered file from the original as it is now.
+    func testAReplacedOriginalIsReadOnceItHasBeenCompressedAgain() async throws {
+        let (env, ocr, _) = try await deliveredUnread()
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        env.model.ocrOn = false
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        env.model.ocrOn = true
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        guard case .done(let outcome) = try XCTUnwrap(env.model.jobs.first).state else {
+            return XCTFail("the row stays finished")
+        }
+        XCTAssertEqual(outcome.ocr, .added(pages: 1, skipped: 0))
+    }
+
+    /// A row whose two quality levels were made from different originals, with the older in use and
+    /// neither read.
+    private func olderVersionInUse() async throws
+        -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
+        let (env, ocr, job) = try await deliveredUnread()
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        env.model.ocrOn = false
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        await env.model.useVersion(.previous, for: job)
+        return (env, ocr, job)
+    }
+
+    private func read(_ env: HeavyEnv) async throws {
+        env.model.ocrOn = true
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+    }
+
+    func testTheTextOfAReplacedOriginalIsNotAddedToAnOlderVersion() async throws {
+        let (env, ocr, job) = try await olderVersionInUse()
+        env.model.preset = .balanced
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+
+        try await read(env)
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+
+        // The newer version was made from the original as it is now.
+        await env.model.useVersion(.previous, for: job)
+        env.model.preset = .smallestSize
+        try await read(env)
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        XCTAssertEqual(env.model.versions(for: job)?.searchableByCard[.shipped], true)
+    }
+
+    func testTheTextOfAReplacedOriginalIsNotAddedToAnOlderParkedVersion() async throws {
+        let (env, ocr, job) = try await olderVersionInUse()
+        await env.model.useVersion(.runnerUp, for: job)
+        let row = try XCTUnwrap(env.model.versions(for: job))
+
+        try await read(env)
+
+        XCTAssertEqual(ocr.appendTargets, [try XCTUnwrap(row.shipped?.url)])
+        XCTAssertNil(env.model.versions(for: job)?.searchableByCard[.runnerUp])
+    }
+
+    // MARK: an original changed under a text-only run
+
+    private func assertFailedWithNothingLeft(_ env: HeavyEnv, file: StaticString = #filePath,
+                                             line: UInt = #line) throws {
+        guard case .failed(let reason) = try XCTUnwrap(env.model.jobs.first).state else {
+            return XCTFail("two documents must not be mixed", file: file, line: line)
+        }
+        XCTAssertTrue(reason.contains("changed"), reason, file: file, line: line)
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [],
+                       file: file, line: line)
+    }
+
+    func testATextOnlyFileReplacedWhileItIsReadFails() async throws {
+        let (env, ocr) = try readingEnv()
+        env.model.compressOn = false
+        let gate = Gate()
+        ocr.gate = gate
+        _ = try await addOne(env)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+
+        try notes.write(to: env.input, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        try assertFailedWithNothingLeft(env)
+    }
+
+    func testATextOnlyFileReplacedWhileItsTextIsBeingAddedFails() async throws {
+        let (_, ocr) = try readingEnv()
+        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
+        env.model.ocrOn = true
+        env.model.compressOn = false
+        _ = try await addOne(env)
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        try assertFailedWithNothingLeft(env)
+        XCTAssertEqual(try Data(contentsOf: env.input), notes)
+    }
+
+    func testARowSetBackToTheOriginalIsNotRead() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        XCTAssertTrue(env.model.canStart)
+
+        await env.model.useCard(.originalReference, for: job)
+
+        XCTAssertFalse(env.model.canStart)
+    }
+
+    // MARK: a read that cannot be resumed
+
+    /// The read is refused once: Start stops offering it, and adding the file again works.
+    private func assertRefusedAndAddable(_ env: HeavyEnv,
+                                         file: StaticString = #filePath, line: UInt = #line) async throws {
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertFalse(env.model.canStart, file: file, line: line)
+        let id = try XCTUnwrap(env.model.jobs.first, file: file, line: line).id
+        let note = env.model.recompressErrors[id] ?? ""
+        XCTAssertTrue(note.contains("Add"), note, file: file, line: line)
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 2, file: file, line: line)
+    }
+
+    func testStartGivesUpOnAResultThatHasBeenEdited() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        try notes.write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
+
+        try await assertRefusedAndAddable(env)
+    }
+
+    func testStartGivesUpOnAnOriginalThatHasGone() async throws {
+        let (env, _, _) = try await deliveredUnread()
+        let original = try Data(contentsOf: env.input)
+        try FileManager.default.removeItem(at: env.input)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        XCTAssertFalse(env.model.canStart)
+
+        try original.write(to: env.input)
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 2)
+    }
+
+    func testStartIsNotOfferedWhileAFileTheReadNeedsIsAway() async throws {
+        for takesOriginal in [true, false] {
+            let (env, _, job) = try await deliveredUnread()
+            let url = takesOriginal ? env.input
+                : try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+            let aside = url.appendingPathExtension("aside")
+            try FileManager.default.moveItem(at: url, to: aside)
+
+            XCTAssertFalse(env.model.canStart)
+            XCTAssertGreaterThan(rebuilds(of: env.model) { env.model.compress() }, 0,
+                                 "a press on a button drawn before the file went redraws it")
+
+            try FileManager.default.moveItem(at: aside, to: url)
+            XCTAssertTrue(env.model.canStart)
+        }
+    }
+
+    func testAReadThatFindsAFileGoneIsOfferedAgainOnceItIsBack() async throws {
+        for takesOriginal in [true, false] {
+            let (env, _, job) = try await deliveredUnread()
+            let url = takesOriginal ? env.input
+                : try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+            let aside = url.appendingPathExtension("aside")
+
+            // Gone between the press and the read, which cannot run until this test waits.
+            env.model.compress()
+            try FileManager.default.moveItem(at: url, to: aside)
+            try await waitUntil(timeout: 5) { !env.model.isRunning }
+            try FileManager.default.moveItem(at: aside, to: url)
+
+            XCTAssertNotNil(env.model.recompressErrors[job.id])
+            XCTAssertTrue(env.model.canStart)
+        }
+    }
+
+    // MARK: a finished row with work still to come
+
+    func testARowStillToBeReadIsNotAddedASecondTime() async throws {
+        let (env, _, _) = try await deliveredUnread()
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 1)
+    }
+
+    /// Another document saved where `input` was.
+    private func replace(_ input: URL) throws {
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: input, options: .atomic)
+    }
+
+    /// Runs the queue and checks the second row's result landed beside the first's, not on it.
+    private func assertDeliveredApart(_ env: HeavyEnv,
+                                      file: StaticString = #filePath, line: UInt = #line) async throws {
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        let urls = env.model.jobs.compactMap { env.model.versions(for: $0)?.shipped?.url }
+        XCTAssertEqual(Set(urls).count, 2, file: file, line: line)
+        XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) },
+                      file: file, line: line)
+    }
+
+    func testAFileWaitingToBeRedoneCanBeAddedAgain() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+    }
+
+    func testAChangedFileWaitingToBeRedoneCanBeAddedAgain() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
+        try replace(env.input)
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+    }
+
+    func testAChangedFileStillToBeReadIsAddedAndLeavesTheFirstResult() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        let first = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        let delivered = try Data(contentsOf: first)
+        try replace(env.input)
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+        XCTAssertEqual(try Data(contentsOf: first), delivered)
+    }
+
+    func testARowBeingRedoneIsNotAddedASecondTime() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
+
+        let gate = Gate()
+        env.stub.gate = gate
+        env.model.compress()
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 1)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+    }
+
+    // MARK: two things to say about one row
+
+    /// A redo that left an edited file alone, delivered under a new name and could not add text.
+    private func redoneBesideAnEditWithoutText() async throws -> (env: HeavyEnv, job: ToolJob) {
+        let (env, ocr) = try readingEnv()
+        let job = try await env.runToDone()
+        try notes.write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
+        ocr.recogniseError = OCRError.validationFailed
+        ocr.throwOnRecogniseCall = 2
+
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        return (env, job)
+    }
+
+    func testARedoThatMovesOnAndCannotAddTextSaysBoth() async throws {
+        let (env, job) = try await redoneBesideAnEditWithoutText()
+
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains("You changed"), note)
+        XCTAssertTrue(note.contains("Not searchable"), note)
+    }
+
+    func testAFailedSwitchKeepsWhatWasAlreadySaid() async throws {
+        let (env, job) = try await redoneBesideAnEditWithoutText()
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains("You changed"), note)
+        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(note.contains("Switch failed"), note)
+    }
+
+    func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+        // The rebuild comes back with neither of the pair that was asked for.
+        env.stub.script = { _, _ in
+            var outcome = RowOutcome(originalBytes: 9_000, finalBytes: HeavyEnv.heavyBytes,
+                                     compress: .compressed(before: 9_000, after: HeavyEnv.heavyBytes))
+            outcome.shippedVariant = .mrc
+            outcome.runnerUp = RetainedVariant(kind: .original, bytes: 9_000, searchable: false)
+            return .init(outcome: outcome, shippedBytes: HeavyEnv.heavyBytes, runnerUpBytes: 9_000)
+        }
+
+        await env.model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        XCTAssertNotEqual(new, url)
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains(new.lastPathComponent), note)
+        XCTAssertTrue(note.contains("no longer available"), note)
+    }
+
+    func testAVersionChosenAfterTheOriginalWasReplacedIsMeasuredAgainstItsSizeNow() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let replacement = try Data(contentsOf: try Fixtures.blankPDF())
+        try replacement.write(to: env.input, options: .atomic)
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        XCTAssertEqual(env.model.displayedSizes(for: job)?.before, replacement.count)
+    }
+
+    // MARK: removing and cancelling around work in flight
+
+    func testARowBeingRebuiltCannotBeRemoved() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+        await env.model.useVersion(.runnerUp, for: job)
+
+        env.model.remove(job)
+
+        XCTAssertEqual(env.model.jobs.count, 1)
+        await gate.open()
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+    }
+
+    /// A row that failed gave its names back, and a later file of the same name may hold them.
+    func testCancelKeepsAParkedVersionThatAnotherRowNowOwns() async throws {
+        let (env, ocr) = try readingEnv()
+        let model = env.model
+        env.stub.script = { call, _ in
+            call == 1
+                ? .init(outcome: RowOutcome(originalBytes: 9000, finalBytes: 9000,
+                                            compress: .noGain(bytes: 9000)),
+                        shippedBytes: nil, runnerUpBytes: nil)
+                : .init(outcome: .compressedHeavy(before: 9000, after: 1200, runnerUpBytes: 3400),
+                        shippedBytes: 1200, runnerUpBytes: 3400)
+        }
+        ocr.throwOnRecogniseCall = 1
+        let reading = Gate()
+        ocr.gate = reading
+        let first = try await addOne(env)
+        model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+        ocr.gate = nil
+
+        // A second file held in the engine keeps the run going.
+        let holding = Gate()
+        env.stub.gate = holding
+        let other = try Fixtures.blankPDF()
+        model.add([other])
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        env.stub.gate = nil
+        await reading.open()
+        try await waitUntil(timeout: 5) {
+            if case .failed = model.jobs.first(where: { $0.id == first })?.state { return true }
+            return false
+        }
+
+        let namesake = try elsewhere(env).appendingPathComponent(env.input.lastPathComponent)
+        try FileManager.default.copyItem(at: env.input, to: namesake)
+        model.add([namesake])
+        let third = try XCTUnwrap(model.jobs.last).id
+        try await waitUntil(timeout: 5) {
+            if case .done = model.jobs.first(where: { $0.id == third })?.state { return true }
+            return false
+        }
+        let job = try XCTUnwrap(model.jobs.first(where: { $0.id == third }))
+        let parked = try XCTUnwrap(model.versions(for: job)?.runnerUp?.url)
+
+        model.cancel()
+        await holding.open()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parked.path))
     }
 
     // MARK: drag during a run (spec §6.5)
@@ -174,8 +959,6 @@ final class QueueAdmissionTests: XCTestCase {
         let id = try await addOne(env)
         let reserved = try XCTUnwrap(model.reservedDelivery(for: id))
 
-        // A `.queued` row on purpose: `ToolQueue.remove` only removes those, so this is the one
-        // path where the row genuinely leaves the queue and its ledger entry with it.
         model.remove(try XCTUnwrap(model.jobs.first))
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertNil(model.reservedDelivery(for: id), "a removed row releases its reservations")
@@ -631,8 +1414,10 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(model.reservedAlternate(for: id), alternate,
                        "only the delivery name changes")
 
-        // The released `-compressed` name is free again for the next add.
-        let otherID = try await addOne(env)
+        // The released `-compressed` name is free again for the next file of that name.
+        let namesake = try elsewhere(env).appendingPathComponent(env.input.lastPathComponent)
+        try FileManager.default.copyItem(at: env.input, to: namesake)
+        let otherID = try await addOne(env, namesake)
         XCTAssertEqual(model.reservedDelivery(for: otherID), compressed)
 
         model.releaseDelivery(for: id)

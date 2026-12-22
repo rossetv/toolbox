@@ -99,7 +99,7 @@ enum OCROutcome: Equatable {
     /// The batch was cancelled between the legs: the compress delivery was atomic and is banked,
     /// so the row keeps its file and says so honestly (spec §6.5).
     case cancelled
-    /// Recognition failed, with the user-facing message.
+    /// The read, or adding its text to the file, failed — with the user-facing reason.
     case failed(String)
 }
 
@@ -132,8 +132,8 @@ struct RowOutcome: Equatable {
     /// a read that found nothing usable, a read cancelled between the legs, and a read that failed
     /// on an already-delivered file. All of these warn; none of them is a FAILED row, because the
     /// Problems footer's promise ("Files that failed were not touched at all") must stay true.
-    /// A variant that could not carry the text layer is shown through its own label (spec §6.4),
-    /// never through the row's state.
+    /// A parked variant that could not carry the text layer is shown through its own label alone;
+    /// when the delivered file could not, the read is `.failed` and the row warns too.
     var isDegraded: Bool {
         if case .skipped = compress { return true }
         if ocr == .tooFaint || ocr == .cancelled { return true }

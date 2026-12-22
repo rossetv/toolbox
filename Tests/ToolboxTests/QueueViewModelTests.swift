@@ -1007,10 +1007,14 @@ final class QueueViewModelTests: XCTestCase {
                        "clearFinished must discard runner-ups")
     }
 
-    /// Cancelling the batch reclaims a runner-up that a job wrote before the cancel landed (R15).
+    /// Cancelling the batch reclaims a second version written by a job that then delivered nothing.
+    /// One that did deliver is finished, and keeps both its files.
     func testCancelDiscardsRunnerUpReservations() async throws {
         let env = try HeavyEnv()
         let model = env.model
+        model.ocrOn = true
+        env.stub.script = { _, _ in .init(outcome: .noGain(bytes: 9000),
+                                          shippedBytes: nil, runnerUpBytes: HeavyEnv.normalBytes) }
         model.add([env.input])
         try await waitUntil(timeout: 5) { model.jobs.count == 1 }
 
@@ -1322,7 +1326,7 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
         model.preset = .balanced
         model.compress()
-        try await waitUntil(timeout: 5) { env.doneHeavyJob(model) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
 
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
@@ -1554,7 +1558,7 @@ final class QueueViewModelTests: XCTestCase {
         let instantID = try XCTUnwrap(model.jobs.first).id
 
         let unchangedID = try await env.addRow()
-        let armedID = try await env.addRow()
+        let armedID = try await env.addRow(try Fixtures.imagePDF())
         model.compress()  // both queued rows land at .balanced, same as the instant-switch row
         try await waitUntil(timeout: 5) { !model.isRunning }
         let unchangedShippedURL = try XCTUnwrap(model.versions(for: try XCTUnwrap(
@@ -2665,6 +2669,25 @@ final class QueueViewModelTests: XCTestCase {
                        "the retry must swap for real")
         XCTAssertEqual(try fileSize(deliveredURL), HeavyEnv.heavyBytes)
         XCTAssertNil(model.recompressErrors[job.id], "a successful retry clears the failure note")
+    }
+
+    func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        try await env.runToDone()
+        for preset in [CompressPreset.smallestSize, .maximumQuality] {
+            if preset == .maximumQuality { env.stub.throwOnCall = env.stub.callCount + 1 }
+            model.preset = preset
+            model.compress()
+            try await waitUntil(timeout: 5) { !model.isRunning }
+        }
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.recompressErrors[job.id])
+
+        await model.useVersion(.previous, for: job)
+
+        XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
+        XCTAssertNil(model.recompressErrors[job.id])
     }
 
     /// The `.runnerUp` half of the same failure: the parked file here is the row's OWN runner-up,

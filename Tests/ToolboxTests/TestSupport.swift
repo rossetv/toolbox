@@ -461,6 +461,8 @@ struct HeavyEnv {
         try await waitUntil(timeout: 5) { model.jobs.count == 1 }
         model.compress()
         try await waitUntil(timeout: 5) { doneHeavyJob(model) != nil }
+        // A row is done a moment before its run is, and until then the model refuses the next step.
+        try await waitUntil(timeout: 5) { !model.isRunning }
         return try XCTUnwrap(doneHeavyJob(model))
     }
 }
