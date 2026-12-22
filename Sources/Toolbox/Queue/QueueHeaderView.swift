@@ -31,28 +31,28 @@ struct QueueHeaderView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHoveringEllipsis = false
     @State private var isHoveringDestination = false
-    @State private var turns = TurnCounter<Look>()
 
     private enum Look { case ready, working, result }
 
     private static let titleHeight: CGFloat = 28
-    private static let chipsHeight: CGFloat = 30
+    private static let chipsHeight: CGFloat = 32
     private static let barHeight: CGFloat = 6
     private static let gap: CGFloat = 14
 
     var body: some View {
         room
             .overlay(alignment: .topLeading) {
-                CrossFade(turn: turns.turn(for: look)) {
-                    content.frame(maxWidth: .infinity, alignment: .leading)
-                }
+                content
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Swapped in one frame, so old and new words never show through each other.
+                    .id(look)
+                    .transition(.identity)
             }
             .padding(.horizontal, Theme.Spacing.large)
             .padding(.top, 20)
             .padding(.bottom, look == .ready ? 14 : look == .working ? 16 : 11)
-            // The taller side is uncovered as the header grows and covered as it shrinks. With
-            // Reduce Motion the height changes at once, so the old side fades uncut.
-            .clipShape(Rectangle().inset(by: reduceMotion ? -Self.chipsHeight : 0))
+            // What does not fit yet is uncovered as the header grows.
+            .clipped()
             .onChange(of: state) { old, new in
                 guard Self.announces(from: old, to: new) else { return }
                 AccessibilityNotification.Announcement(Self.spoken(model.settled)).post()
@@ -69,8 +69,8 @@ struct QueueHeaderView: View {
         }
     }
 
-    /// The height the header needs, apart from what is drawn: a side that is still fading out then
-    /// takes no room, and the height goes straight from the old to the new.
+    /// The height the header needs, apart from what is drawn: what is drawn swaps at once, while
+    /// the height moves from the old to the new.
     private var room: some View {
         VStack(alignment: .leading, spacing: 3) {
             Color.clear.frame(height: Self.titleHeight)
@@ -337,9 +337,7 @@ private struct HeadlineMark: View {
             .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
             .onAppear {
                 guard !reduceMotion else { hasAppeared = true; return }
-                // Once the header it replaces has faded enough for the pop to be seen.
-                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)
-                    .delay(ScreenFade.duration / 2)) { hasAppeared = true }
+                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)) { hasAppeared = true }
             }
             .accessibilityHidden(true)
     }

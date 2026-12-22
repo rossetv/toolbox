@@ -18,19 +18,19 @@ struct QueueFooterView: View {
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
-    @State private var turns = TurnCounter<Bool>()
     @State private var folderMenu = PopUpMenu.Anchor()
     /// The last estimate that covered every file then ready.
     @State private var held: Estimate?
 
     var body: some View {
-        CrossFade(turn: turns.turn(for: state == .empty ? nil : state == .working)) {
-            HStack(spacing: Theme.Spacing.medium) {
-                leading.frame(maxWidth: .infinity, alignment: .leading)
-                // The buttons keep their words on one line; the text beside them gives way.
-                trailing.fixedSize()
-            }
+        HStack(spacing: Theme.Spacing.medium) {
+            leading.frame(maxWidth: .infinity, alignment: .leading)
+            // The buttons keep their words on one line; the text beside them gives way.
+            trailing.fixedSize()
         }
+        // Swapped in one frame, so old and new words never show through each other.
+        .id(state == .working)
+        .transition(.identity)
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.vertical, Theme.Spacing.medium)
         .background(Theme.Colors.surface)
