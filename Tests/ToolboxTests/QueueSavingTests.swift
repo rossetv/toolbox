@@ -630,6 +630,18 @@ final class QueueSavingTests: XCTestCase {
         }
     }
 
+    func testAVersionThatHadTextIsReadAgainWithTextTurnedOff() async throws {
+        let desk = try await finished(text: true)
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+        desk.model.ocrOn = false
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(desk.row?.searchableByCard[.shipped], true)
+        XCTAssertEqual(desk.reader.recogniseCallCount, 2)
+    }
+
     /// The slot's own quality, not that of the version in use.
     func testAVersionIsMadeAgainAtTheQualityItHad() async throws {
         let desk = try await finished()

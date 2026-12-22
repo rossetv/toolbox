@@ -2583,11 +2583,12 @@ final class QueueViewModel: ObservableObject {
     private func rerunOCRLeg(for id: ToolJob.ID, original: URL, compressedFrom source: FileStamp?,
                              winner: URL, runnerUp: URL?,
                              from sliceStart: Double? = nil,
+                             evenWithTextOff: Bool = false,
                              outcome: inout RowOutcome,
                              started: () -> Void = {},
                              report: @escaping @Sendable (Double) -> Void)
         async -> [VersionCardKey: Bool] {
-        guard effectiveVerbs(for: id).ocr, let ocrEngine else { return [:] }
+        guard evenWithTextOff || effectiveVerbs(for: id).ocr, let ocrEngine else { return [:] }
         // By default the trailing half of the row's composed ring — the compress leg took the
         // leading half (`runPass`'s split, which the re-run paths mirror so the row's label and ETA
         // describe the leg actually running rather than the one its last batch left behind).
@@ -3694,7 +3695,9 @@ final class QueueViewModel: ObservableObject {
         // The compress leg's slice of the row's ring, exactly as the batch and quality-re-run paths
         // divide it — a row re-running here shows a label and an ETA for the leg actually in
         // flight, not the one its last batch left behind.
-        let compressWeight = effectiveVerbs(for: id).ocr ? Self.compressLegWeight : 1.0
+        // Text the lost version had is read again, whether or not text is still on.
+        let hadText = versionStore.versions(for: id)?.searchableByCard[.runnerUp] == true
+        let compressWeight = hadText || effectiveVerbs(for: id).ocr ? Self.compressLegWeight : 1.0
         legSpans[id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
         var outcome: RowOutcome
         do {
@@ -3747,7 +3750,8 @@ final class QueueViewModel: ObservableObject {
         var searchable = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
         if wanted.variant != .original {
             let read = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
-                                         winner: made, runnerUp: nil, outcome: &outcome, report: report)
+                                         winner: made, runnerUp: nil, evenWithTextOff: hadText,
+                                         outcome: &outcome, report: report)
             searchable = read[.shipped]
             if let original = read[.originalReference] {
                 versionStore.setSearchable(original, card: .originalReference, for: id)
