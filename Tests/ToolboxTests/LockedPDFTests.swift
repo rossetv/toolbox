@@ -211,6 +211,44 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
+    func testWhatPDFKitDropsFromAPageIsNamed() throws {
+        func note(_ entries: String) -> String { "/Annots [<< /Type /Annot /Rect [10 10 60 60] \(entries) >>]" }
+        let script = "<< /S /JavaScript /JS (1) >>"
+        let web = "/S /URI /URI (https://example.invalid)"
+        let losses: [(page: String, catalog: String, part: LockedPDF.Part)] = [
+            ("/UserUnit 2", "", .other),
+            ("/Trans << /S /Wipe >>", "", .other),
+            ("/AA << /O \(script) >>", "", .other),
+            ("", "/Lang (en-GB)", .other),
+            ("", "/MarkInfo << /Marked false >>", .other),
+            ("", "/PieceInfo << /Made << /LastModified (D:20200101) >> >>", .other),
+            ("", "/OpenAction \(script)", .other),
+            (note("/Subtype /Widget /FT /Sig /T (s) /V << /Type /Sig /Contents <00> >>"), "", .form),
+            (note("/Subtype /RichMedia"), "", .notes),
+            (note("/Subtype /3D"), "", .notes),
+            (note("/Subtype /Screen"), "", .notes),
+            (note("/Subtype /Ink /InkList [[10 10 60 60]] /CA 0.5"), "", .notes),
+            (note("/Subtype /Redact /OverlayText (gone)"), "", .notes),
+            (note("/Subtype /Link /A \(script)"), "", .links),
+            (note("/Subtype /Link /A << /S /Launch /F (a.pdf) >>"), "", .links),
+            (note("/Subtype /Link /A << /S /GoToR /F (a.pdf) /D [0 /Fit] >>"), "", .links),
+            (note("/Subtype /Link /A << \(web) /Next \(script) >>"), "", .links),
+            (note("/Subtype /Link /A << \(web) >> /AA << /E \(script) >>"), "", .links),
+        ]
+        for loss in losses {
+            let file = try locking(document(page: loss.page, catalog: loss.catalog))
+            XCTAssertThrowsError(try LockedPDF(opening: file, password: password).plainCopy(in: folder),
+                                 loss.page + loss.catalog) {
+                XCTAssertEqual($0 as? LockedPDF.Failure, .wouldLose([loss.part]), loss.page + loss.catalog)
+            }
+        }
+
+        let file = try locking(document(page: note("/Subtype /Link /A << \(web) >>"), catalog: "/OpenAction [3 0 R /Fit]"))
+        let copy = try LockedPDF(opening: file, password: password).plainCopy(in: folder)
+        XCTAssertEqual(PDFDocument(url: copy)?.page(at: 2)?.annotations.first?.url,
+                       URL(string: "https://example.invalid"))
+    }
+
     // MARK: - Locking again
 
     func testAFinishedFileIsLockedWithTheSamePassword() throws {
@@ -402,6 +440,39 @@ final class LockedPDFTests: XCTestCase {
         let text = String(decoding: try Data(contentsOf: file), as: Unicode.ASCII.self)
         let match = try XCTUnwrap(text.range(of: #"/Encrypt \d+ 0 R"#, options: .regularExpression))
         return try XCTUnwrap(Int(text[match].split(separator: " ")[1]))
+    }
+
+    /// Five pages, of which the one at `index` can differ from the others. The first, the second and
+    /// the last are those a comparison draws.
+    private func document(index: Int = 2, page: String = "", content: String = "10 10 30 30 re f",
+                          inner: String = "10 60 30 30 re f", imageRows: Int = 2,
+                          catalog: String = "") throws -> URL {
+        let resources = "/Resources << /XObject << /X 9 0 R /I 10 0 R >> >>"
+        let pages = (0..<5).map { number in
+            Fixtures.rawObject(3 + number, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \(resources) "
+                + (number == index ? "/Contents 11 0 R \(page) >>" : "/Contents 8 0 R >>"))
+        }
+        let rest = " /X Do q 40 0 0 40 100 100 cm /I Do Q"
+        return try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R \(catalog) >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 >>"),
+            Fixtures.rawStream(8, body: Data("10 10 30 30 re f\(rest)".utf8)),
+            Fixtures.rawStream(9, body: Data(inner.utf8), extraKeys: "/Type /XObject /Subtype /Form "
+                + "/BBox [0 0 200 200] /Resources << /Font << /F << /Type /Font /Subtype /Type1 "
+                + "/BaseFont /Helvetica >> >> >>"),
+            Fixtures.rawStream(10, body: Data(repeating: 0x40, count: 2 * imageRows), extraKeys: "/Type /XObject "
+                + "/Subtype /Image /Width 2 /Height \(imageRows) /ColorSpace /DeviceGray /BitsPerComponent 8"),
+            Fixtures.rawStream(11, body: Data((content + rest).utf8)),
+        ] + pages, root: 1, name: "five.pdf")
+    }
+
+    private func locking(_ file: URL) throws -> URL {
+        let url = try Fixtures.uniqueURL("locked.pdf")
+        let document = try XCTUnwrap(PDFDocument(url: file))
+        XCTAssertTrue(document.write(to: url, withOptions: [
+            .ownerPasswordOption: LockedFixtures.ownerPassword, .userPasswordOption: password,
+        ]))
+        return url
     }
 
     /// The parts `LockedFixtures.aes256PDF` can carry. `file` must open for anyone.

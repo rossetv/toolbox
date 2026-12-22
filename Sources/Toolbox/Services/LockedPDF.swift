@@ -58,7 +58,8 @@ struct LockedPDF {
         case form
         case attachments
         case bookmarks
-        case links = "links between pages"
+        case links
+        case notes = "notes and media"
         case pageNumbers = "page numbering"
         case tags = "accessibility tags"
         case layers
@@ -161,7 +162,9 @@ struct LockedPDF {
     /// A new file in `folder` with no encryption at all, which text can be appended to.
     ///
     /// Throws `.wouldLose` when it could only be made page by page and the document has parts that
-    /// would not survive that. How the file asks to be shown, and its XMP metadata, are not counted.
+    /// would not survive that. Not counted: how the file asks to be shown, its XMP metadata and
+    /// custom properties, page thumbnails, the exact outline of a web link, and a transparency group
+    /// around a whole page.
     func plainCopy(in folder: URL) throws -> URL {
         // PDFKit drops an AES-256 lock opened with the user password, and keeps every other.
         if let whole = try? writePlain(document, in: folder, redrawn: false) { return whole }
@@ -304,7 +307,7 @@ struct LockedPDF {
         return isClose(new.bounds(for: .mediaBox), old.bounds(for: .mediaBox))
             && isClose(new.bounds(for: .cropBox), old.bounds(for: .cropBox))
             && new.rotation == old.rotation
-            && notes(on: new).count == notes(on: old).count
+            && noteCount(new) == noteCount(old)
             && images(on: new, stored: !redrawn) == images(on: old, stored: !redrawn)
     }
 
@@ -370,13 +373,19 @@ struct LockedPDF {
         return images.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
-    private static func notes(on page: PDFPage) -> [CGPDFDictionaryRef] {
+    private static func noteCount(_ page: PDFPage) -> Int {
+        page.pageRef?.dictionary.flatMap(noteList).map(CGPDFArrayGetCount) ?? 0
+    }
+
+    private static func noteList(of page: CGPDFDictionaryRef) -> CGPDFArrayRef? {
         var notes: CGPDFArrayRef?
-        guard let page = page.pageRef?.dictionary,
-              CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { return [] }
-        return (0..<CGPDFArrayGetCount(notes)).compactMap { index in
+        return CGPDFDictionaryGetArray(page, "Annots", &notes) ? notes : nil
+    }
+
+    private static func notes(in list: CGPDFArrayRef) -> [CGPDFDictionaryRef] {
+        (0..<CGPDFArrayGetCount(list)).compactMap { index in
             var note: CGPDFDictionaryRef?
-            return CGPDFArrayGetDictionary(notes, index, &note) ? note : nil
+            return CGPDFArrayGetDictionary(list, index, &note) ? note : nil
         }
     }
 
@@ -421,24 +430,48 @@ extension LockedPDF {
             case "PageLabels": parts.append(.pageNumbers)
             case "StructTreeRoot": parts.append(.tags)
             case "OCProperties": parts.append(.layers)
+            case "OpenAction":
+                // A place to open at, unless it is an action, which may be a script.
+                if value != nil { parts.append(.other) }
             case "Type", "Pages", "Version", "Extensions", "PageMode", "PageLayout",
-                 "ViewerPreferences", "OpenAction", "Lang", "MarkInfo", "Metadata", "PieceInfo": continue
+                 "ViewerPreferences", "Metadata": continue
             default: parts.append(.other)
             }
         }
-        if (0..<document.pageCount).contains(where: { document.page(at: $0).map(hasLinkInside) ?? false }) {
-            parts.append(.links)
+        // Pages may share one list of notes, so that reading it for each would never end.
+        var seen: Set<CGPDFArrayRef> = []
+        for index in 0..<document.pageCount {
+            autoreleasepool {
+                guard let page = document.page(at: index)?.pageRef?.dictionary else { return parts.append(.other) }
+                if !keptPageKeys.isSuperset(of: keys(of: page)) { parts.append(.other) }
+                if let list = noteList(of: page), seen.insert(list).inserted {
+                    parts += Set(notes(in: list).compactMap(partLost))
+                }
+            }
         }
         return Part.allCases.filter(parts.contains)
     }
 
-    /// Whether something on the page leads to another place in the document.
-    private static func hasLinkInside(_ page: PDFPage) -> Bool {
-        notes(on: page).contains { note in
+    private static let keptPageKeys: Set<String> = [
+        "Type", "Parent", "Resources", "Contents", "Annots", "Rotate", "LastModified", "Thumb",
+        "Metadata", "Group", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox",
+    ]
+
+    /// What goes with a note on a page. Only a plain web link is known to survive; PDFKit writes the
+    /// others anew without all they had.
+    private static func partLost(with note: CGPDFDictionaryRef) -> Part? {
+        switch name("Subtype", in: note) {
+        case "Link":
+            let entries = keys(of: note)
+            guard entries.contains("A") || entries.contains("Dest") || entries.contains("AA") else { return nil }
             var action: CGPDFDictionaryRef?
-            if CGPDFDictionaryGetDictionary(note, "A", &action), let action,
-               name("S", in: action) == "GoTo" { return true }
-            return keys(of: note).contains("Dest")
+            guard !entries.contains("Dest"), !entries.contains("AA"),
+                  CGPDFDictionaryGetDictionary(note, "A", &action), let action,
+                  name("S", in: action) == "URI", !keys(of: action).contains("Next") else { return .links }
+            return nil
+        case "Widget": return .form
+        case "FileAttachment": return .attachments
+        default: return .notes
         }
     }
 
