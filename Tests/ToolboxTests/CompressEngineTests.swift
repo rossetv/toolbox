@@ -352,7 +352,8 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
-    private static let unclosed = "Unrecoverable error on closing pdfwrite device"
+    private static let unclosed = 
+        "GPL Ghostscript 10.07.1: ERROR: ioerror (-12) on closing pdfwrite device."
 
     /// A full disk can also leave gs reporting success with a cut-off file, which is only found out
     /// when the output is checked. The input is large enough that four times its size is well over
