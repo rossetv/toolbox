@@ -8,9 +8,8 @@
 import AppKit
 import SwiftUI
 
-/// The window's top strip across every non-empty screen state: screen 03's title + verb chips +
-/// save-destination row, screen 05's working title + progress bar, and screens 06/10's big
-/// finished/problems headlines. Owns the `⋯` button and its three-item menu (Recent batches…,
+/// The window's top strip: the file count, verb chips and save destination while files are ready,
+/// the progress bar while a run is on, and otherwise the result and its detail line. Owns the `⋯` button and its three-item menu (Recent batches…,
 /// Where files are saved…, About Toolbox) in every state that shows it.
 struct QueueHeaderView: View {
     @ObservedObject var model: QueueViewModel
@@ -39,8 +38,8 @@ struct QueueHeaderView: View {
             // time, not edited copy: each settles down from a little above once the last has gone,
             // the handoff's own `landHead`. The animation is `QueueView`'s, scoped to `screenState`.
             titleRow
-                .transition(.swapping(.opacity.combined(with: .offset(y: -8)), reduceMotion: reduceMotion))
-            if state == .ready {
+                .transition(fading(.opacity.combined(with: .offset(y: -8))))
+            if showsChips {
                 HStack(spacing: 8) {
                     VerbChip(title: "Compress", suffix: model.compressOn ? model.preset.title : nil,
                              isOn: model.compressOn, icon: Image(systemName: "arrow.down.right.and.arrow.up.left"),
@@ -65,7 +64,7 @@ struct QueueHeaderView: View {
                 // growing or shrinking, or the two overlap.
                 .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion),
                            value: [model.compressOn, model.ocrOn])
-                .transition(.swapping(.opacity.combined(with: .offset(y: -6)), reduceMotion: reduceMotion))
+                .transition(fading(.opacity.combined(with: .offset(y: -6))))
             }
             if state == .working, let progress = model.batchProgress {
                 CapsuleProgressBar(fraction: progress.fraction)
@@ -77,44 +76,116 @@ struct QueueHeaderView: View {
         }
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.top, 20)
-        .padding(.bottom, state == .ready ? 14 : 16)
+        .padding(.bottom, showsChips ? 14 : state == .working ? 16 : 11)
+        .onChange(of: state) { old, new in
+            guard Self.announces(from: old, to: new) else { return }
+            AccessibilityNotification.Announcement(Self.spoken(model.settled)).post()
+        }
+    }
+
+    private var showsChips: Bool {
+        state != .empty && state != .working && model.settled.groups.contains { $0.kind == .ready }
+    }
+
+    /// With Reduce Motion nothing slides, but what arrives still fades in.
+    private func fading(_ entrance: AnyTransition) -> AnyTransition {
+        guard reduceMotion else { return .swapping(entrance, reduceMotion: false) }
+        return .asymmetric(insertion: .opacity.animation(.easeOut(duration: Theme.Motion.hover)),
+                           removal: .identity)
     }
 
     @ViewBuilder
     private var titleRow: some View {
         switch state {
         case .empty: EmptyView()
-        case .ready: readyTitleRow
         case .working: workingTitleRow
-        case .finished: bigHeadline(kind: .finished, headline: finishedHeadline, subtitle: finishedSubtitle)
-        case .problems: bigHeadline(kind: .warn, headline: problemsHeadline, subtitle: problemsSubtitle)
+        case .ready, .finished, .problems:
+            let list = model.settled
+            if showsChips { readyTitleRow(list) } else { resultTitle(list) }
         }
     }
 
-    // MARK: Ready (screen 03)
+    // MARK: Files ready to start
 
-    private var readyTitleRow: some View {
-        HStack(alignment: .lastTextBaseline) {
-            Text(QueueByteFormat.count(model.pendingCount, "file"))
-                .themeFont(.windowHeadline).foregroundStyle(Theme.Colors.text)
-            if totalInputBytes > 0 {
-                Text(QueueByteFormat.string(totalInputBytes))
-                    .themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
+    private func readyTitleRow(_ list: SettledList) -> some View {
+        row {
+            headline(list.headline)
+            Text(list.details.map(\.text).joined(separator: " \u{00B7} "))
+                .themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
+        } links: {
+            links(list)
+        }
+    }
+
+    // MARK: A result
+
+    private func resultTitle(_ list: SettledList) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            row {
+                HeadlineMark(mark: list.mark).id(list.mark)
+                headline(list.headline)
+            } links: {
+                links(list)
             }
+            Text(Self.line(list.details))
+                .themeFont(.body13).foregroundStyle(Theme.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(Self.spoken(list.details.map(\.text).joined(separator: ", ")))
+        }
+    }
+
+    private static func line(_ details: [SettledList.Detail]) -> AttributedString {
+        var line = AttributedString()
+        for (index, detail) in details.enumerated() {
+            if index > 0 { line += AttributedString(" \u{00B7} ") }
+            var part = AttributedString(detail.text)
+            if detail.isStrong {
+                part.inlinePresentationIntent = .stronglyEmphasized
+                part.foregroundColor = Theme.Colors.text
+            }
+            line += part
+        }
+        return line
+    }
+
+    /// The title and its links on one line, so the links never float above the headline.
+    private func row(@ViewBuilder title: () -> some View,
+                     @ViewBuilder links: () -> some View) -> some View {
+        HStack(spacing: 10) {
+            title()
             Spacer(minLength: Theme.Spacing.small)
-            LinkButton(title: "+ Add", action: onAdd)
-            if model.canClearFinished {
-                LinkButton(title: "⊗ Clear", action: onClear)
-            }
-            ellipsisMenu
+            HStack(spacing: 18) { links() }.fixedSize()
         }
+        .frame(minHeight: 28)
     }
 
-    /// Only still-pending rows: a `.done`/`.failed` row that shares this screen with fresh ones
-    /// (Add More on a finished batch, spec §7) already ran and contributes nothing to a figure
-    /// meant to describe what Start is about to do.
-    private var totalInputBytes: Int {
-        model.pendingJobs.compactMap { QueueByteFormat.size(of: $0) }.reduce(0, +)
+    private func headline(_ text: String) -> some View {
+        Text(text)
+            .themeFont(.windowHeadline).foregroundStyle(Theme.Colors.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private func links(_ list: SettledList) -> some View {
+        if list.offersAdd { LinkButton(title: "+ Add", action: onAdd) }
+        if model.canClearFinished { LinkButton(title: "Clear", action: onClear) }
+        ellipsisMenu
+    }
+
+    /// The headline, detail line and where the files are, as one thing to hear.
+    static func spoken(_ list: SettledList) -> String {
+        spoken(([list.headline] + list.details.map(\.text) + [list.place])
+            .filter { !$0.isEmpty }.joined(separator: ". "))
+    }
+
+    private static func spoken(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{2192}", with: "to")
+    }
+
+    /// Only the end of a run is news; the list changing afterwards is the person's own doing.
+    static func announces(from old: QueueScreenState, to new: QueueScreenState) -> Bool {
+        old == .working && new != .working && new != .empty
     }
 
     private var ocrLanguageDisplay: String {
@@ -173,106 +244,31 @@ struct QueueHeaderView: View {
     // MARK: Working (screen 05)
 
     private var workingTitleRow: some View {
-        HStack(alignment: .lastTextBaseline) {
-            Text("Working on \(QueueByteFormat.count(model.jobs.count, "file"))")
-                .themeFont(.windowHeadline).foregroundStyle(Theme.Colors.text)
+        row {
+            headline(Self.workingTitle(model: model))
             if let progress = model.batchProgress {
-                Text(workingStatusText(progress))
+                Text(Self.workingStatus(fraction: progress.fraction, etaSeconds: progress.etaSeconds))
                     .themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
             }
-            Spacer(minLength: Theme.Spacing.small)
-            LinkButton(title: "Cancel", action: onCancel)
-        }
-    }
-
-    private func workingStatusText(_ progress: BatchProgress) -> String {
-        // This text renders only on screen 05 (`state == .working`), so the batch is by
-        // definition not finished yet — a row's own live fraction can round to 100 a beat before
-        // its terminal state lands (e.g. OCR's last-page report), and the honest-progress rule
-        // (spec §6.8) forbids a done-claim ahead of reality.
-        let percent = min(99, Int((progress.fraction * 100).rounded()))
-        guard let eta = progress.etaSeconds else { return "\(percent)%" }
-        return "\(percent)% · about \(QueueByteFormat.count(eta, "second")) left"
-    }
-
-    // MARK: Finished / Problems big headlines (composed here directly — no handoff component)
-
-    private enum HeadlineKind { case finished, warn }
-
-    @ViewBuilder
-    private func bigHeadline(kind: HeadlineKind, headline: String, subtitle: String) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            headlineGlyph(kind)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(headline).themeFont(.windowHeadline).foregroundStyle(Theme.Colors.text)
-                Text(subtitle).themeFont(.body13).foregroundStyle(Theme.Colors.textSecondary)
-            }
-            Spacer(minLength: Theme.Spacing.small)
-            // The same link the Ready header carries, on the same condition: a finished batch had
-            // no way to empty the list at all — the only Clear lived on a screen you could reach
-            // only by adding MORE files to the batch you wanted rid of.
-            if model.canClearFinished {
-                LinkButton(title: "⊗ Clear", action: onClear)
-            }
-            ellipsisMenu
-        }
-    }
-
-    /// The filled disc + glyph screen 06/10 use — deliberately NOT `StatusIndicator`, whose
-    /// `.warn` case is a different (outline) shape reserved for row-level degraded outcomes; see
-    /// its doc comment.
-    private func headlineGlyph(_ kind: HeadlineKind) -> some View {
-        let (tint, symbol): (Color, String) = kind == .finished
-            ? (Theme.Colors.success, "checkmark") : (Theme.Colors.warn, "exclamationmark")
-        return HeadlineGlyphPop(tint: tint, symbol: symbol)
-    }
-
-    /// DESIGN.md §8's `checkPop` (scale 0.4→1.16→1, 0.45s) — the header disc, undelayed; the row
-    /// checks (`StatusIndicator.filledCheck`) carry the pinned 0.25s delay behind this one.
-    private struct HeadlineGlyphPop: View {
-        let tint: Color
-        let symbol: String
-
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @State private var hasAppeared = false
-
-        var body: some View {
-            ZStack {
-                Circle().fill(tint)
-                Image(systemName: symbol).font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
-            }
-            .frame(width: 30, height: 30)
-            .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
-            .onAppear {
-                guard !reduceMotion else { hasAppeared = true; return }
-                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)) { hasAppeared = true }
+        } links: {
+            if model.isStopping {
+                Text("Stopping\u{2026}").themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
+            } else {
+                LinkButton(title: "Cancel", action: onCancel)
             }
         }
     }
 
-    private var finishedHeadline: String {
-        let saved = model.batchProgress?.savedSoFarBytes ?? 0
-        if saved > 0 { return "\(QueueByteFormat.string(saved)) lighter" }
-        // All-OCR / no-savings batch (spec §6.3): never "0 MB lighter" — the searchable count
-        // carries the headline instead.
-        let searchable = model.searchableRowCount
-        return searchable > 0 ? "\(QueueByteFormat.count(searchable, "file")) now searchable" : "Already optimised"
+    /// The files in this run, not every row in the list.
+    static func workingTitle(model: QueueViewModel) -> String {
+        "Working on \(QueueByteFormat.count(model.runTotalCount, "file"))"
     }
 
-    private var finishedSubtitle: String {
-        var before = 0, after = 0, files = 0
-        for job in model.jobs {
-            guard let sizes = model.displayedSizes(for: job) else { continue }
-            before += sizes.before; after += sizes.after; files += 1
-        }
-        let totals = files > 0 ? "\(QueueByteFormat.string(before)) → \(QueueByteFormat.string(after)) across \(QueueByteFormat.count(files, "file"))" : QueueByteFormat.count(model.jobs.count, "file")
-        let searchable = model.searchableRowCount
-        guard searchable > 0 else { return "\(totals)." }
-        return "\(totals). \(searchable == 1 ? "One is" : "\(searchable) are") now searchable."
-    }
-
-    private var problemsHeadline: String {
-        Self.problemsHeadline(jobs: model.jobs, inspections: model.inspections, skipped: model.skippedRows)
+    /// Never 100%: a row's own fraction can round to it before the row has landed.
+    static func workingStatus(fraction: Double, etaSeconds: Int?) -> String {
+        let percent = min(99, Int((fraction * 100).rounded()))
+        guard let etaSeconds else { return "\(percent)%" }
+        return "\(percent)% \u{00B7} about \(DurationText.short(etaSeconds)) left"
     }
 
     /// Delivered-of-total (spec §7): the numerator counts only rows that actually delivered
@@ -285,12 +281,6 @@ struct QueueHeaderView: View {
                                  skipped: Set<ToolJob.ID> = []) -> String {
         let done = jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skipped) == .delivered }.count
         return "\(done) of \(jobs.count) files done"
-    }
-
-    private var problemsSubtitle: String {
-        Self.problemsSubtitle(jobs: model.jobs, inspections: model.inspections,
-                              skipped: model.skippedRows,
-                              savedSoFarBytes: model.batchProgress?.savedSoFarBytes ?? 0)
     }
 
     /// Rows needing the user's attention: a run-time failure, or an add-time problem
@@ -337,6 +327,46 @@ struct QueueHeaderView: View {
         .continuousHover($isHoveringEllipsis)
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringEllipsis)
         .accessibilityLabel("More")
+    }
+}
+
+/// The result's mark, which VoiceOver skips: the headline beside it already says it.
+private struct HeadlineMark: View {
+    let mark: SettledList.Mark
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasAppeared = false
+
+    var body: some View {
+        shape
+            .frame(width: 22, height: 22)
+            // DESIGN.md §8's `checkPop`.
+            .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
+            .onAppear {
+                guard !reduceMotion else { hasAppeared = true; return }
+                withAnimation(.spring(response: Theme.Motion.checkPop, dampingFraction: 0.58)) { hasAppeared = true }
+            }
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var shape: some View {
+        switch mark {
+        case .done: disc(Theme.Colors.success, "checkmark", .white)
+        case .note: disc(Theme.Colors.warn, "exclamationmark", Color(hex: 0x1D1D1F))
+        case .same: disc(Theme.Colors.textTertiary, "minus", Theme.Colors.surface)
+        case .stopped: disc(Theme.Colors.textTertiary, "pause.fill", Theme.Colors.surface)
+        case .blocked:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .resizable().scaledToFit().foregroundStyle(Theme.Colors.danger)
+        }
+    }
+
+    private func disc(_ tint: Color, _ symbol: String, _ ink: Color) -> some View {
+        ZStack {
+            Circle().fill(tint)
+            Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(ink)
+        }
     }
 }
 
