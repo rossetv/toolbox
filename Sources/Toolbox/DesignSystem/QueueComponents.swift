@@ -706,6 +706,7 @@ struct QueueRow<Trailing: View>: View {
         // Contained, never combined: combining makes the first button among the children the
         // row's press, which could remove or skip the file.
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(name)
     }
 
     @ViewBuilder
@@ -717,6 +718,7 @@ struct QueueRow<Trailing: View>: View {
                 Color.clear.accessibilityElement().accessibilityLabel(accessibilityLabel)
             }
         }
+        .accessibilityInputLabels([name])
         .accessibilityValue(speech.value)
         .accessibilityActions {
             ForEach(speech.actions, id: \.title) { action in
@@ -831,10 +833,10 @@ struct QueueRow<Trailing: View>: View {
         isActive ? Theme.Colors.accent : Theme.Colors.textTertiary
     }
 
+    /// Without the name, which the row's group already says.
     private var accessibilityLabel: String {
-        var label = "\(name), \(meta)"
-        if let metaAccent { label += ", \(metaAccent.text)" }
-        return label
+        guard let metaAccent else { return meta }
+        return "\(meta), \(metaAccent.text)"
     }
 }
 
