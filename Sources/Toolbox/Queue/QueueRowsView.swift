@@ -41,8 +41,9 @@ enum QueueByteFormat {
 
     @MainActor static func size(of job: ToolJob) -> Int? {
         if let known = sizes[job.id], known.url == job.url { return known.bytes }
-        // A fresh URL value: `URL` caches resource values of its own.
-        let url = URL(fileURLWithPath: job.url.path)
+        // A fresh URL value, as `URL` caches resource values of its own, and not a link, which
+        // reports its own size.
+        let url = job.url.canonical
         guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
         sizes[job.id] = (job.url, bytes)
         return bytes
@@ -133,11 +134,24 @@ enum QueueListItem: Identifiable {
         return !isAtTop && returnsToTop(from: old.top, to: new.top)
     }
 
-    /// Whether group names come or go. A list at its top is then scrolled back to it, or it would
-    /// keep its first row in place and leave that row under the pinned name.
+    /// The empty line above the first one.
+    static func lead(hasHeadings: Bool) -> CGFloat {
+        (hasHeadings ? GroupHeading.space : Theme.Spacing.medium) - spacing
+    }
+
+    /// Whether the list is at its top: some of its empty first line is in view. Not at exactly 0,
+    /// since the scroll place creeps by a few points on its own while the header above changes
+    /// height.
+    static func isAtTop(contentMinY: CGFloat) -> Bool {
+        contentMinY > -lead(hasHeadings: true)
+    }
+
+    /// Whether group names come or go, or a run starts or ends. A list at its top is then scrolled
+    /// back to it, or it would keep its first row in place and leave that row under the pinned
+    /// name. At every start and end, so that what the header adds to the scroll place never sums up.
     static func staysAtTop(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
         func headings(_ ids: [ID]) -> [ID] { ids.filter { if case .heading = $0 { true } else { false } } }
-        return isAtTop && headings(old.ids) != headings(new.ids)
+        return isAtTop && (headings(old.ids) != headings(new.ids) || (old.top == nil) != (new.top == nil))
     }
 
     /// Whether the list changes at once, with no travel and no fade: with Reduce Motion as a run
@@ -256,8 +270,12 @@ private final class ListHistory {
 }
 
 private struct GroupHeading: View {
+    static let space: CGFloat = 14
+
     let group: SettledList.Group
     let isWide: Bool
+    /// The space above the name.
+    var space = Self.space
     let onSkipAll: () -> Void
 
     var body: some View {
@@ -272,7 +290,7 @@ private struct GroupHeading: View {
             if isWide { Spacer(minLength: 0) }
         }
         .padding(.horizontal, 12)
-        .padding(.top, 14)
+        .padding(.top, space)
         .padding(.bottom, 8)
     }
 }
@@ -349,10 +367,17 @@ struct QueueRowsView: View {
                 // Lazy, so a long queue builds and animates only the rows on screen. One flat
                 // `ForEach`: a row changing `Section` would be removed and built again.
                 LazyVStack(spacing: QueueListItem.spacing) {
+                    // A lazy stack keeps its first line in view where it is when others come above
+                    // it. This one is always first, so a list at its top stays there.
+                    Color.clear.frame(height: QueueListItem.lead(hasHeadings: hasHeadings))
                     ForEach(items) { item in
-                        line(item, isFirst: item.id == ids.first, isWide: isWide)
+                        let isFirst = item.id == ids.first
+                        line(item, isFirst: isFirst, isWide: isWide)
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
-                                edge.move(item.id, to: $0)
+                                // The first name's space is the empty line: with it, the name
+                                // starts where the pinned one does.
+                                edge.move(item.id, to: isFirst && hasHeadings
+                                    ? $0.offsetBy(dx: 0, dy: -GroupHeading.space) : $0)
                             }
                             .onDisappear { edge.move(item.id, to: nil) }
                             .zIndex(Self.depth(of: item, risen: risen))
@@ -363,10 +388,11 @@ struct QueueRowsView: View {
                     }
                 }
                 .padding(.horizontal, Theme.Spacing.large)
-                .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
                 .padding(.bottom, Theme.Spacing.medium)
                 .id(Self.topID)
-                .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
+                .onGeometryChange(for: Bool.self) {
+                    QueueListItem.isAtTop(contentMinY: $0.frame(in: .scrollView).minY)
+                } action: {
                     edge.isAtTop = $0
                     onAtTop($0)
                 }
@@ -411,6 +437,7 @@ struct QueueRowsView: View {
             case .needsLook: return 0.1
             case .ready: return 0.2
             case .finished: return 0.3
+            case .notRedone: return 0.35
             case .notStarted: return 0.4
             case .skipped: return 0.5
             }
@@ -423,8 +450,8 @@ struct QueueRowsView: View {
     private func line(_ item: QueueListItem, isFirst: Bool, isWide: Bool) -> some View {
         switch item {
         case .heading(let group):
-            GroupHeading(group: group, isWide: isWide, onSkipAll: model.skipAllBlocked)
-                .padding(.top, isFirst ? 0 : 8)
+            GroupHeading(group: group, isWide: isWide, space: isFirst ? 0 : GroupHeading.space + 8,
+                         onSkipAll: model.skipAllBlocked)
                 .background(Theme.Colors.surface)
                 .transition(.opacity)
         case .row(let job):
@@ -719,9 +746,12 @@ struct QueueRowsView: View {
                          onChoose: ((ToolJob.ID) -> Void)? = nil) -> RowDescriptor {
         let standing = model.standing(of: job)
         if standing == .skipped { return describeSkipped(job: job, model: model) }
-        if standing == .question, state != .working, let onChoose {
+        let asks = standing == .question
+            || standing == .notRedone && model.pendingConsents.contains(job.id)
+        if asks, state != .working, let onChoose {
+            let question = "Compressed. This scan could look sharper or be smaller: which do you want?"
             return RowDescriptor(
-                meta: "Compressed. This scan could look sharper or be smaller: which do you want?",
+                meta: [question, notRedoneLine(job, model: model)].compactMap { $0 }.joined(separator: "\n"),
                 emphasis: .question,
                 trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
                 canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
@@ -973,6 +1003,11 @@ struct QueueRowsView: View {
 
     // MARK: done
 
+    private static func notRedoneLine(_ job: ToolJob, model: QueueViewModel) -> String? {
+        model.standing(of: job) == .notRedone
+            ? "Not redone at \(model.effectivePreset(for: job.id).title)." : nil
+    }
+
     /// The model's note rides beside a finished row's own line rather than replacing it: the row's
     /// result stays on screen and openable, and a button press never fails silently.
     private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
@@ -988,7 +1023,10 @@ struct QueueRowsView: View {
             joined.flatMap { $0 != moved && $0.hasPrefix(moved) ? moved : nil }
         }
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
-        let isNote = words.isNote || note != nil
+        let forms = row?.shipped?.lacksFormFields == true
+            ? "This copy’s form fields can’t be filled in any more." : nil
+        let notRedone = notRedoneLine(job, model: model)
+        let isNote = words.isNote || note != nil || forms != nil || notRedone != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 
         let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
@@ -1003,7 +1041,8 @@ struct QueueRowsView: View {
         let retry = !model.canRetryRead(job.id) ? nil
             : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: moved.map { "\(words.meta)\n\($0)" } ?? words.meta, metaLineLimit: moved == nil ? 3 : nil,
+            meta: [words.meta, notRedone, moved, forms].compactMap { $0 }.joined(separator: "\n"),
+            metaLineLimit: notRedone == nil && moved == nil && forms == nil ? 3 : nil,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },
@@ -1023,7 +1062,10 @@ struct QueueRowsView: View {
         // `job.state`, so the outcome keeps saying what the first run did. The store says whether
         // the file the person has now can be searched; nil when nothing was read here.
         let searchable = row?.searchableByCard[.shipped]
-        if outcome.isDegraded, searchable != true {
+        // A version with no text at all says that, not that some of its pages lack it.
+        let isWithoutText = searchable == false
+            && outcome.ocr == .failed(QueueViewModel.somePagesUnwritable)
+        if outcome.isDegraded, searchable != true, !isWithoutText {
             let start = if case .start(let title) = model.settled.nextStep { title } else { "Start" }
             return (degradedWords(outcome, hasNewFile: hasNewFile,
                                   canStillBeRead: model.standing(of: job) == .notRead,
@@ -1073,6 +1115,8 @@ struct QueueRowsView: View {
             case .added: return "Now searchable, but couldn't be made smaller"
             case .alreadySearchable: return "Already searchable, but couldn't be made smaller"
             case .tooFaint: return "Couldn't be made smaller, and too faint to read"
+            case .failed(QueueViewModel.somePagesUnwritable):
+                return "Couldn't be made smaller. \(QueueViewModel.somePagesUnwritable)"
             default: return "Couldn't be made smaller"
             }
         }
@@ -1087,6 +1131,8 @@ struct QueueRowsView: View {
         case .tooFaint:
             return outcome.compress == nil ? "Too faint to read, so no new file was made"
                 : "Already as small as it can be, but too faint to read"
+        case .failed(QueueViewModel.somePagesUnwritable):
+            return QueueViewModel.somePagesUnwritable
         case .failed(let reason):
             return "Text couldn't be read. \(reason)"
         default:

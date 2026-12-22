@@ -75,25 +75,44 @@ struct SaveFailure: LocalizedError, Equatable {
         return .other
     }
 
-    var errorDescription: String? {
+    /// What went wrong, alone, for a row that has its own next step to offer.
+    var summary: String {
         switch reason {
-        case .noPermission:
-            return "Can’t save to “\(folder)”: no permission. Choose another folder, then try again."
-        case .folderGone:
-            return "The folder “\(folder)” no longer exists. Choose another, then try again."
-        case .diskFull:
-            return "Not enough space on “\(folder)”. Free some space, then try again."
-        case .startupDiskFull:
-            return "Your Mac’s startup disk is full. Free up some space, then try again."
-        case .nameTaken:
-            return "A file with this name is now in “\(folder)”. Try again to save under a new name."
-        case .other:
-            return "Couldn’t save to “\(folder)”. Check the folder, then try again."
+        case .noPermission: return "Can’t save to “\(folder)”: no permission."
+        case .folderGone: return "The folder “\(folder)” no longer exists."
+        case .diskFull: return "Not enough space on “\(folder)”."
+        case .startupDiskFull: return "Your Mac’s startup disk is full."
+        case .nameTaken: return "A file with this name is now in “\(folder)”."
+        case .other: return "Couldn’t save to “\(folder)”."
         }
+    }
+
+    var errorDescription: String? {
+        let next: String
+        switch reason {
+        case .noPermission: next = "Choose another folder, then try again."
+        case .folderGone: next = "Choose another, then try again."
+        case .diskFull: next = "Free some space, then try again."
+        case .startupDiskFull: next = "Free up some space, then try again."
+        case .nameTaken: next = "Try again to save under a new name."
+        case .other: next = "Check the folder, then try again."
+        }
+        return "\(summary) \(next)"
     }
 }
 
 extension FileManager {
+    /// Whether Finder shows the file as locked. Such a file can be neither renamed nor removed.
+    func isLocked(_ url: URL) -> Bool {
+        (try? attributesOfItem(atPath: url.path))?[.immutable] as? Bool == true
+    }
+
+    /// Only for files Toolbox made, never the person's own: `copyItem` carries a lock over to the
+    /// copy.
+    func unlockCopy(at url: URL) {
+        if isLocked(url) { try? setAttributes([.immutable: false], ofItemAtPath: url.path) }
+    }
+
     /// `moveItem` that cannot replace a file which appears between its check of the name and its
     /// rename.
     func moveItemExclusively(at source: URL, to destination: URL) throws {

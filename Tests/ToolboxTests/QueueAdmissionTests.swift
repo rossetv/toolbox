@@ -515,8 +515,12 @@ final class QueueAdmissionTests: XCTestCase {
     private func olderVersionInUse() async throws
         -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
         let (env, ocr, job) = try await deliveredUnread()
-        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
         env.model.ocrOn = false
+        // Parks the first version: a result of another original does not take its place.
+        env.model.preset = .maximumQuality
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
         env.model.preset = .smallestSize
         env.model.compress()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
@@ -881,16 +885,19 @@ final class QueueAdmissionTests: XCTestCase {
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
         XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
-        XCTAssertTrue(note.contains("Switch failed"), note)
+        XCTAssertTrue(note.contains("no permission"), note)
         // Where the file went stays neutral; only the failure is red.
         let row = QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .finished)
-        XCTAssertTrue(row.metaAccent?.text.hasPrefix("Switch failed") == true, row.metaAccent?.text ?? "none")
+        XCTAssertTrue(row.metaAccent?.text.hasPrefix("Can’t save") == true, row.metaAccent?.text ?? "none")
         XCTAssertEqual(row.metaAccent?.colour, Theme.Colors.danger)
         XCTAssertTrue(row.meta.contains("You changed"), row.meta)
     }
 
     func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
         let (env, job, url) = try await deliveredThenEdited()
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
         try FileManager.default.removeItem(
             at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
         // The rebuild comes back with neither of the pair that was asked for.
@@ -1466,7 +1473,8 @@ final class QueueAdmissionTests: XCTestCase {
         let atSmallest = try XCTUnwrap(analysis.estimates[.smallestSize]?.predictedBytes)
         let atMaximum = try XCTUnwrap(analysis.estimates[.maximumQuality]?.predictedBytes)
         XCTAssertNotEqual(atSmallest, atMaximum, "the fixture must price the two presets apart")
-        XCTAssertEqual(model.jobs.first?.estimate?.predictedBytes, atMaximum)
+        // The list hears of a figure a moment after it arrives.
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes == atMaximum }
 
         model.setOverride(RowOverride(preset: .smallestSize), for: id)
 

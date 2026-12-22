@@ -17,6 +17,15 @@ struct FileVersion: Equatable {
     /// What the original looked like when this version was made from it. The original can be
     /// replaced between two versions of one row.
     var source: FileStamp?
+    /// The original had form fields to fill in, and this file has none.
+    var lacksFormFields = false
+
+    /// Whether the original has been replaced or edited since this version was made from it. False
+    /// when either is unknown.
+    func isFromAnotherOriginal(than now: FileStamp?) -> Bool {
+        guard let source, let now else { return false }
+        return now != source
+    }
 }
 
 /// The two parked slots a row can hold. The shipped version has no slot — it is the user's
@@ -72,17 +81,20 @@ struct RowVersions: Equatable {
     /// The popover's radio list in screen order: the file in use, this run's alternative, the
     /// previous version, and the untouched original last.
     ///
-    /// The Original row is SYNTHESISED from `originalURL` rather than stored, and is omitted in the
-    /// three cases where it would list one file twice: no original recorded, the original is already
-    /// what shipped (after a switch to it), or a parked slot already holds the `.original` variant
-    /// (the gs leg bloated and there was nothing legitimate to offer — R6/R7).
+    /// The Original row is SYNTHESISED from `originalURL` rather than stored, and is omitted where
+    /// no original is recorded, or where it would list one file twice: a version is already a copy
+    /// of it, delivered by a switch or parked. A copy made before the original changed is not.
     var cards: [(key: VersionCardKey, version: FileVersion)] {
         var out: [(key: VersionCardKey, version: FileVersion)] = []
         if let shipped { out.append((.shipped, shipped)) }
         if let runnerUp { out.append((.runnerUp, runnerUp)) }
         if let previous { out.append((.previous, previous)) }
-        if let originalURL, shipped?.variant != .original,
-           runnerUp?.variant != .original, previous?.variant != .original {
+        let isListed = { (url: URL) in
+            [shipped, runnerUp, previous].compactMap { $0 }.contains { version in
+                version.variant == .original && !version.isFromAnotherOriginal(than: FileStamp(url))
+            }
+        }
+        if let originalURL, !isListed(originalURL) {
             out.append((.originalReference,
                         FileVersion(url: originalURL, bytes: originalBytes,
                                     preset: rowPreset, variant: .original)))
@@ -120,7 +132,7 @@ struct FileStamp: Equatable {
 }
 
 /// The display authority for every row's versions (R14), and the only path that discards a parked
-/// file — with one documented exception: `QueueViewModel.rerunForSwitch` clears and
+/// file — with one documented exception: `QueueViewModel.regenerateForSwitch` clears and
 /// regenerates the runner-up FILE directly at its existing URL, leaving the row's `FileVersion`
 /// record — and the URL it names — standing across that window. It re-records the slot afterwards
 /// through `setSlot`, with the same URL and the regenerated file's own bytes; because the URL is
@@ -141,15 +153,18 @@ final class VersionStore {
 
     func versions(for id: ToolJob.ID) -> RowVersions? { rows[id] }
 
-    /// Call after every write to a delivered file.
-    func noteDelivered(_ url: URL) { delivered.updateValue(FileStamp(url), forKey: url) }
+    /// Call after every write to a delivered file, with the stamp taken as it was written. A later
+    /// one could be of the user's own save.
+    func noteDelivered(_ url: URL, as stamp: FileStamp?) { delivered.updateValue(stamp, forKey: url) }
+
+    func deliveredStamp(_ url: URL) -> FileStamp? { delivered[url] ?? nil }
 
     func wasDelivered(_ url: URL) -> Bool { delivered.index(forKey: url) != nil }
 
     /// False for anything that cannot be shown to be what was written, a missing file included:
     /// such a file may hold the user's own work.
     func isAsDelivered(_ url: URL) -> Bool {
-        guard let noted = delivered[url] ?? nil else { return false }
+        guard let noted = deliveredStamp(url) else { return false }
         return FileStamp(url) == noted
     }
 
@@ -163,7 +178,7 @@ final class VersionStore {
               let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         row.shipped = FileVersion(url: url, bytes: parked.bytes,
                                   preset: parked.preset, variant: parked.variant,
-                                  source: parked.source)
+                                  source: parked.source, lacksFormFields: parked.lacksFormFields)
         let key: VersionCardKey = slot == .runnerUp ? .runnerUp : .previous
         row.searchableByCard[.shipped] = row.searchableByCard[key]
         row.searchableByCard[key] = nil
@@ -235,10 +250,10 @@ final class VersionStore {
         guard let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         row.shipped = FileVersion(url: shipped.url, bytes: parked.bytes,
                                   preset: parked.preset, variant: parked.variant,
-                                  source: parked.source)
+                                  source: parked.source, lacksFormFields: parked.lacksFormFields)
         let demoted = FileVersion(url: parked.url, bytes: shipped.bytes,
                                   preset: shipped.preset, variant: shipped.variant,
-                                  source: shipped.source)
+                                  source: shipped.source, lacksFormFields: shipped.lacksFormFields)
         switch slot {
         case .runnerUp: row.runnerUp = demoted
         case .previous: row.previous = demoted

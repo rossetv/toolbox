@@ -45,6 +45,22 @@ struct RecognisedDocument {
     let pagesSkipped: Int
     let pageCount: Int
 
+    /// The pages whose text would mostly come out as `?`, which get no layer.
+    ///
+    /// Letters, not runs or all characters: one Latin page number must not carry a page of `?`
+    /// past, and a page of figures must not look readable because its digits are. Half, because
+    /// Latin-script languages with accents the font lacks lose up to about a third of their
+    /// letters, while Cyrillic and Chinese pages lose nearly all.
+    var unwritablePages: Set<Int> {
+        Set(pageText.filter { _, runs in
+            let letters = runs.flatMap { $0.text.filter(\.isLetter) }
+            return letters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count * 2 > letters.count
+        }.keys)
+    }
+
+    /// No page with text can take it.
+    var textLayerWouldBeLost: Bool { !pageText.isEmpty && unwritablePages.count == pageText.count }
+
     /// The row's OCR outcome for this recognition — the single named partition every consumer
     /// reads, so "zero usable runs" cannot be re-derived (and re-derived differently) at each
     /// call site. `.cancelled`/`.failed` are the *caller's* outcomes, never this one's: a
@@ -233,6 +249,8 @@ struct OCREngine {
         var skipped = 0
         var ocrPages = 0
         var retainedRuns = 0
+        // A stalled page costs a minute and a thread, so a document gets two: one may only be slow.
+        var secondReadingsTimedOut = 0
 
         for i in 0..<count {
             try Task.checkCancellation()
@@ -250,7 +268,13 @@ struct OCREngine {
                     throw OCRError.unrenderablePage(index: i)
                 }
                 ocrPages += 1
-                let boxes = try await vision.recognise(image, options: options)
+                var boxes = try await vision.recognise(image, options: options)
+                // Very small print can come back empty from a whole page and still be read in parts.
+                if boxes.isEmpty, secondReadingsTimedOut < 2 {
+                    let second = try await vision.recogniseInParts(image, options: options)
+                    boxes = second.runs
+                    if second.timedOut { secondReadingsTimedOut += 1 }
+                }
                 if !boxes.isEmpty {
                     retainedRuns = try Self.accumulate(runs: retainedRuns, adding: boxes.count)
                     pageText[i] = boxes
@@ -282,26 +306,41 @@ struct OCREngine {
         let target = target.canonical
         guard let doc = PDFDocument.inPageOrder(target) else { throw OCRError.corrupt }
         guard doc.pageCount == recognised.pageCount else { throw OCRError.validationFailed }
+        // One that opens without a password can still be encrypted, and what is added to it would
+        // have to be too.
+        guard !doc.isEncrypted else { throw OCRError.validationFailed }
 
+        let unwritable = recognised.unwritablePages
+        let pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
         var geometry: [Int: PageGeometry] = [:]
-        for index in recognised.pageText.keys {
+        var pages: [Int: CGPDFDictionaryRef] = [:]
+        for index in pageText.keys {
             guard let page = doc.page(at: index) else { throw OCRError.corrupt }
             geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox),
                                            rotation: page.rotation)
+            pages[index] = page.pageRef?.dictionary
         }
 
-        try writer.appendTextLayer(to: target, output: output,
-                                   pageText: recognised.pageText, geometry: geometry)
+        let text = try writer.appendTextLayer(to: target, output: output,
+                                              pageText: pageText, geometry: geometry)
         // From here the output exists and is ours: a file that fails the fail-loud net must not be
         // left on disk where the caller asked for a sound one.
         var sound = false
         defer { if !sound { try? FileManager.default.removeItem(at: output) } }
-        guard try validator.validate(input: target, output: output) else {
+        var added: [Int: AddedTextGuard.Page] = [:]
+        for (index, digest) in text.digests {
+            guard let page = pages[index] else { throw OCRError.validationFailed }
+            added[index] = AddedTextGuard.Page(source: page, text: digest)
+        }
+        guard let result = PDFDocument(url: output), result.pageCount == doc.pageCount,
+              !(PDFDocument.isLinearised(output) && result.hasMisplacedPages()),
+              let before = doc.documentRef, let after = result.documentRef,
+              AddedTextGuard.isWhole(after, addedTo: before, pages: added, font: text.font),
+              try validator.keepsInk(of: doc, in: result) else {
             throw OCRError.validationFailed
         }
-        try validateOCROutput(input: target, output: output,
-                              textPages: Set(recognised.pageText.keys),
-                              pageCount: recognised.pageCount)
+        try validateOCROutput(result, input: target, output: output,
+                              textPages: Set(pageText.keys))
         sound = true
     }
 
@@ -314,7 +353,7 @@ struct OCREngine {
     /// a plausible-looking but structurally corrupt document. Any failure here discards the output
     /// and fails that file — a skipped file is always preferable to a silently corrupt one, and it
     /// is the same visible outcome the object-stream limitation already produces.
-    func validateOCROutput(input: URL, output: URL, textPages: Set<Int>, pageCount: Int) throws {
+    func validateOCROutput(_ result: PDFDocument, input: URL, output: URL, textPages: Set<Int>) throws {
         // 1. The incremental-update invariant, and the strongest check available: the original
         //    file must be the output's verbatim prefix. That proves every original object — and
         //    so every image XObject — is byte-identical, and catches any writer desync that
@@ -322,15 +361,11 @@ struct OCREngine {
         guard try Self.hasVerbatimPrefix(of: input, in: output) else {
             throw OCRError.validationFailed
         }
-        // 2. Structure survived the append.
-        guard let outDoc = PDFDocument(url: output), outDoc.pageCount == pageCount else {
-            throw OCRError.validationFailed
-        }
-        // 3. Every page we wrote text into must still render AND yield extractable text: rendering
+        // 2. Every page we wrote text into must still render AND yield extractable text: rendering
         //    proves the page object still parses, extraction proves the layer actually landed.
         //    Checking all of them (not a sample) is what makes single-page corruption fail loud.
         for i in textPages.sorted() {
-            guard let page = outDoc.page(at: i) else { throw OCRError.validationFailed }
+            guard let page = result.page(at: i) else { throw OCRError.validationFailed }
             _ = try service.render(page, maxDimension: 200)      // per-page render, then released
             guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw OCRError.validationFailed

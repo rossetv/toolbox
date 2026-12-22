@@ -33,6 +33,8 @@ struct CompressEstimator {
     private let timeBudget: TimeInterval
     private let engine: (any Compressing)?
     private let timer: Timer
+    private let samples: Slots
+    private let inspections: Slots
 
     /// How long stopped work may keep its slot. Ghostscript and a page being rebuilt end well
     /// inside this, so only a file that hangs outlasts it.
@@ -41,12 +43,18 @@ struct CompressEstimator {
     /// - Parameters:
     ///   - engine: what compresses the sample; nil means the real engine.
     ///   - timer: what the time limits are measured with; a test passes its own.
+    ///   - samples, inspections: where estimates wait their turn. Every estimator shares the
+    ///     defaults; a test passes its own so as not to wait for another test's estimates.
     init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 30,
-         engine: (any Compressing)? = nil, timer: @escaping Timer = CompressEstimator.wallClock) {
+         engine: (any Compressing)? = nil, timer: @escaping Timer = CompressEstimator.wallClock,
+         samples: Slots = CompressEstimator.sharedSamples,
+         inspections: Slots = CompressEstimator.sharedInspections) {
         self.analyser = analyser
         self.timeBudget = timeBudget
         self.engine = engine ?? (try? GhostscriptRunner()).map { CompressEngine(runner: $0) }
         self.timer = timer
+        self.samples = samples
+        self.inspections = inspections
     }
 
     static let wallClock: Timer = { seconds, fire in
@@ -77,22 +85,24 @@ struct CompressEstimator {
     ///     expressed no preference. Deliberately has NO default: the opt-out is only honest if every
     ///     call site states it.
     ///   - keepsRebuilt: whether a rebuilt scan is delivered even when the other version is smaller.
+    ///   - onlyFirst: measure `first` and no other.
     func analyse(_ input: URL, mrcEligible: Bool, keepsRebuilt: Bool,
-                 first: CompressPreset) -> AsyncStream<Analysis> {
+                 first: CompressPreset, onlyFirst: Bool = false) -> AsyncStream<Analysis> {
         AsyncStream { continuation in
             let work = Task.detached(priority: .utility) {
                 var spent: TimeInterval = 0
-                let inspected = await Self.inspections.hold(grace: Self.stoppingGrace, timer: timer) {
+                let inspected = await inspections.hold(grace: Self.stoppingGrace, timer: timer) {
                     let start = DispatchTime.now()
                     defer { spent = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9 }
                     return await within(timeBudget, of: continuation) { await inspect(input) }
                 }
                 if let (pages, type) = inspected ?? nil {
                     continuation.yield(Analysis(contentType: type))
-                    _ = await Self.samples.hold(grace: Self.stoppingGrace, timer: timer) {
+                    _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
-                                          keepsRebuilt: keepsRebuilt, first: first) { continuation.yield($0) }
+                                          keepsRebuilt: keepsRebuilt, first: first,
+                                          onlyFirst: onlyFirst) { continuation.yield($0) }
                         }
                     }
                 }
@@ -122,7 +132,7 @@ struct CompressEstimator {
 
     /// Reports after each preset. The engine is never started once the task is cancelled.
     private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
-                         keepsRebuilt: Bool, first: CompressPreset,
+                         keepsRebuilt: Bool, first: CompressPreset, onlyFirst: Bool,
                          report: (Analysis) -> Void) async {
         guard let engine else { return }
         let inputSize = Self.fileSize(input)
@@ -141,7 +151,8 @@ struct CompressEstimator {
                 sample = written
             }
             var analysis = Analysis(contentType: type)
-            for preset in [first] + CompressPreset.allCases.filter({ $0 != first }) {
+            let others = onlyFirst ? [] : CompressPreset.allCases.filter { $0 != first }
+            for preset in [first] + others {
                 try Task.checkCancellation()
                 // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
                 let outcome = try await EngineWork.$qos.withValue(.utility) {
@@ -298,8 +309,8 @@ struct CompressEstimator {
     static let maxConcurrentInspections = 4
 
     /// Static so the bounds hold across estimator instances.
-    private static let samples = Slots(count: maxConcurrentEstimates)
-    private static let inspections = Slots(count: maxConcurrentInspections)
+    static let sharedSamples = Slots(count: maxConcurrentEstimates)
+    static let sharedInspections = Slots(count: maxConcurrentInspections)
 
     /// Keeps blocking PDF work off the cooperative pool, at the sample's low priority.
     private static func offPool<T>(_ work: @escaping () -> T) async -> T {
@@ -309,12 +320,13 @@ struct CompressEstimator {
     }
 
     private static func fileSize(_ url: URL) -> Int {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        // A link reports its own size, not that of the file it points to.
+        (try? url.canonical.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
     }
 }
 
 /// First-come, first-served slots.
-private final class Slots: @unchecked Sendable {
+final class Slots: @unchecked Sendable {
     private let count: Int
     private let lock = NSLock()
     private var held: Set<UUID> = []

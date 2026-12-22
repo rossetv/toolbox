@@ -10,7 +10,40 @@ import CoreGraphics
 import CoreText
 import Foundation
 import PDFKit
+import XCTest
 @testable import Toolbox
+
+/// Removes the temporary folders a test made, and only those, when the test ends.
+final class TemporaryFolders: NSObject, XCTestObservation, @unchecked Sendable {
+    static let shared = TemporaryFolders()
+    private let lock = NSLock()
+    private var made: [URL] = []
+    private var isWatching = false
+
+    func removeAfterTheTest(_ folder: URL) {
+        let startWatching = lock.withLock {
+            made.append(folder)
+            defer { isWatching = true }
+            return !isWatching
+        }
+        guard startWatching else { return }
+        // Observers can only be added on the main thread.
+        let watch = { XCTestObservationCenter.shared.addTestObserver(self) }
+        if Thread.isMainThread { watch() } else { DispatchQueue.main.sync(execute: watch) }
+    }
+
+    func testCaseDidFinish(_ testCase: XCTestCase) { removeAll() }
+
+    func testBundleDidFinish(_ testBundle: Bundle) { removeAll() }
+
+    private func removeAll() {
+        let folders = lock.withLock {
+            defer { made = [] }
+            return made
+        }
+        for folder in folders { try? FileManager.default.removeItem(at: folder) }
+    }
+}
 
 /// Synthetic PDF generators — all content is produced in-process via CoreGraphics/PDFKit
 /// with a deterministic PRNG. **No personal documents, paths, names, or contents ever
@@ -53,6 +86,7 @@ enum Fixtures {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("toolbox-fixtures-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical.appendingPathComponent(name)
     }
 

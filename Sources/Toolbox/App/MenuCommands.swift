@@ -24,7 +24,7 @@ struct FileMenu: Equatable {
     init(model: QueueViewModel, sheetOpen: Bool, isMinimised: Bool = false) {
         canAdd = !sheetOpen
         canStart = !sheetOpen && model.canStart
-        canCancel = !sheetOpen && model.isRunning
+        canCancel = !sheetOpen && (model.isRunning || model.isRebuildingVersion)
         canClear = !sheetOpen && model.canClearList
         canShowRecentBatches = !sheetOpen
         canClose = !isMinimised

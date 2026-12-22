@@ -34,6 +34,7 @@ final class MRCInvariantTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mrc-invariant-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(dir)
         return dir.canonical
     }
 
@@ -208,8 +209,7 @@ final class MRCInvariantTests: XCTestCase {
         }
         let image = bmp.makeImage()!
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("asym-colour-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("asym-colour.pdf")
         var media = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = CGContext(url as CFURL, mediaBox: &media, nil)!
         pdf.beginPDFPage(nil)
