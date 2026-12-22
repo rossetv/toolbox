@@ -266,7 +266,9 @@ struct GhostscriptRunner {
         // system temp dir is out of scope, so give gs a private, in-scope scratch directory.
         let scratch = fm.temporaryDirectory
             .appendingPathComponent("toolbox-gs-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try CompressEngine.namingAFullStartupDisk {
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+        }
         let scratchDir = scratch.canonical
         defer { try? fm.removeItem(at: scratchDir) }
 
