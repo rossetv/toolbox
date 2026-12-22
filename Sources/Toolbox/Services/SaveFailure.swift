@@ -11,7 +11,7 @@ import Foundation
 /// the destination folder: the underlying error usually names a temporary file.
 struct SaveFailure: LocalizedError, Equatable {
     enum Reason: Equatable {
-        case noPermission, folderGone, diskFull, nameTaken, other
+        case noPermission, folderGone, diskFull, startupDiskFull, nameTaken, other
     }
 
     let reason: Reason
@@ -23,13 +23,34 @@ struct SaveFailure: LocalizedError, Equatable {
         reason = Self.reason(for: error as NSError, in: directory)
     }
 
-    private static func reason(for error: NSError, in directory: URL) -> Reason {
+    private init() {
+        reason = .startupDiskFull
+        folder = ""
+    }
+
+    /// A full disk met while working in the temporary folder, where the destination is not at
+    /// fault.
+    static let startupDiskFull = SaveFailure()
+
+    static func isOutOfSpace(_ error: Error) -> Bool {
+        let error = error as NSError
         let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
-        for cause in [error, underlying].compactMap({ $0 }) {
+        return [error, underlying].compactMap { $0 }.contains { cause in
             switch (cause.domain, cause.code) {
             case (NSCocoaErrorDomain, NSFileWriteOutOfSpaceError),
                  (NSPOSIXErrorDomain, Int(ENOSPC)), (NSPOSIXErrorDomain, Int(EDQUOT)):
-                return .diskFull
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func reason(for error: NSError, in directory: URL) -> Reason {
+        if isOutOfSpace(error) { return .diskFull }
+        let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        for cause in [error, underlying].compactMap({ $0 }) {
+            switch (cause.domain, cause.code) {
             case (NSCocoaErrorDomain, NSFileWriteFileExistsError), (NSPOSIXErrorDomain, Int(EEXIST)):
                 return .nameTaken
             default:
@@ -52,6 +73,8 @@ struct SaveFailure: LocalizedError, Equatable {
             return "The folder “\(folder)” no longer exists. Choose another, then add the file again."
         case .diskFull:
             return "Not enough space on “\(folder)”. Free some space, then add the file again."
+        case .startupDiskFull:
+            return "Your Mac’s startup disk is full. Free up some space, then add the file again."
         case .nameTaken:
             return "A file with this name is now in “\(folder)”. Add the file again to save under a new name."
         case .other:

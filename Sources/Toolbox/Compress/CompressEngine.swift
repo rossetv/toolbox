@@ -178,7 +178,7 @@ struct CompressEngine {
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
-        try Self.namingAFullDisk(for: output) {
+        try Self.namingAFullStartupDisk {
             try fm.createDirectory(at: work, withIntermediateDirectories: true)
             try fm.copyItem(at: input, to: workIn)
         }
@@ -391,15 +391,14 @@ struct CompressEngine {
         placed = true
     }
 
-    /// Staging happens in a temporary folder, so only a full disk is worth rewording: its own error
-    /// would name a file the user has never seen.
-    private static func namingAFullDisk(for output: URL, _ work: () throws -> Void) throws {
+    /// Staging happens in the temporary folder, so only a full disk is worth rewording: its own
+    /// error would name a file the user has never seen.
+    static func namingAFullStartupDisk(_ work: () throws -> Void) throws {
         do {
             try work()
         } catch {
-            let failure = SaveFailure(error, saving: output)
-            guard failure.reason == .diskFull else { throw error }
-            throw failure
+            guard SaveFailure.isOutOfSpace(error) else { throw error }
+            throw SaveFailure.startupDiskFull
         }
     }
 

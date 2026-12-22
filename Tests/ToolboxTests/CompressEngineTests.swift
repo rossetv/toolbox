@@ -321,6 +321,15 @@ final class CompressEngineTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["out.pdf"])
     }
 
+    /// A full disk cannot be staged, so the error Foundation raises for one is thrown directly.
+    func testFullDiskWhileStagingBlamesTheStartupDisk() {
+        XCTAssertThrowsError(try CompressEngine.namingAFullStartupDisk {
+            throw CocoaError(.fileWriteOutOfSpace)
+        }) {
+            XCTAssertEqual(($0 as? SaveFailure)?.reason, .startupDiskFull, "\($0)")
+        }
+    }
+
     // MARK: Ghostscript that never finishes or never starts
 
     private func compressError(from thrown: GhostscriptError) async throws -> String? {
