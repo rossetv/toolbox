@@ -120,15 +120,15 @@ private final class Followed: @unchecked Sendable {
 }
 
 private extension CompressEstimator {
-    func lastAnalysis(_ input: URL, mrcEligible: Bool = true, keepsRebuilt: Bool = false) async -> Analysis {
+    func lastAnalysis(_ input: URL, mrcEligible: Bool = true, keeps: EngineVariant? = nil) async -> Analysis {
         var last = Analysis()
-        for await analysis in analyse(input, mrcEligible: mrcEligible, keepsRebuilt: keepsRebuilt,
+        for await analysis in analyse(input, mrcEligible: mrcEligible, keeps: keeps,
                                       first: .balanced) { last = analysis }
         return last
     }
 
     func follow(_ input: URL, first: CompressPreset = .balanced) -> Followed {
-        Followed(analyse(input, mrcEligible: true, keepsRebuilt: false, first: first))
+        Followed(analyse(input, mrcEligible: true, keeps: nil, first: first))
     }
 }
 
@@ -388,15 +388,15 @@ final class EstimatorTests: XCTestCase {
                        Array(repeating: TestSupport.fileSize(input), count: 3))
     }
 
-    /// The smaller of a scan's two versions is delivered, unless the rebuilt one is always kept.
+    /// The smaller of a scan's two versions is delivered, unless one kind is always kept.
     func testAScanIsPricedAtTheVersionThatWillBeDelivered() async throws {
         let estimator = CompressEstimator(analyser: FixedAnalyser(type: .scanColour),
                                           engine: Self.photographsWin, timer: ManualTimer().timer)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
         let size = Double(TestSupport.fileSize(input))
 
-        let smaller = await estimator.lastAnalysis(input, keepsRebuilt: false)
-        let rebuilt = await estimator.lastAnalysis(input, keepsRebuilt: true)
+        let smaller = await estimator.lastAnalysis(input)
+        let rebuilt = await estimator.lastAnalysis(input, keeps: .mrc)
 
         XCTAssertEqual(smaller.estimates[.balanced]?.predictedBytes, Int((size * 0.2).rounded()))
         XCTAssertEqual(rebuilt.estimates[.balanced]?.predictedBytes, Int((size * 0.3).rounded()))
@@ -494,6 +494,24 @@ final class EstimatorTests: XCTestCase {
 
         XCTAssertEqual(model.jobs.first?.estimate?.predictedBytes,
                        Int((Double(TestSupport.fileSize(input)) * 0.3).rounded()))
+    }
+
+    @MainActor
+    func testAlwaysRealPaperPricesAWaitingScanAtItsRealPaperVersion() async throws {
+        let model = try queue(engine: Self.sharpTextWins)
+        defer { model.jobs.forEach(model.remove) }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let size = Double(TestSupport.fileSize(input))
+        model.add([input])
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
+        }
+
+        await model.setScanPreference(.realPaper)
+
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())
+        }
     }
 
     @MainActor
@@ -852,11 +870,16 @@ final class EstimatorTests: XCTestCase {
     // MARK: helpers
 
     /// The version left as photographs comes out smaller, and the rebuilt one is kept beside it.
-    private static let photographsWin = ScriptedEngine { _, _ in
-        var outcome = RowOutcome.compressed(before: 1000, after: 200)
-        outcome.shippedVariant = .plain
-        outcome.runnerUp = RetainedVariant(kind: .mrc, bytes: 300, searchable: false)
-        return outcome
+    private static let photographsWin = scan(smaller: .plain, larger: .mrc)
+    private static let sharpTextWins = scan(smaller: .mrc, larger: .plain)
+
+    private static func scan(smaller: EngineVariant, larger: EngineVariant) -> ScriptedEngine {
+        ScriptedEngine { _, _ in
+            var outcome = RowOutcome.compressed(before: 1000, after: 200)
+            outcome.shippedVariant = smaller
+            outcome.runnerUp = RetainedVariant(kind: larger, bytes: 300, searchable: false)
+            return outcome
+        }
     }
 
     /// The page counts of the samples an engine was given.

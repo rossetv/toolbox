@@ -111,7 +111,7 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var scanPreference: ScanPreference {
         didSet {
             scanPreference.save(to: defaults)
-            if (oldValue == .sharpText) != (scanPreference == .sharpText) { priceScansAgain() }
+            if oldValue != scanPreference { priceScansAgain() }
         }
     }
 
@@ -3302,7 +3302,7 @@ final class QueueViewModel: ObservableObject {
             guard let self else { return }
             var latest = CompressEstimator.Analysis()
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
-                                                         keepsRebuilt: self.scanPreference == .sharpText,
+                                                         keeps: self.scanPreference.variant,
                                                          first: self.effectivePreset(for: job.id),
                                                          onlyFirst: alone) {
                 // What was on its way at the cancel describes a file or settings the row has left.
@@ -3673,6 +3673,8 @@ final class QueueViewModel: ObservableObject {
             let targetWantsMRC = (overrides[job.id]?.rebuildScan ?? true)
                 && classification == .scanColour && target != .maximumQuality
                 && inspections[job.id]?.canRebuild(.scanColour) != false
+                // Rebuilt all the same, but the other version is the one delivered and priced.
+                && scanPreference != .realPaper
             let shippedWasMRC = shipped.variant == .mrc
             if targetWantsMRC == shippedWasMRC {
                 // Qualities are measured one at a time: the shipped one's figure may still be coming.

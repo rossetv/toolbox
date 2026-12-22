@@ -184,6 +184,21 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertEqual(try row(model, id).shipped?.variant, .mrc)
     }
 
+    func testUnderAlwaysRealPaperASharpFilesSavingSaysNothingOfTheNextQuality() async throws {
+        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour, defaults: try defaults())
+        let model = env.model
+        model.preset = .balanced
+        await model.setScanPreference(.realPaper)
+        let id = try await finishedRow(env)
+        await model.useVersion(.runnerUp, for: try job(model, id))
+        XCTAssertEqual(try row(model, id).shipped?.variant, .mrc, "precondition")
+        try await env.waitForEveryEstimate()
+
+        let job = try job(model, id)
+        XCTAssertEqual(model.recompressPrediction(for: job, at: .smallestSize),
+                       model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
+    }
+
     // MARK: names
 
     func testSharpTextAndRealPaperAreOnlyTheTwoWaysOfOneScan() async throws {
