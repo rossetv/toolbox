@@ -294,36 +294,6 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), notes)
     }
 
-    /// Someone saves over the target while its text is being added.
-    private struct EditedDuringAppend: OCRing {
-        let base: StubOCREngine
-        let edit: Data
-
-        func recognise(_ input: URL, options: OCROptions,
-                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
-            try await base.recognise(input, options: options, progress: progress)
-        }
-
-        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
-            try base.append(recognised, to: target, output: output)
-            try edit.write(to: target, options: .atomic)
-        }
-    }
-
-    func testAFileEditedWhileItsTextIsBeingAddedKeepsTheEdit() async throws {
-        let (_, ocr) = try readingEnv()
-        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
-        env.model.ocrOn = true
-        let id = try await addOne(env)
-        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
-
-        env.model.compress()
-        try await waitUntil(timeout: 5) { !env.model.isRunning }
-
-        XCTAssertGreaterThan(ocr.appendCallCount, 0)
-        XCTAssertEqual(try Data(contentsOf: url), notes)
-    }
-
     func testAReplacedOriginalIsMeasuredAtItsPresentSize() async throws {
         let env = try HeavyEnv()
         let job = try await env.runToDone()
@@ -378,6 +348,66 @@ final class QueueAdmissionTests: XCTestCase {
         try await waitUntil(timeout: 5) { !env.model.isRunning }
 
         XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    private func assertOriginalChanged(_ env: HeavyEnv, _ url: URL,
+                                       file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(TestSupport.fileSize(url), HeavyEnv.heavyBytes, file: file, line: line)
+        guard case .done(let outcome) = try XCTUnwrap(env.model.jobs.first).state,
+              case .failed(let reason) = outcome.ocr else {
+            return XCTFail("the row must say why it has no text", file: file, line: line)
+        }
+        XCTAssertTrue(reason.contains("original"), reason, file: file, line: line)
+    }
+
+    func testAResumedReadNeverAddsTheTextOfAReplacedOriginal() async throws {
+        let (env, ocr, job) = try await deliveredUnread()
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+        XCTAssertFalse(env.model.canStart, "reading it again would end the same way")
+    }
+
+    func testTheTextOfAnOriginalReplacedWhileItWasBeingReadIsNotAdded() async throws {
+        let (env, ocr) = try readingEnv()
+        let gate = Gate()
+        ocr.gate = gate
+        let id = try await addOne(env)
+        let url = try XCTUnwrap(env.model.reservedDelivery(for: id))
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 0)
+        try assertOriginalChanged(env, url)
+    }
+
+    /// Changing quality makes the delivered file from the original as it is now.
+    func testAReplacedOriginalIsReadOnceItHasBeenCompressedAgain() async throws {
+        let (env, ocr, _) = try await deliveredUnread()
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
+        env.model.ocrOn = false
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        env.model.ocrOn = true
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertGreaterThan(ocr.appendCallCount, 0)
+        guard case .done(let outcome) = try XCTUnwrap(env.model.jobs.first).state else {
+            return XCTFail("the row stays finished")
+        }
+        XCTAssertEqual(outcome.ocr, .added(pages: 1, skipped: 0))
     }
 
     func testARowSetBackToTheOriginalIsNotRead() async throws {

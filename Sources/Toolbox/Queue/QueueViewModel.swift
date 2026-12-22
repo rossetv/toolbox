@@ -259,6 +259,8 @@ final class QueueViewModel: ObservableObject {
     /// The outcome of a row whose text was read after its own pass: the queue still holds the one
     /// that says the read was cancelled.
     private var readOutcomes: [ToolJob.ID: RowOutcome] = [:]
+    /// What the original looked like when each row's delivered file was made from it.
+    private var sourceStamps: [ToolJob.ID: FileStamp] = [:]
 
     // `recompressErrors` already exists (Task 4) and is reused here unchanged: deliberately NOT a
     // `.failed` state, because R12 requires the previous result to stay displayed and openable, so
@@ -1653,6 +1655,7 @@ final class QueueViewModel: ObservableObject {
         // The row's own wall-clock start (spec §6.8's "finished in 12 seconds") — set once, here,
         // regardless of which leg(s) this row runs.
         rowStartTimes[job.id] = Date()
+        sourceStamps[job.id] = FileStamp(job.url)
 
         if verbs.compress {
             // Read from the LEDGER, not from a snapshot: a row that joined this batch after it
@@ -1785,7 +1788,8 @@ final class QueueViewModel: ObservableObject {
         // as no rescue at all would (spec §6.5). `delivers: false` means a compress leg already
         // shipped something, so any OCR failure here degrades gracefully — kept file, honest
         // caveat, no manufactured claim.
-        let flags = try await ocrLeg(recognising: job.url, ocrEngine: ocrEngine,
+        let flags = try await ocrLeg(recognising: job.url, compressedFrom: sourceStamps[job.id],
+                                     ocrEngine: ocrEngine,
                                      delivers: ocrDelivers,
                                      shippedSource: ocrDelivers ? job.url : destination,
                                      shippedDestination: destination,
@@ -1810,10 +1814,23 @@ final class QueueViewModel: ObservableObject {
     /// the row keeps whatever it already shipped and carries an honest caveat instead. Returns nil
     /// when the leg produced no flags to record (a genuine failure on the non-delivering path, or
     /// an OCR-only run that turned out to need no rescue at all).
-    private func ocrLeg(recognising original: URL, ocrEngine: any OCRing, delivers: Bool,
+    ///
+    /// `source` is what the original looked like when the file being added to was made from it: the
+    /// text of a different document must never land on it.
+    private func ocrLeg(recognising original: URL, compressedFrom source: FileStamp?,
+                        ocrEngine: any OCRing, delivers: Bool,
                         shippedSource: URL, shippedDestination: URL, runnerUpFile: URL?,
                         outcome: inout RowOutcome, report: @escaping @Sendable (Double) -> Void,
                         releaseOnFailure: () -> Void) async throws -> [VersionCardKey: Bool]? {
+        // A missing original is the read's own failure to report.
+        func originalHasChanged() -> Bool {
+            guard !delivers, let now = FileStamp(original) else { return false }
+            return now != source
+        }
+        guard !originalHasChanged() else {
+            outcome.ocr = .failed(OriginalChangedError().localizedDescription)
+            return nil
+        }
         let recognised: RecognisedDocument
         do {
             recognised = try await ocrEngine.recognise(original, options: ocrOptions) { raw in
@@ -1834,6 +1851,11 @@ final class QueueViewModel: ObservableObject {
             throw error
         }
 
+        // Again, since it can be replaced while it is being read.
+        guard !originalHasChanged() else {
+            outcome.ocr = .failed(OriginalChangedError().localizedDescription)
+            return nil
+        }
         outcome.ocr = recognised.outcome
         // The Original reference row, and any parked variant that IS the original, are labelled
         // from the OUTCOME (spec §6.4, amended 2026-07-30): the engine returns `.alreadySearchable`
@@ -2076,7 +2098,8 @@ final class QueueViewModel: ObservableObject {
         }
         outcome.finalBytes = shipped.bytes
         let searchable = await rerunOCRLeg(
-            for: id, original: job.url, winner: shipped.url, runnerUp: row.runnerUp?.url,
+            for: id, original: job.url, compressedFrom: sourceStamps[id],
+            winner: shipped.url, runnerUp: row.runnerUp?.url,
             from: 0, outcome: &outcome,
             report: { [weak self] fraction in
                 Task { @MainActor in
@@ -2125,7 +2148,8 @@ final class QueueViewModel: ObservableObject {
     /// re-run produced no evidence about that file (the verb was off, or the read failed), and the
     /// caller drops the row's old claim rather than carrying it onto new bytes — the flags describe
     /// the BYTES, and a claim inherited from the file this one replaced is the lie §6.4 forbids.
-    private func rerunOCRLeg(for id: ToolJob.ID, original: URL, winner: URL, runnerUp: URL?,
+    private func rerunOCRLeg(for id: ToolJob.ID, original: URL, compressedFrom source: FileStamp?,
+                             winner: URL, runnerUp: URL?,
                              from sliceStart: Double? = nil,
                              outcome: inout RowOutcome,
                              report: @escaping @Sendable (Double) -> Void)
@@ -2146,7 +2170,8 @@ final class QueueViewModel: ObservableObject {
         // delivers on its own — `delivers: false` takes the shared function's graceful-degradation
         // path throughout (`runOCRLeg`'s own rule), and there is nothing to release on failure.
         do {
-            return try await ocrLeg(recognising: original, ocrEngine: ocrEngine,
+            return try await ocrLeg(recognising: original, compressedFrom: source,
+                                    ocrEngine: ocrEngine,
                                     delivers: false,
                                     shippedSource: winner, shippedDestination: winner,
                                     runnerUpFile: runnerUp,
@@ -2182,6 +2207,7 @@ final class QueueViewModel: ObservableObject {
             }
         }
         var capturedReport: MRCDocumentReport?
+        let source = FileStamp(plan.url)
         // The compress leg's own slice of this row's ring: the whole range when nothing follows it,
         // else the leading half — the OCR leg takes the rest (`runPass`'s split).
         let compressWeight = effectiveVerbs(for: plan.id).ocr ? Self.compressLegWeight : 1.0
@@ -2208,7 +2234,8 @@ final class QueueViewModel: ObservableObject {
             // commit — `commit`'s own arms take those.
             var searchable: [VersionCardKey: Bool] = [:]
             if case .compressed = outcome.compress {
-                searchable = await rerunOCRLeg(for: plan.id, original: plan.url, winner: plan.temp,
+                searchable = await rerunOCRLeg(for: plan.id, original: plan.url,
+                                               compressedFrom: source, winner: plan.temp,
                                                runnerUp: outcome.runnerUp == nil ? nil : plan.runnerUp,
                                                outcome: &outcome, report: report)
                 // The second leg boundary, on the same rule as the first: a cancel that landed
@@ -2219,7 +2246,8 @@ final class QueueViewModel: ObservableObject {
             do {
                 defer { endSwitch(plan.id) }
                 try Task.checkCancellation()
-                try await commit(outcome, plan: plan, report: capturedReport, searchable: searchable)
+                try await commit(outcome, plan: plan, source: source, report: capturedReport,
+                                 searchable: searchable)
             }
             // R13: a result larger than the version they had still ships — they chose the quality —
             // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything
@@ -2285,7 +2313,7 @@ final class QueueViewModel: ObservableObject {
     /// `searchable` is what THIS re-run's OCR leg observed, per card. Every card it regenerated is
     /// relabelled from it, and a card the map has no entry for loses its claim rather than keeping
     /// the replaced file's (`rerunOCRLeg`'s note).
-    private func commit(_ outcome: RowOutcome, plan: RecompressPlan,
+    private func commit(_ outcome: RowOutcome, plan: RecompressPlan, source: FileStamp?,
                         report: MRCDocumentReport?,
                         searchable: [VersionCardKey: Bool]) async throws {
         let fm = FileManager.default
@@ -2391,6 +2419,7 @@ final class QueueViewModel: ObservableObject {
                                                 preset: plan.target, variant: variant),
                                     for: plan.id)
         }
+        sourceStamps[plan.id] = source
         versionStore.setOriginalBytes(outcome.originalBytes, for: plan.id)
         versionStore.setSlot(.runnerUp, to: runnerUp, for: plan.id)
         if runnerUp == nil {
@@ -2495,6 +2524,7 @@ final class QueueViewModel: ObservableObject {
         failedSwitchNotes = failedSwitchNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
+        sourceStamps = sourceStamps.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
         // `switchesInFlight` gates `compress()`/`canCompress`/`clearFinished()` (a416a19/0edc769):
@@ -3134,6 +3164,7 @@ final class QueueViewModel: ObservableObject {
         // the user one version under the other's label. Clear the slot so the pair matches.
         try? FileManager.default.removeItem(at: runnerUp)
         var capturedReport: MRCDocumentReport?
+        let source = FileStamp(job.url)
         // The compress leg's slice of the row's ring, exactly as the batch and quality-re-run paths
         // divide it — a row re-running here shows a label and an ETA for the leg actually in
         // flight, not the one its last batch left behind.
@@ -3169,7 +3200,8 @@ final class QueueViewModel: ObservableObject {
             reportFailedSwitch(id, unavailable)
             return
         }
-        let searchable = await rerunOCRLeg(for: id, original: job.url, winner: freshShipped,
+        let searchable = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
+                                           winner: freshShipped,
                                            runnerUp: runnerUp, outcome: &outcome, report: report)
         // A file the user has changed stays; the rebuilt one then goes under a new name.
         let landing = holdsUsersWork(shipped) ? nameBeside(shipped, for: job) : shipped
@@ -3193,6 +3225,7 @@ final class QueueViewModel: ObservableObject {
             return
         }
         versionStore.noteDelivered(landing)
+        sourceStamps[id] = source
         versionStore.setOriginalBytes(outcome.originalBytes, for: id)
         if landing != shipped { recompressErrors[id] = Self.keptNote(shipped, landing) }
         // The regenerated pair, described from the DESCRIPTOR on both sides: which variant won is
@@ -3279,6 +3312,14 @@ struct UnwritableTextLayerError: LocalizedError {
 /// The delivered file is no longer what was written, so nothing more is written to it.
 struct DeliveredFileChangedError: LocalizedError {
     var errorDescription: String? { "You changed the compressed file, so no text was added." }
+}
+
+/// The original is no longer the document the compressed file was made from, so its text is not
+/// added to that file.
+struct OriginalChangedError: LocalizedError {
+    var errorDescription: String? {
+        "The original has changed since. Add it again to use the new one."
+    }
 }
 
 /// The OCR verb was on for a row but no OCR engine was injected. Only reachable through the test

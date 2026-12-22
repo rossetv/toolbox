@@ -96,14 +96,14 @@ struct RowVersions: Equatable {
 }
 
 /// Cheap facts that change when a file is edited or replaced.
-private struct FileStamp: Equatable {
+struct FileStamp: Equatable {
     let size: Int
     let modified: Date
     let fileNumber: Int
 
     init?(_ url: URL) {
         // Not `URL.resourceValues`, which caches on the URL value.
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.canonicalPath),
               let size = attributes[.size] as? Int,
               let modified = attributes[.modificationDate] as? Date,
               let fileNumber = attributes[.systemFileNumber] as? Int else { return nil }
