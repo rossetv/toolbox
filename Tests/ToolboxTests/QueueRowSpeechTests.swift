@@ -58,15 +58,30 @@ final class QueueRowSpeechTests: XCTestCase {
 
     func testSizesAndStatusAreSpoken() {
         XCTAssertEqual(speech(.sizeColumn(current: "12.3 MB", target: "\u{2248}2.2 MB")).value,
-                       "12.3 megabytes, about 2.2 megabytes after, Waiting")
+                       "12.3 megabytes, about 2.2 megabytes after, Ready")
         XCTAssertEqual(speech(.sizeColumn(current: "12.3 MB", target: "—")).value,
-                       "12.3 megabytes, Waiting")
+                       "12.3 megabytes, Ready")
         XCTAssertEqual(speech(.sizeColumn(current: "184 KB", target: "184 KB",
                                           kind: .unchanged, sameSize: true)).value,
                        "184 kilobytes, Unchanged")
         XCTAssertEqual(speech(.status(text: "8s left", kind: .active(0.62))).value,
                        "Working, 62 percent, 8 seconds left")
         XCTAssertEqual(speech(.status(text: "1 GB", kind: .warn)).value, "1 gigabyte, Needs attention")
+    }
+
+    func testARowQueuedInARunSaysWaiting() {
+        XCTAssertEqual(speech(.status(text: "1 MB", kind: .queued)).value, "1 megabyte, Waiting")
+    }
+
+    func testOneSecondLeftIsSingular() {
+        XCTAssertEqual(speech(.status(text: "1s left", kind: .active(0.9))).value,
+                       "Working, 90 percent, 1 second left")
+    }
+
+    func testARowSaysHowManyVersionsItHas() {
+        let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "3 versions")
+        XCTAssertEqual(QueueRowsView.speech(for: row, hasResult: true).value,
+                       "1 megabyte, Needs attention, 3 versions")
     }
 
     func testSkippedRowNoLongerNeedsAttention() {

@@ -385,6 +385,7 @@ struct QueueRowsView: View {
             break
         }
         offer("Remove", remove)
+        if let versions = descriptor.capsuleTitle { speech.value += ", \(versions)" }
         return speech
     }
 
@@ -394,11 +395,14 @@ struct QueueRowsView: View {
         case .sizeColumn(let current, let target, let kind, let sameSize):
             if current != "—" { parts.append(spokenSize(current)) }
             if !sameSize, target != "—" { parts.append("\(spokenSize(target)) after") }
-            parts.append(StatusIndicator.spokenStatus(kind ?? .queued))
+            // Only a row in a run is waiting; a kindless one has not been started.
+            parts.append(kind.map(StatusIndicator.spokenStatus) ?? "Ready")
         case .status(let text, let kind):
             if case .active = kind {
                 parts.append(StatusIndicator.spokenStatus(kind))
-                if let text { parts.append(text.replacingOccurrences(of: "s left", with: " seconds left")) }
+                if let text, let seconds = Int(text.dropLast("s left".count)) {
+                    parts.append("\(QueueByteFormat.count(seconds, "second")) left")
+                }
             } else {
                 if let text, !text.isEmpty { parts.append(spokenSize(text)) }
                 parts.append(StatusIndicator.spokenStatus(kind))
