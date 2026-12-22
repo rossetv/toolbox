@@ -91,7 +91,7 @@ struct QueueView: View {
             ZStack {
                 if isTargeted { DragOverlayView(fileCount: draggedCount).transition(.opacity) }
             }
-            .animation(.easeOut(duration: Theme.Motion.hover), value: isTargeted)
+            .animation(reduceMotion ? nil : .easeOut(duration: Theme.Motion.hover), value: isTargeted)
         }
         .onDrop(of: [.fileURL], delegate: QueueDropDelegate(
             isTargeted: $isTargeted, draggedCount: $draggedCount,
