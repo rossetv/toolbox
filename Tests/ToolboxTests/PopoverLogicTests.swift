@@ -554,4 +554,11 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertNotEqual(label, "TODAY")
         XCTAssertNotEqual(label, "YESTERDAY")
     }
+
+    func testChangeQualityRowSpeaksItsSizes() {
+        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "12.3 MB", target: "2 MB", sameSize: false).value,
+                       "12.3 megabytes, 2 megabytes after")
+        XCTAssertEqual(ChangeQualitySheet.rowSpeech(current: "1 MB", target: "1 MB", sameSize: true).value,
+                       "1 megabyte")
+    }
 }

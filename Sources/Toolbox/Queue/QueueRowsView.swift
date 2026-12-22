@@ -396,8 +396,7 @@ struct QueueRowsView: View {
         var parts: [String] = []
         switch trailing {
         case .sizeColumn(let current, let target, let kind, let sameSize):
-            if current != "—" { parts.append(spokenSize(current)) }
-            if !sameSize, target != "—" { parts.append("\(spokenSize(target)) after") }
+            parts += spokenSizes(current: current, target: target, sameSize: sameSize)
             // Only a row in a run is waiting; a kindless one has not been started.
             parts.append(kind.map(StatusIndicator.spokenStatus) ?? "Ready")
         case .status(let text, let kind):
@@ -416,6 +415,13 @@ struct QueueRowsView: View {
             parts.append("Skipped")
         }
         return parts.joined(separator: ", ")
+    }
+
+    static func spokenSizes(current: String, target: String, sameSize: Bool) -> [String] {
+        var parts: [String] = []
+        if current != "—" { parts.append(spokenSize(current)) }
+        if !sameSize, target != "—" { parts.append("\(spokenSize(target)) after") }
+        return parts
     }
 
     /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes".
