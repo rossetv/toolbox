@@ -93,9 +93,6 @@ struct GhostscriptRunner {
     /// Wall-clock cap per invocation; a runaway/hung gs is terminated.
     private(set) var wallClockTimeout: TimeInterval
 
-    /// Lets a test look at the child once it has launched.
-    var onLaunch: ((Process) -> Void)?
-
     /// Production: locate gs inside the app bundle (`Contents/Resources/ghostscript/bin/gs`).
     init(wallClockTimeout: TimeInterval = 300) throws {
         guard let url = Bundle.main.url(forResource: "gs", withExtension: nil, subdirectory: "ghostscript/bin") else {
@@ -254,6 +251,21 @@ struct GhostscriptRunner {
         }
     }
 
+    /// The sandboxed gs child, set up and not yet launched.
+    func makeProcess(profile: String,
+                     arguments: [String],
+                     scratchDir: URL,
+                     qos: DispatchQoS.QoSClass) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", profile, gsURL.path, "-dSAFER", "-dBATCH", "-dNOPAUSE"] + arguments
+        // Minimal environment: gs needs nothing but a writable TMPDIR (spike-verified). Not
+        // inheriting the parent environment keeps the sandboxed child clean.
+        process.environment = ["TMPDIR": scratchDir.path]
+        process.qualityOfService = qos == .utility ? .utility : .userInitiated
+        return process
+    }
+
     private func runBlocking(arguments: [String],
                              readPaths: [URL],
                              writePaths: [URL],
@@ -277,13 +289,8 @@ struct GhostscriptRunner {
             readPaths: readPaths + [scratchDir],
             writePaths: writePaths + [scratchDir])
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = ["-p", profile, gsURL.path, "-dSAFER", "-dBATCH", "-dNOPAUSE"] + arguments
-        // Minimal environment: gs needs nothing but a writable TMPDIR (spike-verified). Not
-        // inheriting the parent environment keeps the sandboxed child clean.
-        process.environment = ["TMPDIR": scratchDir.path]
-        process.qualityOfService = qos == .utility ? .utility : .userInitiated
+        let process = makeProcess(profile: profile, arguments: arguments,
+                                  scratchDir: scratchDir, qos: qos)
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -298,7 +305,6 @@ struct GhostscriptRunner {
         // Hand the child to the cancellation handler only now: `terminate()` raises on a process
         // that was never launched, and a cancel that arrived during launch is honoured here.
         control.adopt(process)
-        onLaunch?(process)
 
         // Wall-clock cap without a busy-wait: a watchdog terminates a runaway/hung gs; otherwise
         // this (global-queue) thread blocks until gs exits. When the watchdog fires it records the
