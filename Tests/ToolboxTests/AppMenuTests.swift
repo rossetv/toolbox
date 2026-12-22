@@ -17,9 +17,11 @@ final class AppMenuTests: XCTestCase {
         engine.gate = gate
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("menu-\(UUID())")
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let suite = "menu-\(UUID())"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
         let model = QueueViewModel(engine: engine, store: RunnerUpStore(rootOverride: folder),
                                    history: HistoryStore(directory: folder),
-                                   defaults: UserDefaults(suiteName: "menu-\(UUID())")!)
+                                   defaults: UserDefaults(suiteName: suite)!)
         model.outputFolder = folder
         return (model, engine)
     }

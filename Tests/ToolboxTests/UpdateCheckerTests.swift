@@ -102,7 +102,9 @@ final class UpdateCheckerTests: XCTestCase {
 
     @MainActor
     func testAnAskedForCheckBringsBackADismissedBanner() async throws {
-        let store = try XCTUnwrap(UserDefaults(suiteName: "check-\(UUID())"))
+        let suite = "check-\(UUID())"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
         store.set("2.0.0", forKey: "bannerDismissed")
         let checker = UpdateChecker(fetchLatest: { [data = payload(tag: "v2.0.0", url: "https://github.com/x")] in data })
 
