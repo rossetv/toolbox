@@ -1195,6 +1195,64 @@ final class SelfUpdaterTests: XCTestCase {
         XCTAssertFalse(relaunchedFirst, "the person asked to quit, so nothing opens the app again")
     }
 
+    /// Not `async`: the question has to be able to run the main loop while it waits for an
+    /// answer, as the real alert does.
+    @MainActor
+    func testKeepWorkingAfterTheInstallEndedBehindTheQuestionOffersRestart() throws {
+        let scene = try quitDuringInstall { updater in
+            self.spinMainLoop { updater.phase != .installing }
+        }
+
+        XCTAssertEqual(scene.updater.phase, .installed, "a finished install must not stay at Restarting")
+        XCTAssertEqual(scene.relaunches.recorded, [])
+    }
+
+    @MainActor
+    func testKeepWorkingDuringTheInstallLetsItFinishAndRestart() throws {
+        let scene = try quitDuringInstall { _ in }
+
+        XCTAssertEqual(scene.updater.phase, .installing)
+        spinMainLoop { scene.updater.phase != .installing }
+        XCTAssertEqual(scene.updater.phase, .relaunching)
+        XCTAssertEqual(scene.relaunches.recorded, [scene.bundle])
+    }
+
+    /// Restart to update, then a quit while it installs, answered Keep Working after
+    /// `whileAsking`.
+    @MainActor
+    private func quitDuringInstall(whileAsking: @escaping @MainActor (SelfUpdater) -> Void) throws
+        -> (updater: SelfUpdater, relaunches: RelaunchLog, bundle: URL) {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let relaunches = RelaunchLog()
+        let updater = try makeUpdater(bundle: bundle, relaunches: relaunches)
+        let guardian = QuitGuard()
+        guardian.filesInProgress = { 1 }
+        guardian.comeForward = {}
+        guardian.confirmStop = { _ in
+            MainActor.assumeIsolated { whileAsking(updater) }
+            return false
+        }
+        guardian.watch(updater)
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+        Task { await updater.update(release: available) }
+        spinMainLoop { updater.phase == .readyToRestart }
+        Task { await updater.restartToUpdate() }
+        spinMainLoop { updater.phase == .installing }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateCancel)
+        return (updater, relaunches, bundle)
+    }
+
+    @MainActor
+    private func spinMainLoop(until isDone: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !isDone(), Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(isDone(), "timed out")
+    }
+
     @MainActor
     func testSwappingIsReportedForExactlyTheRenames() async throws {
         let bundle = try makeInstalledApp()

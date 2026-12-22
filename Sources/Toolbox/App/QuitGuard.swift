@@ -18,6 +18,7 @@ final class QuitGuard {
     var stopWork: () -> Void = {}
     var isSwapping: () -> Bool = { false }
     var updatePhase: () -> SelfUpdater.Phase = { .idle }
+    var keptWorking: () -> Void = {}
     /// A question asked from the background, or while hidden, would hold up a log out unseen.
     var comeForward: () -> Void = {
         NSApp.unhide(nil)
@@ -36,6 +37,7 @@ final class QuitGuard {
         isSwapping = { [weak updater] in updater?.isSwapping ?? false }
         updatePhase = { [weak updater] in updater?.phase ?? .idle }
         updater.quitIsWaiting = { [weak self] in self?.isHandlingQuit ?? false }
+        keptWorking = { [weak updater] in updater?.quitCalledOff() }
     }
 
     func watch(_ model: QueueViewModel) {
@@ -69,6 +71,7 @@ final class QuitGuard {
         comeForward()
         guard confirmStop(Self.question(files: filesInProgress())) else {
             isHandlingQuit = false
+            keptWorking()
             return .terminateCancel
         }
         stopWork()

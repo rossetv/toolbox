@@ -284,6 +284,12 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         _ = swapGate.work.wait(timeout: .now() + 5)
     }
 
+    /// A held quit was called off. An install that finished behind it did not relaunch, so it
+    /// offers the restart; one still going carries on.
+    func quitCalledOff() {
+        if phase == .relaunching { phase = .installed }
+    }
+
     private func startNewVersion(_ app: URL) {
         phase = .relaunching
         relaunch(app) { [weak self] in self?.phase = .installed }
