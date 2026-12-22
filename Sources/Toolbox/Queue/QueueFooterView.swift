@@ -249,6 +249,9 @@ struct QueueFooterView: View {
         // including an unresolved problem row (locked/missing/unreadable) that `compress()` never
         // actually runs — this caption must count the same rows the run does.
         let queued = model.healthyQueuedCount, armed = model.armedCount
+        // Start reads these too, so a button that counts the files counts them.
+        let reads = armed > 0 ? model.jobs.filter(model.isUnread).count : 0
+        if reads > 0 { return "Start \(queued + armed + reads)" }
         if queued > 0, armed > 0 { return "Compress \(queued) \u{00B7} Recompress \(armed)" }
         if armed > 0 { return "Recompress \(QueueByteFormat.count(armed, "PDF"))" }
         return "Start"

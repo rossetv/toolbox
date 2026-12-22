@@ -726,6 +726,23 @@ final class QueueAdmissionTests: XCTestCase {
                        "Will be read once Toolbox has updated")
     }
 
+    func testTheButtonCountsTheReadsThatGoWithTheRedos() async throws {
+        let (env, ocr) = try readingEnv()
+        env.model.preset = .balanced
+        _ = try await env.runToDone()
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 2
+        let second = try await addOne(env, try Fixtures.imagePDF())
+        env.model.setOverride(RowOverride(preset: .smallestSize), for: second)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        env.model.preset = .smallestSize
+
+        XCTAssertEqual(env.model.armedCount, 1, "precondition")
+        XCTAssertEqual(QueueFooterView.startTitle(model: env.model), "Start 2")
+    }
+
     func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
         let (env, ocr, _) = try await deliveredUnread()
         let gate = Gate()
