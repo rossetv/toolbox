@@ -1006,10 +1006,14 @@ final class QueueViewModelTests: XCTestCase {
                        "clearFinished must discard runner-ups")
     }
 
-    /// Cancelling the batch reclaims a runner-up that a job wrote before the cancel landed (R15).
+    /// Cancelling the batch reclaims a second version written by a job that then delivered nothing.
+    /// One that did deliver is finished, and keeps both its files.
     func testCancelDiscardsRunnerUpReservations() async throws {
         let env = try HeavyEnv()
         let model = env.model
+        model.ocrOn = true
+        env.stub.script = { _, _ in .init(outcome: .noGain(bytes: 9000),
+                                          shippedBytes: nil, runnerUpBytes: HeavyEnv.normalBytes) }
         model.add([env.input])
         try await waitUntil(timeout: 5) { model.jobs.count == 1 }
 
