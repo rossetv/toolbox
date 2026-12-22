@@ -1,0 +1,339 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import PDFKit
+import XCTest
+@testable import Toolbox
+
+final class LockedPDFTests: XCTestCase {
+    private let password = LockedFixtures.password
+    private var folder: URL!
+
+    override func setUpWithError() throws {
+        folder = try Fixtures.uniqueURL("work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: folder.deletingLastPathComponent())
+    }
+
+    // MARK: - What protects a file
+
+    func testSaysWhatAFileAsksOfWhoeverOpensIt() throws {
+        XCTAssertEqual(LockedPDF.protection(of: try Fixtures.bornDigitalPDF(pages: 1)), .open)
+
+        let noPrinting = LockedFixtures.everything
+            .subtracting([.allowsLowQualityPrinting, .allowsHighQualityPrinting])
+        guard case .limited(let limits) = LockedPDF.protection(
+            of: try LockedFixtures.pdf(user: nil, allowed: noPrinting)) else { return XCTFail("not limited") }
+        XCTAssertEqual(limits.allowed, noPrinting)
+
+        guard case .needsPassword(let lock) = LockedPDF.protection(
+            of: try LockedFixtures.pdf(allowed: noPrinting)) else { return XCTFail("not locked") }
+        XCTAssertEqual(lock.allowed, noPrinting, "the limits can be read without the password")
+
+        XCTAssertEqual(LockedPDF.protection(of: try Fixtures.corruptPDF()), .unknown)
+    }
+
+    func testReadsTheStrengthOfTheLock() throws {
+        func filter(_ method: String, strings: String = "StdCF") -> String {
+            "/CF << /StdCF << /CFM /\(method) /Length 16 >> >> /StmF /StdCF /StrF /\(strings)"
+        }
+        let locks: [(entries: String, cipher: LockedPDF.Lock.Cipher?, isWeaker: Bool?)] = [
+            ("/Filter /Standard /V 1 /R 2", .rc4(bits: 40), false),
+            ("/Filter /Standard /V 2 /R 3", .rc4(bits: 40), false),
+            ("/Filter /Standard /V 2 /R 3 /Length 128", .rc4(bits: 128), false),
+            ("/Filter /Standard /V 4 /R 4 /Length 128 \(filter("V2"))", .rc4(bits: 128), false),
+            ("/Filter /Standard /V 4 /R 4 /Length 128 \(filter("AESV2"))", .aes(bits: 128), true),
+            ("/Filter /Standard /V 5 /R 6 /Length 256 \(filter("AESV3"))", .aes(bits: 256), true),
+            // Text kept in the clear beside encrypted pages, a method not known, and a lock that
+            // takes a certificate.
+            ("/Filter /Standard /V 4 /R 4 /Length 128 \(filter("AESV2", strings: "Identity"))", nil, nil),
+            ("/Filter /Standard /V 5 /R 6 /Length 256 \(filter("AESV4"))", nil, nil),
+            ("/Filter /Adobe.PubSec /V 2 /R 3 /Length 128", nil, nil),
+        ]
+        for lock in locks {
+            for crossReferenceStream in [false, true] {
+                func zeroes(_ count: Int) -> String { "<" + String(repeating: "00", count: count) + ">" }
+                let keys = lock.entries.contains("/V 5")
+                    ? "/O \(zeroes(48)) /U \(zeroes(48)) /OE \(zeroes(32)) /UE \(zeroes(32)) /Perms \(zeroes(16))"
+                    : "/O \(zeroes(32)) /U \(zeroes(32))"
+                let file = try LockedFixtures.shell(
+                    encryption: "<< \(lock.entries) \(keys) /P -4 >>",
+                    crossReferenceStream: crossReferenceStream)
+                let found: LockedPDF.Lock
+                switch LockedPDF.protection(of: file) {
+                case .needsPassword(let lock), .limited(let lock): found = lock
+                case .unknown where lock.cipher == nil: continue
+                case let other: XCTFail("\(other) for \(lock.entries)"); continue
+                }
+                XCTAssertEqual(found.cipher, lock.cipher, lock.entries)
+                XCTAssertEqual(found.sealIsWeaker, lock.isWeaker, lock.entries)
+            }
+        }
+    }
+
+    func testALockThatCannotBeReadIsNeverCalledFine() throws {
+        var data = try Data(contentsOf: LockedFixtures.pdf(user: nil, allowed: []))
+        let pointer = try XCTUnwrap(data.range(of: Data("startxref".utf8), options: .backwards))
+        data.replaceSubrange(pointer.upperBound..., with: Data("\n7\n%%EOF\n".utf8))
+        let file = folder.appendingPathComponent("damaged.pdf")
+        try data.write(to: file)
+
+        switch LockedPDF.protection(of: file) {
+        case .unknown: break
+        case .limited(let lock), .needsPassword(let lock): XCTAssertEqual(lock, LockedPDF.Lock())
+        case .open: XCTFail("called open")
+        }
+    }
+
+    // MARK: - Opening
+
+    func testTellsARightPasswordFromAWrongOne() throws {
+        for file in [try LockedFixtures.pdf(keyLength: 40), try LockedFixtures.pdf(), try LockedFixtures.aes256PDF()] {
+            let opened = try LockedPDF(opening: file, password: password)
+            XCTAssertEqual(opened.document.page(at: 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), "Page two")
+            for wrong in ["madeup-pass-2", ""] {
+                XCTAssertThrowsError(try LockedPDF(opening: file, password: wrong)) {
+                    XCTAssertEqual($0 as? LockedPDF.Failure, .wrongPassword)
+                }
+            }
+            XCTAssertThrowsError(try LockedPDF(opening: file)) {
+                XCTAssertEqual($0 as? LockedPDF.Failure, .needsPassword)
+            }
+        }
+    }
+
+    /// PDFKit refuses it although it is right, so "wrong password" would be untrue.
+    func testAPasswordOutsideASCIIIsNotCalledWrong() throws {
+        for unusable in ["madeup-pässwörd", "κωδικός", "madeup🔑"] {
+            let file = try LockedFixtures.aes256PDF(user: unusable)
+            XCTAssertThrowsError(try LockedPDF(opening: file, password: unusable)) {
+                XCTAssertEqual($0 as? LockedPDF.Failure, .unusablePassword)
+            }
+        }
+    }
+
+    // MARK: - Working copies
+
+    func testTheOpenedCopyOpensForAnyoneAndKeepsTheWholeDocument() throws {
+        let source = try LockedFixtures.aes256PDF(hasParts: true)
+        let before = try Data(contentsOf: source)
+        let copy = try LockedPDF(opening: source, password: password).openedCopy(in: folder)
+
+        let document = try XCTUnwrap(PDFDocument(url: copy))
+        XCTAssertFalse(document.isLocked)
+        XCTAssertEqual(texts(of: document), ["Page one", "Page two"])
+        assertHasParts(document, at: copy)
+        XCTAssertEqual(try Data(contentsOf: source), before)
+    }
+
+    func testThePlainCopyOfAnAES256FileKeepsTheWholeDocument() throws {
+        let source = try LockedFixtures.aes256PDF(hasParts: true)
+        let copy = try LockedPDF(opening: source, password: password).plainCopy(in: folder)
+
+        XCTAssertEqual(LockedPDF.protection(of: copy), .open)
+        assertHasParts(try XCTUnwrap(PDFDocument(url: copy)), at: copy)
+    }
+
+    func testAnOlderLockComesOffAPlainFileOfPagesOnly() throws {
+        let sources = [
+            try LockedPDF(opening: LockedFixtures.pdf(keyLength: 40), password: password),
+            try LockedPDF(opening: LockedFixtures.pdf(), password: password),
+            try LockedPDF(opening: LockedFixtures.pdf(user: nil, allowed: [])),
+        ]
+        for source in sources {
+            let copy = try source.plainCopy(in: folder)
+            XCTAssertEqual(LockedPDF.protection(of: copy), .open)
+            XCTAssertEqual(texts(of: PDFDocument(url: copy)), ["Page one", "Page two", "Page three"])
+        }
+    }
+
+    func testSaysWhatAPlainCopyWouldLose() throws {
+        // Locked again, the file has an older lock, which only comes off page by page.
+        let source = try LockedPDF(opening: LockedFixtures.aes256PDF(hasParts: true), password: password)
+        let sealed = try source.seal(source.openedCopy(in: folder), in: folder)
+        let filesBefore = try files()
+
+        XCTAssertThrowsError(try LockedPDF(opening: sealed, password: password).plainCopy(in: folder)) {
+            XCTAssertEqual($0 as? LockedPDF.Failure,
+                           .wouldLose([.form, .attachments, .bookmarks, .links, .pageNumbers, .tags]))
+        }
+        XCTAssertEqual(try files(), filesBefore)
+    }
+
+    /// Copied page by page, such a link leads to the wrong page.
+    func testALinkBetweenPagesCountsAsLost() throws {
+        let document = try XCTUnwrap(PDFDocument(url: Fixtures.bornDigitalPDF(pages: 3)))
+        let link = PDFAnnotation(bounds: CGRect(x: 40, y: 40, width: 80, height: 20), forType: .link,
+                                 withProperties: nil)
+        link.destination = PDFDestination(page: try XCTUnwrap(document.page(at: 2)), at: .zero)
+        document.page(at: 0)?.addAnnotation(link)
+        let file = folder.appendingPathComponent("linked.pdf")
+        XCTAssertTrue(document.write(to: file, withOptions: [
+            .ownerPasswordOption: LockedFixtures.ownerPassword, .userPasswordOption: password,
+        ]))
+
+        XCTAssertThrowsError(try LockedPDF(opening: file, password: password).plainCopy(in: folder)) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .wouldLose([.links]))
+        }
+    }
+
+    // MARK: - Locking again
+
+    func testAFinishedFileIsLockedWithTheSamePassword() throws {
+        let sources = [try LockedFixtures.pdf(keyLength: 40), try LockedFixtures.pdf(),
+                       try LockedFixtures.aes256PDF(), try LockedFixtures.aes256PDF(crossReferenceStream: true)]
+        for source in sources {
+            let locked = try LockedPDF(opening: source, password: password)
+            let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
+
+            let document = try XCTUnwrap(PDFDocument(url: sealed))
+            XCTAssertTrue(document.isLocked)
+            XCTAssertFalse(document.unlock(withPassword: ""))
+            XCTAssertFalse(document.unlock(withPassword: "madeup-pass-2"))
+            XCTAssertTrue(document.unlock(withPassword: password))
+            XCTAssertEqual(texts(of: document), texts(of: locked.document))
+            guard case .needsPassword(let lock) = LockedPDF.protection(of: sealed) else { return XCTFail("open") }
+            switch lock.cipher {
+            case .rc4(let bits), .aes(let bits): XCTAssertGreaterThanOrEqual(bits, 128)
+            case nil: XCTFail("unknown strength")
+            }
+        }
+    }
+
+    func testLockingKeepsWhatLiesBesideThePages() throws {
+        let locked = try LockedPDF(opening: LockedFixtures.aes256PDF(hasParts: true), password: password)
+        let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
+        let copy = try LockedPDF(opening: sealed, password: password).openedCopy(in: folder)
+        assertHasParts(try XCTUnwrap(PDFDocument(url: copy)), at: copy)
+    }
+
+    func testPasswordsWithSpacesAndLongOnesGoBackOn() throws {
+        for password in [" madeup pass ", "madeup-" + String(repeating: "abcdefgh", count: 5)] {
+            let locked = try LockedPDF(opening: LockedFixtures.aes256PDF(user: password), password: password)
+            let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
+            XCTAssertNoThrow(try LockedPDF(opening: sealed, password: password))
+        }
+    }
+
+    func testTheLimitsOfTheSourceAreKept() throws {
+        let all = LockedFixtures.everything
+        let limits: [CGPDFAccessPermissions] = [
+            [], all.subtracting([.allowsLowQualityPrinting, .allowsHighQualityPrinting]),
+            all.subtracting(.allowsHighQualityPrinting),
+            all.subtracting([.allowsContentCopying, .allowsContentAccessibility]),
+            all.subtracting(.allowsDocumentChanges),   // PDFKit reads this one as no limit at all
+        ]
+        for allowed in limits {
+            let open = try LockedPDF(opening: LockedFixtures.pdf(user: nil, allowed: allowed))
+            let limited = LockedPDF.protection(of: try open.seal(open.openedCopy(in: folder), in: folder))
+            guard case .limited(let lock) = limited else { return XCTFail("\(limited)") }
+            XCTAssertEqual(lock.allowed, allowed)
+
+            let closed = try LockedPDF(opening: LockedFixtures.pdf(allowed: allowed), password: password)
+            let locked = LockedPDF.protection(of: try closed.seal(closed.openedCopy(in: folder), in: folder))
+            guard case .needsPassword(let lock) = locked else { return XCTFail("\(locked)") }
+            XCTAssertEqual(lock.allowed, allowed)
+        }
+    }
+
+    /// PDFKit cannot write "changes, but no comments".
+    func testALimitThatCannotBeWrittenIsTightenedNotDropped() throws {
+        let noComments = Int32(-4) & ~(1 << 5)
+        let locked = try LockedPDF(opening: LockedFixtures.aes256PDF(flags: noComments), password: password)
+        let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
+        guard case .needsPassword(let lock) = LockedPDF.protection(of: sealed) else { return XCTFail("open") }
+        XCTAssertEqual(lock.allowed,
+                       LockedFixtures.everything.subtracting([.allowsCommenting, .allowsDocumentChanges]))
+    }
+
+    func testTheOwnerPasswordLocksTheResultWithoutLimits() throws {
+        let owner = LockedFixtures.ownerPassword
+        let locked = try LockedPDF(opening: LockedFixtures.pdf(allowed: []), password: owner)
+        let sealed = try locked.seal(locked.openedCopy(in: folder), in: folder)
+        guard case .needsPassword(let lock) = LockedPDF.protection(of: sealed) else { return XCTFail("open") }
+        XCTAssertEqual(lock.allowed, LockedFixtures.everything)
+        XCTAssertNoThrow(try LockedPDF(opening: sealed, password: owner))
+    }
+
+    func testAFileWithAWrongHintTableIsLockedInItsTrueOrder() throws {
+        let locked = try LockedPDF(opening: LockedFixtures.pdf(), password: password)
+        let sealed = try locked.seal(Fixtures.wrongPageOrderPDF(), in: folder)
+        let document = try LockedPDF(opening: sealed, password: password).document
+        XCTAssertEqual((0..<document.pageCount).map { document.page(at: $0)?.bounds(for: .mediaBox).width },
+                       [510, 520, 530, 540, 550, 560])
+    }
+
+    func testAResultThatCannotBeProvenLeavesNoFile() throws {
+        let locked = try LockedPDF(opening: LockedFixtures.pdf(), password: password)
+        // PDFKit writes it, but never sees one of its pages.
+        XCTAssertThrowsError(try locked.seal(Fixtures.miscountedGroupPDF(), in: folder)) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock)
+        }
+        XCTAssertEqual(try files(), [])
+    }
+
+    func testAFileThatWasNeverProtectedIsNotSealed() throws {
+        let file = try Fixtures.bornDigitalPDF(pages: 1)
+        XCTAssertThrowsError(try LockedPDF(opening: file).seal(file, in: folder)) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock)
+        }
+    }
+
+    // MARK: - The password stays inside
+
+    func testThePasswordIsInNoErrorOrDescription() throws {
+        let secret = "madeup-secret"
+        let locked = try LockedPDF(opening: LockedFixtures.aes256PDF(user: secret), password: secret)
+        var said = [String(describing: locked), String(reflecting: locked)]
+        dump(locked, to: &said[0])
+        let attempts: [() throws -> Any] = [
+            { try LockedPDF(opening: LockedFixtures.pdf(), password: secret) },
+            { try LockedPDF(opening: LockedFixtures.pdf(), password: secret + "é") },
+            { try locked.seal(Fixtures.miscountedGroupPDF(), in: self.folder) },
+        ]
+        for attempt in attempts {
+            XCTAssertThrowsError(try attempt()) {
+                said += [String(reflecting: $0), $0.localizedDescription, "\(($0 as NSError).userInfo)"]
+            }
+        }
+        for text in said { XCTAssertFalse(text.contains(secret), text) }
+    }
+
+    // MARK: - Helpers
+
+    private func texts(of document: PDFDocument?) -> [String] {
+        guard let document else { return [] }
+        return (0..<document.pageCount).map {
+            (document.page(at: $0)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private func files() throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+    }
+
+    /// The parts `LockedFixtures.aes256PDF` can carry. `file` must open for anyone.
+    private func assertHasParts(_ document: PDFDocument, at file: URL, line: UInt = #line) {
+        XCTAssertEqual(Fixtures.attachedText(in: file), "made-up attachment", line: line)
+        XCTAssertEqual(document.outlineRoot?.child(at: 0)?.label, "One", line: line)
+        let notes = document.page(at: 0)?.annotations ?? []
+        XCTAssertEqual(notes.first { $0.fieldName == "field" }?.widgetStringValue, "typed", line: line)
+        XCTAssertEqual(notes.compactMap { $0.destination?.page }.map(document.index(for:)), [1], line: line)
+        XCTAssertEqual(document.page(at: 1)?.label, "ii", line: line)
+        var keys: Set<String> = []
+        if let catalog = document.documentRef?.catalog {
+            CGPDFDictionaryApplyBlock(catalog, { key, _, _ in
+                keys.insert(String(cString: key))
+                return true
+            }, nil)
+        }
+        XCTAssertTrue(keys.isSuperset(of: ["AcroForm", "Names", "PageLabels", "StructTreeRoot"]), line: line)
+    }
+}
