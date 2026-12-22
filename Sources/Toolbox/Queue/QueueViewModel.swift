@@ -33,6 +33,7 @@ final class QueueViewModel: ObservableObject {
             // OR NOT: a failed attempt leaves the row armed at the same preset, and suppressing
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
+            forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
             // publish the same state twice.
@@ -297,12 +298,12 @@ final class QueueViewModel: ObservableObject {
     /// non-throwing `Task` does not unwind on cancellation, so the explicit guard is load-bearing
     /// rather than decoration.
     private var runCancelled = false
-    /// From Cancel until the run has unwound.
+    /// From Cancel until the run, or the version being made again, has unwound.
     @Published private(set) var isStopping = false
     /// Waiting rows a stopped run left behind.
     @Published private(set) var stoppedRows: Set<ToolJob.ID> = []
-    /// Finished rows whose redo a stop kept from running.
-    @Published private(set) var stoppedRedos: Set<ToolJob.ID> = []
+    /// Finished rows whose redo a stop kept from running, each with the quality it was for.
+    @Published private(set) var stoppedRedos: [ToolJob.ID: CompressPreset] = [:]
     /// Rows asked to be read again, waiting for Start: nothing stopped them.
     @Published private(set) var queuedReads: Set<ToolJob.ID> = []
     private var lastRun: (seconds: Double, ids: Set<ToolJob.ID>)?
@@ -1215,6 +1216,7 @@ final class QueueViewModel: ObservableObject {
         guard overrides[id] != normalised else { return }
         let rebuildChanged = (overrides[id]?.rebuildScan ?? true) != (normalised?.rebuildScan ?? true)
         overrides[id] = normalised
+        forgetStopsForAnotherQuality()
         invalidateReservation(for: id)
         // The analysis is cached per FILE but priced against the row's rebuild opt-out (spec
         // §6.7), so a flip must re-price the row — the sibling of the reservation invalidation
@@ -1232,6 +1234,16 @@ final class QueueViewModel: ObservableObject {
             priceTheChosenQuality(of: queue.jobs.filter { $0.id == id })
         }
         publishJobs()
+    }
+
+    /// A stopped redo is no longer wanted once its row is set to another quality.
+    private func forgetStopsForAnotherQuality() {
+        stoppedRedos = stoppedRedos.filter { effectivePreset(for: $0.key) == $0.value }
+    }
+
+    /// For a sheet that tries other qualities and is then left without applying one.
+    func restoreStoppedRedos(_ stops: [ToolJob.ID: CompressPreset]) {
+        stoppedRedos = stops
     }
 
     /// Vision's `.fast` recognition covers only the six Latin-script entries of
@@ -1810,7 +1822,7 @@ final class QueueViewModel: ObservableObject {
         }
         heldNames = reserved.subtracting(owned)
         let queuedIDs = runnableIDs
-        stoppedRedos.subtract(plans.map(\.id))
+        for plan in plans { stoppedRedos[plan.id] = nil }
         let unread = unreadJobs.map(\.id)
         queuedReads.subtract(unread)
         runReadOnly = Set(unread)
@@ -1927,7 +1939,9 @@ final class QueueViewModel: ObservableObject {
                 stoppedRows.formUnion(queue.jobs.filter {
                     runQueuedIDs.contains($0.id) && isStillQueued($0) && !runSkipped.contains($0.id)
                 }.map(\.id))
-                stoppedRedos.formUnion(plans.map(\.id).filter { !runCompleted.contains($0) })
+                for plan in plans where !runCompleted.contains(plan.id) {
+                    stoppedRedos[plan.id] = plan.target
+                }
             }
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames = []
@@ -3218,7 +3232,7 @@ final class QueueViewModel: ObservableObject {
         inspections = inspections.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
-        stoppedRedos = stoppedRedos.filter { liveIDs.contains($0) }
+        stoppedRedos = stoppedRedos.filter { liveIDs.contains($0.key) }
         queuedReads = queuedReads.filter { liveIDs.contains($0) }
         // A removed row's figures still count towards its entry while another of its rows is listed.
         let liveEntries = Set(counted.filter { liveIDs.contains($0.key) }.map(\.value.entry))

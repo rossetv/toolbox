@@ -77,7 +77,7 @@ extension QueueViewModel {
             if switchesInFlight.contains(job.id) { return .switching }
             if pendingConsents.contains(job.id) { return .question }
             // Only while it is still waiting: the quality may have been put back since.
-            if stoppedRedos.contains(job.id), case .armed = recompressState(for: job) { return .notRedone }
+            if stoppedRedos[job.id] != nil, case .armed = recompressState(for: job) { return .notRedone }
             if recompressErrors[job.id] != nil { return .note }
             let searchable = versions(for: job)?.searchableByCard[.shipped]
             if isUnread(job) { return .notRead }

@@ -515,6 +515,30 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(model.standing(of: model.jobs[0]), .done)
     }
 
+    func testAStopIsForgottenOnceTheQualityIsPutBack() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        compresses(env)
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await finished(env)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await finished(env)
+
+        model.preset = .balanced
+        model.preset = .smallestSize
+
+        XCTAssertEqual(model.standing(of: model.jobs[0]), .done)
+        XCTAssertFalse(model.settled.headline.hasPrefix("Stopped"), model.settled.headline)
+    }
+
     func testAFinishedRowPointsAtItsNewFile() async throws {
         let env = try HeavyEnv()
         compresses(env)
