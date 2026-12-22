@@ -199,7 +199,7 @@ struct OCREngine {
         // on the throw, so the `defer` removes the temp and nothing is left behind.
         try Task.checkCancellation()
         do {
-            try FileManager.default.moveItem(at: tempURL, to: output)
+            try FileManager.default.moveItemExclusively(at: tempURL, to: output)
         } catch {
             throw SaveFailure(error, saving: output)
         }

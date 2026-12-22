@@ -382,7 +382,7 @@ struct CompressEngine {
         do {
             try fm.copyItem(at: staged, to: destTemp)
             try Task.checkCancellation()
-            try fm.moveItem(at: destTemp, to: output)
+            try fm.moveItemExclusively(at: destTemp, to: output)
         } catch let cancellation as CancellationError {
             throw cancellation
         } catch {

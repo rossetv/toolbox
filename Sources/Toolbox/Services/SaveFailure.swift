@@ -59,3 +59,18 @@ struct SaveFailure: LocalizedError, Equatable {
         }
     }
 }
+
+extension FileManager {
+    /// `moveItem` that cannot replace a file which appears between its check of the name and its
+    /// rename.
+    func moveItemExclusively(at source: URL, to destination: URL) throws {
+        if renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let code = errno
+        switch code {
+        // A volume without exclusive rename, or a move across volumes; `moveItem` still refuses
+        // a name it finds taken.
+        case ENOTSUP, EINVAL, EXDEV: try moveItem(at: source, to: destination)
+        default: throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+}

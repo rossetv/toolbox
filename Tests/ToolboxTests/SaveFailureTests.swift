@@ -20,6 +20,19 @@ final class SaveFailureTests: XCTestCase {
         }
     }
 
+    func testExclusiveMoveRefusesATakenNameAndLeavesBothFiles() throws {
+        let source = try Fixtures.uniqueURL("ours")
+        let destination = source.deletingLastPathComponent().appendingPathComponent("theirs")
+        try Data("ours".utf8).write(to: source)
+        try Data("theirs".utf8).write(to: destination)
+
+        XCTAssertThrowsError(try FileManager.default.moveItemExclusively(at: source, to: destination)) {
+            XCTAssertEqual(SaveFailure($0, saving: destination).reason, .nameTaken, "\($0)")
+        }
+        XCTAssertEqual(try Data(contentsOf: source), Data("ours".utf8))
+        XCTAssertEqual(try Data(contentsOf: destination), Data("theirs".utf8))
+    }
+
     func testMessageNamesTheFolderAndNeverTheTemporaryFile() {
         let destination = URL(fileURLWithPath: "/nowhere/Invoices/.toolbox-1234.pdf")
         let error = CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: destination.path])
