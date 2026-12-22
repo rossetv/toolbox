@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -79,6 +80,26 @@ final class PopoverLogicTests: XCTestCase {
         try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
 
         XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
+    }
+
+    /// A total too wide for its row wraps the text beside it, and the row jumps in height when
+    /// the shorter estimate replaces it.
+    func testQualityPopoverKeepsItsHeightWhileEstimatesAreUnknown() {
+        func height(_ row: QualityPopover.RowInput, selected: CompressPreset) -> CGFloat {
+            NSHostingView(rootView: QualityPopover.presetList(rows: [row], selected: selected,
+                                                              select: { _ in })).fittingSize.height
+        }
+        let estimate = SizeEstimate(predictedBytes: 1_000_000, isFallback: false)
+        let predicted = QualityPopover.RowInput(
+            overridePreset: nil,
+            estimates: [.smallestSize: estimate, .balanced: estimate, .maximumQuality: estimate])
+        for selected in CompressPreset.allCases {
+            for bytes in [888_800_000, 88_880_000_000] {
+                let unknown = QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: bytes)
+                XCTAssertEqual(height(unknown, selected: selected), height(predicted, selected: selected),
+                               "\(selected), \(bytes) bytes")
+            }
+        }
     }
 
     // MARK: OCRPopover

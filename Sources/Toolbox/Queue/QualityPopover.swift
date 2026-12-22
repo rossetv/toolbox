@@ -14,7 +14,7 @@ import SwiftUI
 struct QualityPopover: View {
     @ObservedObject var model: QueueViewModel
 
-    static let width: CGFloat = 330
+    static let width: CGFloat = 400
 
     var body: some View {
         Self.presetList(rows: Self.rows(for: model), selected: model.preset) { model.preset = $0 }
