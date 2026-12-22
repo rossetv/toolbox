@@ -246,8 +246,9 @@ struct GhostscriptRunner {
     /// forever (pinned by `testTerminateEscalatesToSIGKILL`).
     static func terminateEscalating(_ process: Process, grace: TimeInterval = 5) {
         process.terminate()
-        DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [weak process] in
+            // The runner holds the process for as long as its child runs.
+            if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
     }
 
@@ -297,9 +298,19 @@ struct GhostscriptRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
+        // Closed here, not left to deallocation: anything still holding the process or a pipe would
+        // keep the descriptors open long after the run.
+        defer {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
+
         do {
             try process.run()
         } catch {
+            // Foundation closes the write ends itself only for a child that launched.
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
             throw GhostscriptError.launchFailed(error.localizedDescription)
         }
         // Hand the child to the cancellation handler only now: `terminate()` raises on a process
@@ -314,13 +325,17 @@ struct GhostscriptRunner {
         // its stdout, so on a silent hang the watchdog is the only thing that ever ends the wait.
         let timeoutLock = NSLock()
         var didTimeout = false
-        let watchdog = DispatchWorkItem {
+        // A timer source, not a delayed work item: a cancelled work item keeps what it captured
+        // until its deadline comes.
+        let watchdog = DispatchSource.makeTimerSource(queue: .global())
+        watchdog.schedule(deadline: .now() + wallClockTimeout)
+        watchdog.setEventHandler {
             if process.isRunning {
                 timeoutLock.lock(); didTimeout = true; timeoutLock.unlock()
                 Self.terminateEscalating(process)
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + wallClockTimeout, execute: watchdog)
+        watchdog.resume()
 
         // Both pipes are drained to EOF concurrently with the child — the deadlock-free pattern;
         // large gs output can exceed the 64 KB pipe buffer, so draining after the wait would hang.
