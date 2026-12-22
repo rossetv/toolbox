@@ -1090,6 +1090,56 @@ final class QueueViewStateTests: XCTestCase {
                        "0 files need something from you.")
     }
 
+    // MARK: the list's order
+
+    private func jobs(_ names: String...) -> [ToolJob] {
+        names.map { ToolJob(url: URL(fileURLWithPath: "/tmp/\($0).pdf")) }
+    }
+
+    func testRowsKeepTheirIDWhenTheyMoveUnderAGroup() {
+        let files = jobs("a", "b", "c")
+        let ids = files.map(\.id)
+        let groups = [SettledList.Group(kind: .needsLook, title: "1 needs a look", ids: [ids[2]]),
+                      SettledList.Group(kind: .finished, title: "2 finished", ids: [ids[1], ids[0]])]
+
+        XCTAssertEqual(QueueListItem.list(jobs: files, groups: nil).map(\.id), ids.map { .row($0) },
+                       "a run at work keeps the order files were added in")
+        XCTAssertEqual(QueueListItem.list(jobs: files, groups: groups).map(\.id),
+                       [.heading(.needsLook), .row(ids[2]), .heading(.finished), .row(ids[1]), .row(ids[0])])
+        XCTAssertEqual(QueueListItem.list(jobs: files, groups: [.init(kind: .finished, title: nil, ids: ids)])
+                        .map(\.id), ids.map { .row($0) }, "a single group has no name")
+    }
+
+    func testThePinnedNameIsTheGroupPassingUnderTheTop() {
+        let files = jobs("a", "b")
+        let items = QueueListItem.list(jobs: files, groups: [
+            .init(kind: .needsLook, title: "1 needs a look", ids: [files[0].id]),
+            .init(kind: .finished, title: "1 finished", ids: [files[1].id])])
+
+        XCTAssertNil(QueueListItem.group(in: items, crossing: []), "at rest the name in the list shows")
+        XCTAssertEqual(QueueListItem.group(in: items, crossing: [.row(files[0].id)])?.kind, .needsLook)
+        XCTAssertEqual(QueueListItem.group(in: items, crossing: [.row(files[1].id)])?.kind, .finished)
+        XCTAssertNil(QueueListItem.group(in: QueueListItem.list(jobs: files, groups: nil),
+                                         crossing: [.row(files[0].id)]), "a run at work has no groups")
+    }
+
+    /// Under Reduce Motion the whole list fades for a regrouping, and must not for one file.
+    func testOnlyRowsThatChangePlacesCountAsARegrouping() {
+        let a = QueueListItem.ID.row(UUID()), b = QueueListItem.ID.row(UUID()), c = QueueListItem.ID.row(UUID())
+
+        XCTAssertTrue(QueueListItem.reorders([a, b, c], [.heading(.needsLook), c, .heading(.finished), a, b]))
+        XCTAssertFalse(QueueListItem.reorders([a, b, c], [a, c]), "one removed")
+        XCTAssertFalse(QueueListItem.reorders([a, b], [c, a, b]), "one added on top")
+    }
+
+    func testTheListReturnsToTheTopOnlyToShowWhatNeedsSomeone() {
+        XCTAssertTrue(QueueListItem.returnsToTop(from: nil, to: .needsLook), "a run ended with problems")
+        XCTAssertTrue(QueueListItem.returnsToTop(from: .finished, to: .ready), "new files were added")
+        XCTAssertFalse(QueueListItem.returnsToTop(from: nil, to: .finished), "all went well")
+        XCTAssertFalse(QueueListItem.returnsToTop(from: .finished, to: .needsLook), "Undo on a skipped row")
+        XCTAssertFalse(QueueListItem.returnsToTop(from: .ready, to: nil), "a run started")
+    }
+
     // MARK: helpers
 
     /// Every `QueueViewModel` this file constructs directly (not via `HeavyEnv`, which already

@@ -59,6 +59,102 @@ enum QueueByteFormat {
     }
 }
 
+/// One line of the list: the name of a group, or a file. A file has the same id under every group,
+/// so its row travels instead of being taken out and built again.
+enum QueueListItem: Identifiable {
+    case heading(SettledList.Group)
+    case row(ToolJob)
+
+    enum ID: Hashable {
+        case heading(SettledList.Kind)
+        case row(ToolJob.ID)
+    }
+
+    var id: ID {
+        switch self {
+        case .heading(let group): return .heading(group.kind)
+        case .row(let job): return .row(job.id)
+        }
+    }
+
+    /// `groups` is nil while a run works: the files then keep the order they were added in.
+    static func list(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
+        guard let groups else { return jobs.map(QueueListItem.row) }
+        let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        return groups.flatMap { group in
+            (group.title == nil ? [] : [.heading(group)]) + group.ids.compactMap { byID[$0].map(QueueListItem.row) }
+        }
+    }
+
+    /// The group whose lines are passing under the top edge.
+    static func group(in items: [QueueListItem], crossing: Set<ID>) -> SettledList.Group? {
+        var current: SettledList.Group?
+        for item in items {
+            if case .heading(let group) = item { current = group }
+            if crossing.contains(item.id) { return current }
+        }
+        return nil
+    }
+
+    /// Whether lines present both times changed places, rather than some only coming or going.
+    static func reorders(_ old: [ID], _ new: [ID]) -> Bool {
+        let before = Set(old), after = Set(new)
+        return old.filter(after.contains) != new.filter(before.contains)
+    }
+
+    /// Files that need a look when a run ends, and new files, are at the top: go there to show
+    /// them. Nil stands for a run at work.
+    static func returnsToTop(from old: SettledList.Kind?, to new: SettledList.Kind?) -> Bool {
+        old == nil ? new == .needsLook : new == .ready
+    }
+}
+
+/// The lines passing under the list's top edge. On its own, so scrolling redraws only the pinned
+/// name and not the rows.
+@Observable
+private final class TopEdge {
+    var crossing: Set<QueueListItem.ID> = []
+}
+
+private struct GroupHeading: View {
+    let group: SettledList.Group
+    let onSkipAll: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            SectionLabel(group.title ?? "")
+                .accessibilityLabel(group.title ?? "")
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if group.offersSkipAll {
+                LinkButton(title: "Skip All", action: onSkipAll)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 8)
+    }
+}
+
+/// The current group's name, held at the top edge while its rows scroll by. The name in the list
+/// is the one VoiceOver and the keyboard reach.
+private struct PinnedHeading: View {
+    let items: [QueueListItem]
+    let edge: TopEdge
+    let onSkipAll: () -> Void
+
+    var body: some View {
+        if let group = QueueListItem.group(in: items, crossing: edge.crossing) {
+            GroupHeading(group: group, onSkipAll: onSkipAll)
+                .focusable(false)
+                .padding(.horizontal, Theme.Spacing.large)
+                .background(Theme.Colors.surface)
+                .accessibilityHidden(true)
+                .transaction { $0.animation = nil }
+        }
+    }
+}
+
 /// The scrollable queue list: every row across screens 03 (ready)/05 (working)/06 (finished)/10
 /// (problems), one shape (`QueueRow`) whose trailing content and copy this view composes per row
 /// from the model (`displayedSizes`/`searchableByCard[.shipped]`, never `job.state`'s
@@ -71,39 +167,97 @@ struct QueueRowsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var perFileJobID: ToolJob.ID?
     @State private var versionsJobID: ToolJob.ID?
+    @State private var edge = TopEdge()
+    /// Counts the regroupings to fade under Reduce Motion.
+    @State private var regroupings = 0
+
+    private static let spacing: CGFloat = 2
+    private static let listID = "list"
 
     var body: some View {
-        ScrollView {
-            // Lazy, so a long queue builds and animates only the rows on screen.
-            LazyVStack(spacing: 2) {
-                ForEach(model.jobs) { job in
-                    row(for: job)
-                        // The handoff lands dropped rows rising into place; a removed row puffs
-                        // out (see `RowPoof`) rather than the list snapping shut under the pointer.
-                        .transition(.asymmetric(
-                            insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
-                            removal: rowRemoval
-                        ))
+        let groups = state == .working ? nil : model.settled.groups
+        let items = QueueListItem.list(jobs: model.jobs, groups: groups)
+        let ids = items.map(\.id)
+        let hasHeadings = if case .heading = items.first { true } else { false }
+        ScrollViewReader { scroller in
+            ScrollView {
+                // Lazy, so a long queue builds and animates only the rows on screen. One flat
+                // `ForEach`: a row changing `Section` would be removed and built again.
+                LazyVStack(spacing: Self.spacing) {
+                    ForEach(items) { item in
+                        line(item, isFirst: item.id == ids.first)
+                            .onGeometryChange(for: Bool.self) { line in
+                                let frame = line.frame(in: .scrollView)
+                                return frame.minY < 0 && frame.maxY + Self.spacing > 0
+                            } action: { isCrossing in
+                                if isCrossing {
+                                    edge.crossing.insert(item.id)
+                                } else {
+                                    edge.crossing.remove(item.id)
+                                }
+                            }
+                            .onDisappear { edge.crossing.remove(item.id) }
+                    }
+                    if state == .ready || (state != .working && model.jobs.count <= 5) {
+                        dropHint
+                            .transition(.swapping(reduceMotion: reduceMotion))
+                    }
                 }
-                if state == .ready {
-                    dropHint
-                        .transition(.swapping(reduceMotion: reduceMotion))
+                .padding(.horizontal, Theme.Spacing.large)
+                .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
+                .padding(.bottom, Theme.Spacing.medium)
+                .id(Self.listID)
+            }
+            .overlay(alignment: .top) {
+                PinnedHeading(items: items, edge: edge, onSkipAll: model.skipAllBlocked)
+            }
+            .onChange(of: groups?.first?.kind) { old, new in
+                if QueueListItem.returnsToTop(from: old, to: new) {
+                    scroller.scrollTo(Self.listID, anchor: .top)
                 }
             }
-            .padding(.horizontal, Theme.Spacing.large)
-            .padding(.vertical, Theme.Spacing.medium)
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
-        // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
-        // from a dozen places across the view model (add, remove, skip, clearFinished, the
-        // run's own state writes), and animating in the view layer keeps every one of them
+        // Keyed on the identities and their order rather than on `model.jobs` itself: the queue
+        // mutates from a dozen places across the view model (add, remove, skip, clearFinished,
+        // the run's own state writes), and animating in the view layer keeps every one of them
         // from having to remember a `withAnimation`. Progress writes don't change the id
         // list, so a running batch doesn't re-trigger this.
         // Under Reduce Motion the other rows jump, and only once a removed row has faded.
         .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
                                 : Theme.Motion.standard,
-                   value: model.jobs.map(\.id))
+                   value: ids)
+        // Under Reduce Motion the list fades out, the rows jump while it is hidden, and it fades
+        // back in.
+        .keyframeAnimator(initialValue: 1.0, trigger: regroupings) { list, opacity in
+            list.opacity(opacity)
+        } keyframes: { _ in
+            LinearKeyframe(0, duration: Theme.Motion.hover)
+            LinearKeyframe(0, duration: 0.05)
+            LinearKeyframe(1, duration: 0.2)
+        }
+        .onChange(of: ids) { old, new in
+            if reduceMotion, QueueListItem.reorders(old, new) { regroupings += 1 }
+        }
+    }
+
+    @ViewBuilder
+    private func line(_ item: QueueListItem, isFirst: Bool) -> some View {
+        switch item {
+        case .heading(let group):
+            GroupHeading(group: group, onSkipAll: model.skipAllBlocked)
+                .padding(.top, isFirst ? 0 : 8)
+                .transition(.opacity)
+        case .row(let job):
+            row(for: job)
+                // The handoff lands dropped rows rising into place; a removed row puffs
+                // out (see `RowPoof`) rather than the list snapping shut under the pointer.
+                .transition(.asymmetric(
+                    insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
+                    removal: rowRemoval
+                ))
+        }
     }
 
     /// `RowPoof` on its own fast ease-out, deliberately shorter than the standard spring the rows
