@@ -1855,7 +1855,8 @@ final class QueuePassTests: XCTestCase {
 
     func testACancelledResumeRecordsOnlyTheFilesItCompressed() async throws {
         let ocr = ResumedReads(base: StubOCREngine(document: added))
-        let env = try HeavyEnv(ocrEngine: ocr)
+        // One lane for the reads still owed, one for the new file.
+        let env = try HeavyEnv(ocrEngine: ocr, lanes: 2)
         let model = env.model
         model.ocrOn = true
         model.add(try copies(of: env.input, count: 5))
@@ -1868,7 +1869,10 @@ final class QueuePassTests: XCTestCase {
         model.add([new])
         try await waitUntil(timeout: 10) { model.jobs.count == 6 }
         model.compress()
-        try await waitUntil(timeout: 20) { ocr.heldCount == 2 }
+        // The new file is finished first: a stop before that would be a stopped batch.
+        try await waitUntil(timeout: 20) {
+            ocr.heldCount == 1 && model.jobs.last.flatMap { self.outcome(model, $0.id) } != nil
+        }
         model.cancel()
         await ocr.gate.open()
         try await waitUntil(timeout: 20) { !model.isRunning }
