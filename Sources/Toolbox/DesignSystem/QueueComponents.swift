@@ -649,6 +649,8 @@ struct QueueRow<Trailing: View>: View {
                 .accessibilityLabel("Choose a version")
                 .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
                 .modifier(OptionalPopover(isPresented: versionsPopoverPresented, content: versionsPopoverContent))
+                // Fades in with the result, but never out beside the spinner that replaces it.
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
             trailing().environment(\.statusCheckPops, isOnScreen)
             // Always drawn, never hover-revealed: it sits at the row's trailing END, so revealing
