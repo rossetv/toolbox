@@ -651,6 +651,7 @@ stands for.
 | Finished — other buttons | "Change Quality…" / "Open" / "Skip All" / "Choose…" / "Try Again" |
 | Finished — file gone since | "The new file has been moved or deleted since." |
 | Finished — kept an edited file | "The new version is {name}. You changed {name}, so it was left as it is." |
+| Finished — kept the result of an older original | "The new version is {name}. The original has changed, so {name} was kept." |
 | Versions popover — header | "Switch any time before you quit" |
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |

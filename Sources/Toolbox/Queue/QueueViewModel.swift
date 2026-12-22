@@ -1482,8 +1482,13 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func hasChangedSinceResult(_ job: ToolJob) -> Bool {
-        guard let source = versionStore.versions(for: job.id)?.shipped?.source,
-              let now = FileStamp(job.url) else { return false }
+        Self.isFromAnotherOriginal(versionStore.versions(for: job.id)?.shipped, now: FileStamp(job.url))
+    }
+
+    /// Whether the original has been replaced or edited since `version` was made from it. False when
+    /// either is unknown.
+    private static func isFromAnotherOriginal(_ version: FileVersion?, now: FileStamp?) -> Bool {
+        guard let source = version?.source, let now else { return false }
         return now != source
     }
 
@@ -2789,8 +2794,10 @@ final class QueueViewModel: ObservableObject {
         }
         // The row's file now: a version chosen since the plan was made can have moved it.
         let current = row.shipped?.url ?? plan.output
+        // The result of another document is not a version of this one to be replaced by it.
+        let isAnotherOriginal = Self.isFromAnotherOriginal(row.shipped, now: source)
         var delivered: URL?
-        if let old = row.shipped, versionStore.isAsDelivered(current),
+        if let old = row.shipped, !isAnotherOriginal, versionStore.isAsDelivered(current),
            let stamp = versionStore.deliveredStamp(current) {
             do {
                 let written = try await store.replace(current, with: plan.temp, expecting: stamp,
@@ -2818,8 +2825,8 @@ final class QueueViewModel: ObservableObject {
             }
         }
         if delivered == nil {
-            // A file still under the row's name is the user's own or the copy that only had
-            // text added, and stays. That copy's name is no name for a
+            // A file still under the row's name is the user's own, another document's result or the
+            // copy that only had text added, and stays. That copy's name is no name for a
             // compressed file even once it has gone.
             let isTaken = fm.fileExists(atPath: current.path)
                 || row.shipped == nil && versionStore.wasDelivered(current)
@@ -2852,7 +2859,7 @@ final class QueueViewModel: ObservableObject {
         }
         if let report { rerunReports[plan.id] = report }
         if row.shipped != nil, destination != current {
-            noteMoved(plan.id, from: current, to: destination)
+            noteMoved(plan.id, from: current, to: destination, originalChanged: isAnotherOriginal)
         }
         noteReading(outcome.ocr, for: plan.id)
     }
@@ -3076,9 +3083,11 @@ final class QueueViewModel: ObservableObject {
         // version can only come back by being made again. Checked on every read rather than cached,
         // exactly as `isOriginalMissing` is and for the same reason — there is no file watcher, so
         // a stored answer would go stale silently — and reached only by a row whose parked preset
-        // already matches the target.
+        // already matches the target. Nor is the version of another document this one at that
+        // quality.
         if let previous = row.previous, previous.preset == target,
-           FileManager.default.fileExists(atPath: previous.url.path) {
+           FileManager.default.fileExists(atPath: previous.url.path),
+           !Self.isFromAnotherOriginal(previous, now: FileStamp(job.url)) {
             return .instantSwitch(target)
         }
         return .armed(target)
@@ -3270,6 +3279,8 @@ final class QueueViewModel: ObservableObject {
         }
         let temp = Self.hidden("original", beside: shipped.url)
         defer { try? fm.removeItem(at: temp) }
+        // Before the copy: an original saved during it then counts as changed, never as this one.
+        let source = FileStamp(originalURL)
         do {
             try await offloadBlocking {
                 defer { FileManager.default.unlockCopy(at: temp) }
@@ -3284,6 +3295,7 @@ final class QueueViewModel: ObservableObject {
 
         // The input may have been replaced since it was added: what was copied is its size now.
         let originalBytes = fileBytes(temp) ?? row.originalBytes
+        let isAnotherOriginal = Self.isFromAnotherOriginal(shipped, now: source)
 
         func landBeside() async {
             do {
@@ -3291,17 +3303,17 @@ final class QueueViewModel: ObservableObject {
                                           of: job.url, for: job.id)
                 versionStore.setOriginalBytes(originalBytes, for: job.id)
                 versionStore.setShipped(FileVersion(url: free, bytes: originalBytes, preset: row.rowPreset,
-                                                    variant: .original),
+                                                    variant: .original, source: source),
                                         for: job.id)
                 versionStore.setSearchable(row.searchableByCard[.originalReference],
                                            card: .shipped, for: job.id)
-                noteMoved(job.id, from: shipped.url, to: free)
+                noteMoved(job.id, from: shipped.url, to: free, originalChanged: isAnotherOriginal)
                 publishJobs()
             } catch {
                 reportKeptVersion(job.id, error)
             }
         }
-        guard versionStore.isAsDelivered(shipped.url),
+        guard !isAnotherOriginal, versionStore.isAsDelivered(shipped.url),
               let stamp = versionStore.deliveredStamp(shipped.url) else {
             await landBeside()
             return
@@ -3346,7 +3358,8 @@ final class QueueViewModel: ObservableObject {
                              for: job.id)
         versionStore.setOriginalBytes(originalBytes, for: job.id)
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: originalBytes,
-                                            preset: row.rowPreset, variant: .original),
+                                            preset: row.rowPreset, variant: .original,
+                                            source: source),
                                 for: job.id)
         // The flags describe the BYTES, so they travel with them — onto the card the file actually
         // landed in, never the slot name this path used to assume — but ONLY when the row has flags
@@ -3521,8 +3534,9 @@ final class QueueViewModel: ObservableObject {
         if let now, now != parked.source { versionStore.setOriginalBytes(now.size, for: job.id) }
     }
 
-    private func noteMoved(_ id: ToolJob.ID, from kept: URL, to new: URL) {
-        let why = "You changed \(kept.lastPathComponent), so it was left as it is."
+    private func noteMoved(_ id: ToolJob.ID, from kept: URL, to new: URL, originalChanged: Bool = false) {
+        let why = originalChanged ? "The original has changed, so \(kept.lastPathComponent) was kept."
+            : "You changed \(kept.lastPathComponent), so it was left as it is."
         let note = "The new version is \(new.lastPathComponent). \(why)"
         movedNotes[id] = note
         recompressErrors[id] = note
@@ -3620,6 +3634,15 @@ final class QueueViewModel: ObservableObject {
             }
         }
         let source = wanted.source ?? FileStamp(job.url)
+        func originalHasChanged() -> Bool {
+            guard let source, let now = FileStamp(job.url) else { return false }
+            return now != source
+        }
+        let changed = "The original has changed, so that version can't be made again."
+        guard !originalHasChanged() else {
+            noteKept(id, changed)
+            return
+        }
 
         var keys = reservedKeys()
         let winner = store.reserveURL(for: job.url, suffix: "rebuild", reserving: &keys)
@@ -3699,6 +3722,10 @@ final class QueueViewModel: ObservableObject {
         }
         // A read that was stopped returns like any other, and its version has no text.
         guard !Task.isCancelled, outcome.ocr != .cancelled else { return }
+        guard !originalHasChanged() else {
+            noteKept(id, changed)
+            return
+        }
         if made == winner {
             store.discard(slot)
             do {

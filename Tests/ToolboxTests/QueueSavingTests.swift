@@ -112,6 +112,10 @@ final class QueueSavingTests: XCTestCase {
         return desk
     }
 
+    private func replaceOriginal(_ desk: Desk) throws {
+        try Data(contentsOf: try Fixtures.blankPDF(pages: 2)).write(to: desk.input, options: .atomic)
+    }
+
     private func setLocked(_ locked: Bool, _ url: URL) {
         try? FileManager.default.setAttributes([.immutable: locked], ofItemAtPath: url.path)
     }
@@ -388,6 +392,71 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(try desk.shipped().preset, .maximumQuality)
         XCTAssertEqual(desk.row?.previous, kept)
         XCTAssertTrue(FileManager.default.fileExists(atPath: kept.url.path))
+    }
+
+    // MARK: another original
+
+    func testAQualityChangeAfterTheOriginalWasReplacedKeepsTheOldResult() async throws {
+        let desk = try await finished()
+        let old = try desk.shipped().url
+        let content = try Data(contentsOf: old)
+        try replaceOriginal(desk)
+
+        try await desk.change(to: .smallestSize)
+
+        try assertLeftBehind(desk, old, content)
+        XCTAssertTrue(desk.note.contains("The original has changed"), desk.note)
+        XCTAssertFalse(desk.model.noteIsFailure(desk.job.id))
+    }
+
+    func testChoosingAReplacedOriginalKeepsTheOldResult() async throws {
+        let desk = try await finished()
+        let old = try desk.shipped().url
+        let content = try Data(contentsOf: old)
+        try replaceOriginal(desk)
+
+        await desk.model.useCard(.originalReference, for: desk.job)
+
+        try assertLeftBehind(desk, old, content)
+        XCTAssertEqual(try Data(contentsOf: try desk.shipped().url), try Data(contentsOf: desk.input))
+    }
+
+    /// The copy of an original is a result like any other.
+    func testAQualityChangeKeepsTheCopyOfAnOriginalSinceReplaced() async throws {
+        let desk = try await finished()
+        await desk.model.useCard(.originalReference, for: desk.job)
+        let old = try desk.shipped().url
+        let content = try Data(contentsOf: old)
+        try replaceOriginal(desk)
+
+        try await desk.change(to: .smallestSize)
+
+        try assertLeftBehind(desk, old, content)
+    }
+
+    func testAVersionOfAReplacedOriginalIsNotMadeAgain() async throws {
+        let desk = try await finished()
+        let before = try desk.shipped()
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+        try replaceOriginal(desk)
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(desk.engine.callCount, 1, "refused before the engine starts")
+        XCTAssertEqual(try desk.shipped(), before)
+        XCTAssertTrue(desk.note.contains("The original has changed"), desk.note)
+    }
+
+    func testTheOldQualityOfAReplacedOriginalIsMadeNewRatherThanSwitchedTo() async throws {
+        let desk = try await finished()
+        try await desk.change(to: .smallestSize)
+        desk.model.preset = .balanced
+        XCTAssertEqual(desk.model.recompressState(for: desk.job), .instantSwitch(.balanced))
+
+        try replaceOriginal(desk)
+
+        XCTAssertEqual(desk.model.recompressState(for: desk.job), .armed(.balanced))
     }
 
     // MARK: making a version again

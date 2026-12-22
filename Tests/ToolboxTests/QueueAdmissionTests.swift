@@ -515,8 +515,12 @@ final class QueueAdmissionTests: XCTestCase {
     private func olderVersionInUse() async throws
         -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
         let (env, ocr, job) = try await deliveredUnread()
-        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
         env.model.ocrOn = false
+        // Parks the first version: a result of another original does not take its place.
+        env.model.preset = .maximumQuality
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: env.input, options: .atomic)
         env.model.preset = .smallestSize
         env.model.compress()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
