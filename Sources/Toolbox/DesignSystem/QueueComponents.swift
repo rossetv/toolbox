@@ -619,12 +619,13 @@ struct QueueRow<Trailing: View>: View {
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 12)
-        .background(backgroundColor, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
-        .overlay {
+        // Behind the content, so the sweep never washes out the name or thumbnail.
+        .background {
             if isActive, !reduceMotion {
                 QueueRowShimmer()
             }
         }
+        .background(backgroundColor, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
                 .strokeBorder(Theme.Colors.accent, lineWidth: isFocused ? 2 : 0)
@@ -778,16 +779,19 @@ struct QueueRow<Trailing: View>: View {
 /// shimmer would otherwise never start. Reduce Motion is gated by the caller, which only
 /// instantiates this view when motion is allowed.
 private struct QueueRowShimmer: View {
-    @State private var shimmerX: CGFloat = -0.3
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var shimmerX: CGFloat = -0.4
 
     var body: some View {
+        // White shows far less on the pale light-mode tint than on dark, hence the two strengths.
+        let peak = Color.white.opacity(colorScheme == .dark ? 0.07 : 0.6)
         GeometryReader { geo in
             Rectangle()
                 .fill(LinearGradient(
-                    colors: [.clear, Color.white.opacity(0.5), .clear],
+                    colors: [.clear, peak.opacity(0.3), peak, peak.opacity(0.3), .clear],
                     startPoint: .leading, endPoint: .trailing
                 ))
-                .frame(width: geo.size.width * 0.32)
+                .frame(width: geo.size.width * 0.4)
                 .offset(x: shimmerX * geo.size.width)
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
