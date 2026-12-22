@@ -746,7 +746,7 @@ final class QueueViewModel: ObservableObject {
             try await makeShipped(.runnerUp, for: job)
         } catch {
             // The delivered file is exactly as it was, so there is nothing to unwind — only to
-            // report. An explicit choice never fails silently (R12), and the version they still
+            // report. An explicit choice never fails silently, and the version they still
             // have is named so the message is actionable.
             reportKeptVersion(id, error)
             return
@@ -1273,7 +1273,7 @@ final class QueueViewModel: ObservableObject {
     /// Every filename the queue currently owns, as reservation keys.
     ///
     /// Three sources, all load-bearing: the names held for work in flight, the live ledger, and
-    /// every version a row still holds. The last is R11's rule — a row's files can be missing from
+    /// every version a row still holds. The last because a row's files can be missing from
     /// disk while the row still owns their paths. The
     /// `.originalReference` card is deliberately EXCLUDED: it names the user's own input file,
     /// which no output ever lands on, and seeding it would push unrelated allocations onto a
@@ -1734,7 +1734,7 @@ final class QueueViewModel: ObservableObject {
 
     func compress() {
         // Also refused while a switch is in flight: it is still rewriting the shipped path it owns,
-        // and a fresh run here would work on the same files (R9).
+        // and a fresh run here would work on the same files.
         guard let engine, canStart else {
             // A file may have gone since the button was drawn: draw it again.
             publishJobs()
@@ -1750,7 +1750,7 @@ final class QueueViewModel: ObservableObject {
         // §6.5), which is what makes drag-during-run safe. What still has to be allocated here is
         // the RECOMPRESS phase's per-attempt artefacts, so this seeds the same key set the ledger
         // was built against: every live reservation, plus every row's existing versions. That
-        // second half is R11's rule — a `previous` (or `runnerUp`) file can be absent while its row
+        // second half matters because a `previous` (or `runnerUp`) file can be absent while its row
         // still owns that path, so an allocation here must be kept off it by the reservation, never
         // by the file happening to exist now.
         let owned = reservedKeys()
@@ -2738,7 +2738,7 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
-    /// R12/R13: land one recompress outcome. The version the user has is copied to its cache slot
+    /// Land one recompress outcome. The version the user has is copied to its cache slot
     /// before the fresh result takes its name, so it survives every failure path; a no-gain commits
     /// nothing and clears nothing.
     ///
@@ -2747,8 +2747,8 @@ final class QueueViewModel: ObservableObject {
     /// interleave at those awaits and neither changes an outcome: another row's commit, which
     /// touches only its own id and its own pre-reserved paths; and `cancel()`, which only flags and
     /// cancels: its discard sweep runs after every phase and covers the batch's runner-up names,
-    /// never the separate reservation a plan carries. R9's cancel semantics are unchanged too: a
-    /// replacement already begun runs to completion.
+    /// never the separate reservation a plan carries. A cancel does not reach a replacement already
+    /// begun, which runs to completion.
     ///
     /// `searchable` is what THIS re-run's OCR leg observed, per card. Every card it regenerated is
     /// relabelled from it, and a card the map has no entry for loses its claim rather than keeping
@@ -2815,7 +2815,7 @@ final class QueueViewModel: ObservableObject {
                 delivered = current
                 // With no room for the old version, the one kept before it is still there to offer.
                 if written.parked {
-                    // Replacing the previous slot discards the file the old occupant held (R14) —
+                    // Replacing the previous slot discards the file the old occupant held —
                     // the cache never accumulates superseded versions.
                     versionStore.setSlot(.previous,
                                          to: FileVersion(url: plan.parked, bytes: old.bytes,
@@ -3693,7 +3693,7 @@ final class QueueViewModel: ObservableObject {
         let fm = FileManager.default
         // The one message for "the version you asked for is not there and cannot be made again": it
         // rides BESIDE the row's result rather than replacing it. An explicit button press never
-        // fails silently (R12). Asked when it is noted: what is in use by then.
+        // fails silently. Asked when it is noted: what is in use by then.
         func unavailable() -> String {
             "That version is no longer available"
                 + (isInUseThere(id) ? " — kept your \(keptName(id)) version." : ".")
@@ -3762,7 +3762,7 @@ final class QueueViewModel: ObservableObject {
         guard !Task.isCancelled else { return }
 
         // Which of the two came back as the kind that was asked for is the descriptor's answer
-        // alone (spec §5's R7 reversal), never "the hybrid must have".
+        // alone, never "the hybrid must have".
         let made: URL
         if case .compressed = outcome.compress, (outcome.shippedVariant ?? .plain) == wanted.variant {
             made = winner
@@ -3819,7 +3819,7 @@ final class QueueViewModel: ObservableObject {
                              for: id)
         versionStore.setSearchable(searchable, card: .runnerUp, for: id)
         // No consent sheet is queued here, deliberately: the user has just named the variant they
-        // want, so there is no choice left to put to them (spec §7).
+        // want, so there is no choice left to put to them.
         do {
             try await makeShipped(.runnerUp, for: job)
         } catch {
@@ -3834,7 +3834,7 @@ final class QueueViewModel: ObservableObject {
 }
 
 /// A compress-specific failure (`ghostscriptFailed`/`validationFailed`) on a row whose OCR verb is
-/// OFF: there is no second leg to rescue it with, so the row fails (spec §6.5).
+/// OFF: there is no second leg to rescue it with, so the row fails.
 struct CompressLegFailure: LocalizedError {
     let cause: CompressError
 
