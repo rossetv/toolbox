@@ -41,6 +41,8 @@ struct PDFService {
     static let scanReferenceDPI: CGFloat = 100
     static let minScanCoverage = 0.5
 
+    private static let classifySample = 5
+
     /// Classify by extractable-text coverage over a page sample; image-dominated docs are
     /// scans, split colour vs bilevel by rendering a sample page and testing near-two-tone.
     ///
@@ -50,11 +52,13 @@ struct PDFService {
     /// weaker gs result. The image-XObject coverage test separates that raster-behind-text from a
     /// genuine born-digital document, which text length alone cannot.
     func classify(_ url: URL) throws -> PDFContentType {
-        guard let doc = PDFDocument(url: url) else { throw PDFServiceError.cannotOpen }
+        guard let doc = PDFDocument.inPageOrder(url, sample: Self.classifySample) else {
+            throw PDFServiceError.cannotOpen
+        }
         let count = doc.pageCount
         guard count > 0 else { return .bornDigital }
 
-        let indices = Self.sampleIndices(count: count, sample: min(count, 5))
+        let indices = Self.sampleIndices(count: count, sample: Self.classifySample)
         var textPages = 0
         var imagePages = 0
         for i in indices {
@@ -90,7 +94,7 @@ struct PDFService {
     }
 
     func pageHasText(_ url: URL, index: Int) throws -> Bool {
-        guard let doc = PDFDocument(url: url) else { throw PDFServiceError.cannotOpen }
+        guard let doc = PDFDocument.inPageOrder(url) else { throw PDFServiceError.cannotOpen }
         guard index >= 0, index < doc.pageCount, let page = doc.page(at: index) else {
             throw PDFServiceError.pageOutOfRange
         }
@@ -99,10 +103,11 @@ struct PDFService {
 
     /// Render a sample of `pages` pages (first, last and evenly spaced), one at a time.
     func renderSample(_ url: URL, pages: Int) throws -> [CGImage] {
-        guard let doc = PDFDocument(url: url) else { throw PDFServiceError.cannotOpen }
+        let sample = max(1, pages)
+        guard let doc = PDFDocument.inPageOrder(url, sample: sample) else { throw PDFServiceError.cannotOpen }
         let count = doc.pageCount
         guard count > 0 else { return [] }
-        let indices = Self.sampleIndices(count: count, sample: min(count, max(1, pages)))
+        let indices = Self.sampleIndices(count: count, sample: sample)
         var images: [CGImage] = []
         images.reserveCapacity(indices.count)
         for i in indices {

@@ -16,7 +16,7 @@ import PDFKit
 /// with a deterministic PRNG. **No personal documents, paths, names, or contents ever
 /// enter the test suite.** Extended across Phase 0 (image here in 0.2; the rest in 0.3).
 enum Fixtures {
-    enum FixtureError: Error { case contextCreation, imageRender, aclFailed }
+    enum FixtureError: Error { case contextCreation, imageRender, aclFailed, missingResource }
 
     /// Add or remove the ACL that lets a directory's existing entries be read and removed but no
     /// new ones be created — the deterministic stand-in for a read-only output/cache folder:
@@ -281,6 +281,20 @@ enum Fixtures {
             drawText("HELLO WORLD", in: ctx, at: CGPoint(x: 120, y: 240), font: font, color: .black)
         }
         return try embedImagePDF(image, name: "text-image.pdf")
+    }
+
+    /// Six made-up pages in a whole file with a wrong hint table, written by Ghostscript 10.07 with
+    /// "fast web view" on: PDFKit returns another page in place of page 5. Pages 1 and 2 are text,
+    /// the rest grey scans, and page N is `500 + 10 × N` points wide, so its width names it.
+    static func wrongPageOrderPDF() throws -> URL {
+        final class Marker {}
+        guard let stored = Bundle(for: Marker.self).url(forResource: "wrong-page-order",
+                                                        withExtension: "pdf") else {
+            throw FixtureError.missingResource
+        }
+        let url = try uniqueURL("wrong-page-order.pdf")
+        try FileManager.default.copyItem(at: stored, to: url)
+        return url
     }
 
     /// A user-password-protected PDF — opens locked (`PDFDocument.isLocked == true`).

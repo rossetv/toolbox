@@ -18,6 +18,31 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: input, output: output, samplePages: 2))
     }
 
+    /// The file is whole, so nothing else gives it away: only page 5 is not where it belongs.
+    func testOutputPDFKitWouldShowInTheWrongOrderFails() throws {
+        let output = try Fixtures.wrongPageOrderPDF()
+        XCTAssertFalse(try validator.validate(input: output, output: output, samplePages: 1))
+    }
+
+    /// Trees a damaged file can hold must neither hang the check nor fail a file that passed before.
+    func testUnusualPageTreesStillValidate() throws {
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"
+        let trees: [(name: String, objects: [String])] = [
+            ("a page listed twice", ["<< /Type /Pages /Kids [3 0 R 4 0 R 3 0 R] /Count 3 >>", page, page]),
+            ("a tree that holds itself", ["<< /Type /Pages /Kids [3 0 R 2 0 R] /Count 2 >>", page]),
+            ("nodes that double at every level",
+             ["<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 1 >>", page]
+                + (4..<64).map { "<< /Type /Pages /Kids [\($0 + 1) 0 R \($0 + 1) 0 R] /Count 0 >>" }
+                + ["<< /Type /Pages /Kids [] /Count 0 >>"]),
+        ]
+        for tree in trees {
+            let bodies = ["<< /Type /Catalog /Pages 2 0 R >>"] + tree.objects
+            let file = try Fixtures.rawPDF(bodies.enumerated().map { Fixtures.rawObject($0 + 1, $1) },
+                                           root: 1, name: "tree.pdf")
+            XCTAssertTrue(try validator.validate(input: file, output: file), tree.name)
+        }
+    }
+
     func testPageCountMismatchFails() throws {
         let input = try Fixtures.bornDigitalPDF(pages: 3)
         let output = try Fixtures.bornDigitalPDF(pages: 2)

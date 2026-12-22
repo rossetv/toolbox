@@ -172,7 +172,12 @@ struct CompressEngine {
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
-        try fm.copyItem(at: input, to: workIn)
+        // The rebuilds read the staged copy page by page, and it can be parked as the "original".
+        if PDFDocument(url: input)?.hasMisplacedPages() == true {
+            try PDFDocument.dataWithoutHints(input).write(to: workIn)
+        } else {
+            try fm.copyItem(at: input, to: workIn)
+        }
 
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
         //    document this is the baseline Rung 2 is raced against (step 4b) rather than the sole
@@ -280,6 +285,12 @@ struct CompressEngine {
                 // gate is deliberate: hoisted, it would add a page-render pass to EVERY MRC document.
                 if mrcBytes < inputSize, await validatesOffPool(input: workIn, output: mrcURL) {
                     if mrcBytes < outputSize {
+                        // The gs output is about to be parked as a version to switch to, so it
+                        // passes the same check as one that ships.
+                        var gsIsLegitimate = outputSize < inputSize
+                        if gsIsLegitimate {
+                            gsIsLegitimate = await validatesOffPool(input: workIn, output: workOut)
+                        }
                         // The hybrid wins — deliver it via the same atomic idiom as every other winner.
                         try Task.checkCancellation()
                         let destTemp = outputDir
@@ -292,8 +303,8 @@ struct CompressEngine {
                         placed = true
                         // The losing version becomes the runner-up: a plain copy into the caller's
                         // cache slot, so an MRC-shipped document ALWAYS offers the switch (R7).
-                        // Normally that is the gs output; when gs itself bloated (≥ input) it is a
-                        // compress variant the withhold rule forbids offering — so the UNTOUCHED
+                        // Normally that is the gs output; when gs itself bloated (≥ input) or is
+                        // damaged, it is a variant that must not be offered — so the UNTOUCHED
                         // ORIGINAL is parked instead (`runnerUpBytes == before` is the marker the UI
                         // reads to label that card "Original"; it is not a compress artefact, so the
                         // withhold rule does not reach it — spec §6.4, DECISIONS 2026-07-24).
@@ -301,7 +312,6 @@ struct CompressEngine {
                         // failure must never fail the job; `RunnerUpStore` tolerates an absent file.
                         reportProgress(1.0)
                         mrcReport?(report)
-                        let gsIsLegitimate = outputSize < inputSize
                         if let alternateOutput {
                             try? fm.copyItem(at: gsIsLegitimate ? workOut : workIn, to: alternateOutput)
                         }
@@ -423,7 +433,7 @@ struct CompressEngine {
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
+        guard let document = PDFDocument.inPageOrder(input), document.pageCount > 0,
               document.pageCount <= Self.maxBilevelPages else { return nil }
 
         // Rung 2 repaints each page as a bitmap, so everything that is not painted pixels is gone
@@ -552,7 +562,7 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument(url: input), document.pageCount > 0,
+        guard let document = PDFDocument.inPageOrder(input), document.pageCount > 0,
               document.pageCount <= Self.maxMRCPages,
               // The composed output is a fresh document: bookmarks cannot be carried, so a
               // bookmarked scan must take the gs path or it silently loses its outline — the same

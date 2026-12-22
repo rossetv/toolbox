@@ -440,6 +440,23 @@ extension CompressEngineTests {
                       "the OCR text layer must survive the Rung-2 rebuild verbatim: '\(text)'")
     }
 
+    /// The gs candidate is a copy of the input, so the rebuild wins and is what is delivered.
+    func testRebuildingAFileWithAWrongHintTableKeepsEveryPageInOrder() async throws {
+        let input = try Fixtures.wrongPageOrderPDF()
+        let original = try Data(contentsOf: input)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: original))
+        let output = input.deletingLastPathComponent().appendingPathComponent("rebuilt.pdf")
+
+        _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+
+        XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)),
+                        "the delivered file must be the rebuild")
+        let doc = try XCTUnwrap(PDFDocument(url: output))
+        XCTAssertEqual((0..<doc.pageCount).map { doc.page(at: $0)?.bounds(for: .mediaBox).width },
+                       [510, 520, 530, 540, 550, 560])
+        XCTAssertEqual(try Data(contentsOf: input), original, "the original is never written to")
+    }
+
     /// Size race, both directions, via a stubbed gs candidate of a chosen size. Rung 2's CCITT
     /// rebuild ships only when it beats the gs output, else gs ships — the guard that makes opening
     /// Rung 2 to more scans safe. Both directions of the *numeric* race, with the gs candidate
