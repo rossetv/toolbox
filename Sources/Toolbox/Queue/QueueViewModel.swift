@@ -2719,9 +2719,14 @@ final class QueueViewModel: ObservableObject {
             // `.noGain` arm records `shipped: nil`), so it must not be told it "kept" a version it
             // never received.
             let why = Self.words(for: error)
-            if let kept = versionStore.versions(for: plan.id)?.shipped?.preset {
-                noteKept(plan.id, why.map { "\($0) You still have your \(kept.title) version." }
-                    ?? "Recompress failed — kept your \(kept.title) version")
+            if let shipped = versionStore.versions(for: plan.id)?.shipped {
+                let title = shipped.preset.title
+                if isInUseThere(plan.id) {
+                    noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
+                        ?? "Recompress failed — kept your \(title) version")
+                } else {
+                    noteKept(plan.id, why ?? "Recompress failed.")
+                }
             } else {
                 recompressErrors[plan.id] = why.map { "\($0) This file is unchanged." }
                     ?? "Recompress failed — this file is unchanged"
@@ -3596,10 +3601,21 @@ final class QueueViewModel: ObservableObject {
             : VersionsPopoverContent.name(of: shipped.variant)
     }
 
+    /// Whether the file in use is where it was delivered: only then does a note say it is kept.
+    private func isInUseThere(_ id: ToolJob.ID) -> Bool {
+        guard let url = versionStore.versions(for: id)?.shipped?.url else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     /// The one message for a switch attempt that failed with the shipped file left exactly as it was.
     private func reportKeptVersion(_ id: ToolJob.ID, _ error: Error) {
-        noteKept(id, Self.words(for: error).map { "\($0) You still have your \(keptName(id)) version." }
-            ?? "Switch failed — kept your \(keptName(id)) version. Try again.")
+        let why = Self.words(for: error)
+        if isInUseThere(id) {
+            noteKept(id, why.map { "\($0) You still have your \(keptName(id)) version." }
+                ?? "Switch failed — kept your \(keptName(id)) version. Try again.")
+        } else {
+            noteKept(id, why ?? "Switch failed. Try again.")
+        }
         publishJobs()
     }
 
@@ -3640,7 +3656,8 @@ final class QueueViewModel: ObservableObject {
         // rides BESIDE the row's result rather than replacing it. An explicit button press never
         // fails silently (R12). Asked when it is noted: what is in use by then.
         func unavailable() -> String {
-            "That version is no longer available — kept your \(keptName(id)) version."
+            "That version is no longer available"
+                + (isInUseThere(id) ? " — kept your \(keptName(id)) version." : ".")
         }
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in

@@ -335,6 +335,27 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(try desk.names(in: desk.out), [url.lastPathComponent])
     }
 
+    func testAFailureDoesNotPromiseAVersionWhoseFileHasGone() async throws {
+        let failures: [(Desk) async throws -> Void] = [
+            { desk in
+                try FileManager.default.removeItem(at: desk.out)
+                try await desk.change(to: .smallestSize)
+            },
+            { desk in
+                try FileManager.default.removeItem(at: try desk.shipped().url)
+                await desk.model.useCard(.originalReference, for: desk.job)
+            },
+        ]
+        for fail in failures {
+            let desk = try await finished()
+
+            try await fail(desk)
+
+            XCTAssertFalse(desk.note.isEmpty)
+            XCTAssertFalse(desk.note.contains("You still have"), desk.note)
+        }
+    }
+
     func testAnEngineFailureWithWordsForAPersonShowsThem() async throws {
         let desk = try desk()
         desk.engine.throwOnCall = 1
