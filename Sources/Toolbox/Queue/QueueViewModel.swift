@@ -946,8 +946,7 @@ final class QueueViewModel: ObservableObject {
             successCount: successCount,
             failureNote: batchNote(failures: failures, skipped: skipped,
                                    notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).subtracting(runReadOnly).count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled),
-                       lifetimeChange: 0)
+            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
         return Set(rows.keys)
     }
 
@@ -3311,6 +3310,7 @@ final class QueueViewModel: ObservableObject {
                 versionStore.setSearchable(row.searchableByCard[.originalReference],
                                            card: .shipped, for: job.id)
                 noteMoved(job.id, from: shipped.url, to: free, originalChanged: isAnotherOriginal)
+                settleTotal([job.id])
                 publishJobs()
             } catch {
                 reportKeptVersion(job.id, error)
@@ -3375,6 +3375,7 @@ final class QueueViewModel: ObservableObject {
                                        card: .shipped, for: job.id)
         }
         clearNotesSettledBySwitch(job.id)
+        settleTotal([job.id])
         publishJobs()
     }
 
@@ -3425,6 +3426,7 @@ final class QueueViewModel: ObservableObject {
         if FileManager.default.fileExists(atPath: parked.url.path) {
             do {
                 try await makeShipped(slot, for: job)
+                settleTotal([job.id])
                 publishJobs()   // no state moved, but the row's badge/capsule read from the store
                 return true
             } catch {
@@ -3757,6 +3759,7 @@ final class QueueViewModel: ObservableObject {
         // With text off nothing was read, and a rebuilt version is as unread as the one it replaces.
         if let reading = outcome.ocr { noteReading(reading, for: id) }
         rerunReports[id] = capturedReport
+        settleTotal([id])
     }
 }
 

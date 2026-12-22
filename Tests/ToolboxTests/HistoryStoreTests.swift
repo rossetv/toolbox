@@ -39,6 +39,7 @@ final class HistoryStoreTests: XCTestCase {
         let store = HistoryStore(directory: root)
         let entry = batch(savedBytes: 4_096)
         store.record(entry)
+        store.moveTotal(by: 4_096)
 
         let reloaded = HistoryStore(directory: root)
         XCTAssertEqual(reloaded.batches, [entry])
@@ -73,6 +74,7 @@ final class HistoryStoreTests: XCTestCase {
         let root = try tempRoot()
         let store = HistoryStore(directory: root)
         store.record(batch(savedBytes: 500))
+        store.moveTotal(by: 500)
         let fileURL = root.appendingPathComponent("history.json")
 
         var envelope = try XCTUnwrap(
@@ -90,18 +92,18 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.lifetimeSavedBytes, 500)
     }
 
-    /// Two batches: newest-first ordering, and the lifetime counter is a running SUM, never
-    /// reset by anything short of `clearList()` not existing at all.
-    func testMultipleBatchesAreNewestFirstAndLifetimeAccumulates() throws {
+    /// An entry says what its run did. A file redone in a second run would count twice in the total.
+    func testBatchesAreNewestFirstAndDoNotMoveTheLifetimeTotal() throws {
         let root = try tempRoot()
         let store = HistoryStore(directory: root)
         let first = batch(savedBytes: 100)
         let second = batch(savedBytes: 200)
+        store.moveTotal(by: 200)
         store.record(first)
         store.record(second)
 
         XCTAssertEqual(store.batches.map(\.id), [second.id, first.id])
-        XCTAssertEqual(store.lifetimeSavedBytes, 300)
+        XCTAssertEqual(store.lifetimeSavedBytes, 200)
     }
 
     // MARK: clear list (spec §6.9)
@@ -110,6 +112,7 @@ final class HistoryStoreTests: XCTestCase {
         let root = try tempRoot()
         let store = HistoryStore(directory: root)
         store.record(batch(savedBytes: 500))
+        store.moveTotal(by: 500)
 
         store.clearList()
 
@@ -132,6 +135,7 @@ final class HistoryStoreTests: XCTestCase {
             let entry = batch(savedBytes: i)
             recorded.append(entry)
             store.record(entry)
+            store.moveTotal(by: i)
         }
 
         XCTAssertEqual(store.batches.count, HistoryStore.retentionLimit)
@@ -253,6 +257,7 @@ final class HistoryStoreTests: XCTestCase {
         let good = batch(savedBytes: 100)
         store.record(good)
         store.record(batch(savedBytes: 200))
+        store.moveTotal(by: 300)
         var envelope = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
         var batches = try XCTUnwrap(envelope["batches"] as? [[String: Any]])
@@ -445,6 +450,47 @@ final class HistoryStoreTests: XCTestCase {
         await env.model.resolveConsent(id, keepRebuilt: true)
 
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+    }
+
+    func testChoosingAnotherVersionInTheMenuMovesTheTotal() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        let job = env.model.jobs[0]
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 9_000 - HeavyEnv.heavyBytes)
+
+        await env.model.useVersion(.runnerUp, for: job)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 9_000 - HeavyEnv.normalBytes)
+
+        await env.model.useCard(.originalReference, for: job)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 0, "an original saves nothing")
+
+        await env.model.useVersion(.previous, for: job)
+        XCTAssertEqual(env.model.versions(for: job)?.shipped?.bytes, HeavyEnv.normalBytes)
+        XCTAssertGreaterThan(env.history.lifetimeSavedBytes, 0)
+    }
+
+    func testAVersionMadeAgainMovesTheTotalOnceItIsInUse() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        let job = env.model.jobs[0]
+        try FileManager.default.removeItem(at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+
+        await env.model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 9_000 - HeavyEnv.normalBytes)
+    }
+
+    /// The one that lands beside an edited file takes another way through.
+    func testChoosingTheOriginalBesideAnEditedFileMovesTheTotal() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        let job = env.model.jobs[0]
+        try Data("my own notes".utf8).write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
+
+        await env.model.useCard(.originalReference, for: job)
+
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 0)
     }
 
     func testAnAnswerTakingBackMoreThanTheLastRunAddedLeavesTheTotalTrue() async throws {
