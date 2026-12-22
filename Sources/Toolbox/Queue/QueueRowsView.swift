@@ -895,7 +895,7 @@ struct QueueRowsView: View {
             trailing: .skipped(onUndo: idleAction("Undo", model: model) { model.setSkipped(false, for: job.id) }),
             canRemove: isRemovable(job, model: model), controls: .none)
         // Only this message says where the person's file is.
-        if case .failed(let message) = job.state, job.resultURL != nil {
+        if case .failed(let message) = job.state, model.switchFailures[job.id] != nil {
             descriptor.meta = message
             descriptor.metaLineLimit = nil
         }
@@ -1074,7 +1074,7 @@ struct QueueRowsView: View {
         }
         // A switch that lost its file: the message says where the file is, so it is never cut, and
         // starting again would discard what it points to.
-        let isLost = job.resultURL != nil
+        let isLost = model.switchFailures[job.id] != nil
         let retry = isLost ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
         return RowDescriptor(meta: message, metaLineLimit: isLost ? nil : 3, emphasis: .problemDanger,
                              trailing: .problem(button: retry, link: skip(job, model: model)),

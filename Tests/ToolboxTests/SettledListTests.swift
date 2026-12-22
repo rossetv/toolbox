@@ -534,6 +534,36 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(env.model.settled.place, "", "nothing is claimed about a file that was lost")
     }
 
+    func testALostSwitchIsLeftAloneEvenWhenTheFirstRunMadeNoFile() async throws {
+        let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
+        env.model.rebuildWithoutAsking = true
+        env.stub.script = { call, _ in
+            guard call > 1 else {
+                return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)
+            }
+            return .init(outcome: .compressedHeavy(before: 9_000, after: 1_200, runnerUpBytes: 3_400),
+                         shippedBytes: 1_200, runnerUpBytes: 3_400)
+        }
+        env.model.preset = .balanced
+        try await env.addRow()
+        env.model.compress()
+        try await finished(env)
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await finished(env)
+        let job = try XCTUnwrap(env.model.jobs.first)
+        try FileManager.default.removeItem(at: try XCTUnwrap(env.model.deliveredURL(for: job)))
+        await env.model.useVersion(.runnerUp, for: job)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .blocked)
+
+        env.model.tryAgain(job.id)
+
+        XCTAssertFalse(env.model.isRunning)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .blocked)
+        XCTAssertNil(QueueRowsView.describe(job: env.model.jobs[0], model: env.model,
+                                            state: .finished).trailing.actions.button)
+    }
+
     func testSkipAllSkipsEveryBlockedRowAndTheListFollows() async throws {
         let env = try HeavyEnv()
         let folder = FileManager.default.temporaryDirectory

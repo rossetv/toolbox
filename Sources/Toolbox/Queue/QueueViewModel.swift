@@ -164,7 +164,7 @@ final class QueueViewModel: ObservableObject {
     /// swap left it parked under a hidden name — the row must say so rather than keep labelling a
     /// file that is not there (the stale-label bug class: heavy content under "Normal compression"
     /// and gs's bytes).
-    private var switchFailures: [ToolJob.ID: String] = [:]
+    private(set) var switchFailures: [ToolJob.ID: String] = [:]
     /// Every name one row owns. Queue-lifetime (spec §6.5): reserved when the file is ADDED,
     /// recomputed when a mutable input changes while idle, released when the row leaves the queue.
     private struct Reservation: Equatable {

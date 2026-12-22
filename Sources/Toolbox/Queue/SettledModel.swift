@@ -33,10 +33,10 @@ extension QueueViewModel {
     }
 
     func tryAgain(_ id: ToolJob.ID) {
-        // A failed row that still has a result is a lost switch: starting it afresh would discard
+        // A row that lost a switch: starting it afresh would discard
         // the files its message points to.
         guard let job = jobs.first(where: { $0.id == id }), case .failed = job.state,
-              job.resultURL == nil else { return }
+              switchFailures[id] == nil else { return }
         locate(id, at: job.url)
     }
 
@@ -115,7 +115,7 @@ extension QueueViewModel {
             file.deliveredBytes = sizes?.after
         case .failed(let message):
             file.problem = RowProblem.fromRunTimeFailure(message)
-            file.lost = job.resultURL != nil
+            file.lost = switchFailures[job.id] != nil
         }
         return file
     }
