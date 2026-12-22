@@ -218,14 +218,15 @@ struct CompressEngine {
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
         try Task.checkCancellation()
         guard result.exitCode == 0 else {
-            throw namingAFullDisk(.ghostscriptFailed(Self.failureMessage(result)), in: work, inputSize: inputSize)
+            throw namingAFullDisk(.ghostscriptFailed(Self.failureMessage(result)), in: work,
+                                  inputSize: inputSize, stderr: result.stderr)
         }
 
         // 4. A gs exit 0 that produced no output is a SILENT FAILURE, never "already optimised".
         let outputSize = Self.fileSize(workOut)
         guard outputSize > 0 else {
             throw namingAFullDisk(.ghostscriptFailed("Ghostscript exited successfully but produced no output."),
-                                  in: work, inputSize: inputSize)
+                                  in: work, inputSize: inputSize, stderr: result.stderr)
         }
 
         // 4b. Rung 2 (CCITT G4) for a bilevel scan, raced against the gs output above exactly as
@@ -345,7 +346,7 @@ struct CompressEngine {
         guard outputSize < inputSize else {
             guard let outDoc = PDFDocument(url: workOut), outDoc.pageCount == pageCount else {
                 throw namingAFullDisk(.ghostscriptFailed("Ghostscript produced an invalid output."),
-                                      in: work, inputSize: inputSize)
+                                      in: work, inputSize: inputSize, stderr: result.stderr)
             }
             return RowOutcome(originalBytes: inputSize, finalBytes: inputSize,
                               compress: .noGain(bytes: inputSize))
@@ -356,7 +357,7 @@ struct CompressEngine {
         guard try await offloadBlocking({ [validator] in
             try validator.validate(input: workIn, output: workOut, samplePages: 3)
         }) else {
-            throw namingAFullDisk(.validationFailed, in: work, inputSize: inputSize)
+            throw namingAFullDisk(.validationFailed, in: work, inputSize: inputSize, stderr: result.stderr)
         }
 
         // 7. Deliver.
@@ -411,16 +412,17 @@ struct CompressEngine {
         }
     }
 
-    /// The free space below which a failed run is put down to a full disk: Ghostscript's working
-    /// files and its output can take several times the input, and a small input still needs room.
-    static func roomNeeded(forInputOf bytes: Int) -> Int {
-        max(bytes * 4, 50_000_000)
+    /// Ghostscript reports a full disk as any other failure, or as success with an empty or
+    /// cut-off file, and then says it could not close its output. Its working files and that output
+    /// can take several times the input. With almost nothing free it can fail without a word.
+    static func isDiskFull(free: Int, inputSize: Int, stderr: String) -> Bool {
+        free < 50_000_000
+            || (free < inputSize * 4 && stderr.contains("on closing pdfwrite device"))
     }
 
-    /// Ghostscript reports a full disk as any other failure, or as success with an empty or
-    /// cut-off file, so the space left is what tells.
-    private func namingAFullDisk(_ failure: CompressError, in work: URL, inputSize: Int) -> any Error {
-        if let free = freeSpace(work), free < Self.roomNeeded(forInputOf: inputSize) {
+    private func namingAFullDisk(_ failure: CompressError, in work: URL, inputSize: Int,
+                                 stderr: String) -> any Error {
+        if let free = freeSpace(work), Self.isDiskFull(free: free, inputSize: inputSize, stderr: stderr) {
             return SaveFailure.startupDiskFull
         }
         return failure

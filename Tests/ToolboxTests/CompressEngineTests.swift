@@ -352,27 +352,53 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
+    private static let unclosed = "Unrecoverable error on closing pdfwrite device"
+
     /// A full disk can also leave gs reporting success with a cut-off file, which is only found out
-    /// when the output is checked.
-    func testCutOffOutputOnANearlyFullDiskBlamesTheStartupDisk() async throws {
-        // Smaller than the input, then larger than it: each is rejected at a different check.
-        for bytes in [10, 200_000] {
-            let engine = CompressEngine(runner: StubRunner(exitCode: 0, output: .bytes(Data(count: bytes))),
-                                        freeSpace: { _ in 1_000_000 })
-            let input = try Fixtures.bornDigitalPDF(pages: 1)
-            let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
-            do {
-                _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
-                XCTFail("expected a failure")
-            } catch {
-                XCTAssertEqual((error as? SaveFailure)?.reason, .startupDiskFull, "\(bytes): \(error)")
+    /// when the output is checked. The input is large enough that four times its size is well over
+    /// the free space under which any failure is blamed on the disk.
+    func testCutOffOutputOnADiskShortOfRoomBlamesTheStartupDisk() async throws {
+        let input = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Contents 4 0 R "
+                               + "/Resources << /Font << /F 5 0 R >> >> >>"),
+            // Words on the page keep it from being rebuilt as a scan.
+            Fixtures.rawStream(4, body: Data("BT /F 24 Tf 72 700 Td (A page of words, more than enough to read as text) Tj ET".utf8)),
+            Fixtures.rawObject(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            Fixtures.rawStream(6, body: Data(count: 20_000_000)),
+        ], root: 1, name: "large.pdf")
+        let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
+        // A failed run, then success with nothing, with too little, and with more than the input:
+        // each is rejected at a different check.
+        let runs: [(Int32, StubRunner.Output)] = [
+            (1, .none), (0, .none), (0, .bytes(Data(count: 10))), (0, .bytes(Data(count: 20_100_000))),
+        ]
+        for (index, run) in runs.enumerated() {
+            for stderr in [Self.unclosed, "Page 1 is damaged"] {
+                let engine = CompressEngine(
+                    runner: StubRunner(exitCode: run.0, output: run.1, stderr: stderr),
+                    freeSpace: { _ in 60_000_000 })
+                do {
+                    _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                    XCTFail("run \(index): expected a failure")
+                } catch {
+                    XCTAssertEqual((error as? SaveFailure)?.reason == .startupDiskFull,
+                                   stderr == Self.unclosed, "run \(index), \(stderr): \(error)")
+                }
             }
         }
     }
 
-    func testTheRoomADiskNeedsIsFourTimesTheInputAndNeverUnderTheFloor() {
-        XCTAssertEqual(CompressEngine.roomNeeded(forInputOf: 1_000), 50_000_000)
-        XCTAssertEqual(CompressEngine.roomNeeded(forInputOf: 300_000_000), 1_200_000_000)
+    func testALargeFileThatFailsWithoutNamingItsOutputIsNotBlamedOnTheDisk() {
+        let input = 2_000_000_000
+        func isFull(_ free: Int, _ stderr: String) -> Bool {
+            CompressEngine.isDiskFull(free: free, inputSize: input, stderr: stderr)
+        }
+        XCTAssertFalse(isFull(7_000_000_000, "Page 1 is damaged"))
+        XCTAssertTrue(isFull(7_000_000_000, Self.unclosed))
+        XCTAssertFalse(isFull(9_000_000_000, Self.unclosed))
+        XCTAssertTrue(isFull(40_000_000, ""))
     }
 
     func testGhostscriptFailingWithRoomLeftIsNotBlamedOnTheDisk() async throws {
