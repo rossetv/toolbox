@@ -7,6 +7,7 @@
 
 import CoreGraphics
 import Foundation
+import PDFKit
 
 /// One recognised text run and where Vision saw it. `boundingBox` is **Vision-normalised**:
 /// origin bottom-left, x/y/width/height in 0…1, measured in the page's **displayed**
@@ -139,14 +140,30 @@ struct PDFWriter {
 
         // Parse inside the mapping. `UnsafeRawBufferPointer` is always zero-based, which keeps
         // every offset in the parser unambiguous.
-        let appended = try data.withUnsafeBytes { raw in
+        let update = try data.withUnsafeBytes { raw in
             try Self.buildIncrementalSection(raw.bindMemory(to: UInt8.self),
                                              baseLength: data.count,
                                              targets: targets,
                                              pageText: pageText,
                                              geometry: geometry)
         }
-        try Self.stream(data, to: output, appending: appended)
+        try Self.stream(data, to: output, appending: update.bytes)
+        // A catalog found by searching is a candidate only: it must show what the file shows now.
+        if update.searched, !Self.readAlike(input, output) {
+            try? FileManager.default.removeItem(at: output)
+            throw PDFWriterError.malformedPDF
+        }
+    }
+
+    /// Whether macOS's own reader finds the same pages and attached files in both.
+    private static func readAlike(_ input: URL, _ output: URL) -> Bool {
+        guard let before = PDFDocument(url: input), let after = PDFDocument(url: output),
+              before.pageCount == after.pageCount,
+              before.attachedFileList == after.attachedFileList else { return false }
+        return (0..<before.pageCount).allSatisfy {
+            before.page(at: $0)?.bounds(for: .mediaBox) == after.page(at: $0)?.bounds(for: .mediaBox)
+                && before.page(at: $0)?.rotation == after.page(at: $0)?.rotation
+        }
     }
 
     /// Write the mapped original to `output` in bounded chunks, then `extra`.
@@ -185,18 +202,19 @@ struct PDFWriter {
         baseLength: Int,
         targets: [Int],
         pageText: [Int: [PositionedText]],
-        geometry: [Int: PageGeometry]) throws -> Data
+        geometry: [Int: PageGeometry]) throws -> (bytes: Data, searched: Bool)
     where C.Element == UInt8, C.Index == Int {
 
         let index = try indexObjects(bytes)
-        let root = try findRoot(bytes)
+        let revision = try newestRevision(bytes)
+        let root = try findRoot(bytes, in: revision)
         let pageObjs = try orderedPageObjects(bytes, objects: index, root: root)
 
         // Allocate above every object number the file could already be using — including any
         // the scan failed to reach, which the trailer's `/Size` still accounts for. Allocating
         // into a number that already exists would make the appended xref silently replace a
         // live object.
-        var maxObj = max(index.highestObjectNumber, (try trailerSize(bytes) ?? 1) - 1)
+        var maxObj = max(index.highestObjectNumber, (PDFSyntax.dictInt(of: "Size", in: bytes, dictAt: revision.trailerAt) ?? 1) - 1)
         // Every object number reaching this point came through `PDFSyntax.parseInt`, which
         // refuses anything above `maxPlausibleInteger`; the check makes the invariant explicit
         // so `allocate()` can never trap on overflow.
@@ -215,7 +233,7 @@ struct PDFWriter {
         var offsets: [Int: (offset: Int, gen: Int)] = [:]
 
         func emit(objNum: Int, gen: Int, body: [UInt8]) {
-            offsets[objNum] = (baseLength + appended.count, gen)
+            offsets[objNum] = (baseLength + appended.count - revision.base, gen)
             appended.append(contentsOf: latin1("\(objNum) \(gen) obj\n"))
             appended.append(contentsOf: body)
             appended.append(contentsOf: latin1("\nendobj\n"))
@@ -262,24 +280,42 @@ struct PDFWriter {
         // classic table appended to a cross-reference-stream document is not readable: PDFKit
         // refuses the result outright (verified against an object-stream fixture), so such a
         // document gets a cross-reference stream back.
-        let prev = try lastStartxref(bytes)
-        let xrefOffset = baseLength + appended.count
+        var prev: Int? = revision.sectionAt - revision.base
+        if revision.searched {
+            if index.packed.isEmpty {
+                // The offsets a damaged file states cannot be trusted, so the update lists every
+                // object itself and points back at nothing.
+                for (num, info) in index.topLevel where offsets[num] == nil {
+                    offsets[num] = (info.headerStart, info.gen)
+                }
+                prev = nil
+            } else {
+                // Objects packed in streams cannot be listed. An offset leading nowhere makes
+                // readers rebuild the table themselves.
+                prev = (try? lastStartxref(bytes)) ?? prev
+            }
+        }
+        // A reader that follows no `/Prev` must still find the title and author.
+        let info = revision.searched
+            ? PDFSyntax.dictRef(of: "Info", in: bytes, dictAt: revision.trailerAt) : nil
+        let extra = (info.map { " /Info \($0.num) \($0.gen) R" } ?? "") + (prev.map { " /Prev \($0)" } ?? "")
+        let xrefOffset = baseLength + appended.count - revision.base
 
-        if usesCrossReferenceStream(bytes, lastXref: prev) {
+        if usesCrossReferenceStream(bytes, lastXref: revision.sectionAt) {
             // The stream is itself an indirect object, so it appears in its own table.
             let xrefObj = allocate()
             offsets[xrefObj] = (xrefOffset, 0)
             appended.append(contentsOf: crossReferenceStream(objNum: xrefObj, offsets: offsets,
-                                                             root: root, prev: prev,
+                                                             root: root, trailing: extra,
                                                              size: max(xrefObj, maxObj) + 1))
         } else {
             appended.append(contentsOf: latin1(xrefSection(offsets: offsets)))
             let size = (offsets.keys.max() ?? maxObj) + 1
             appended.append(contentsOf: latin1(
-                "trailer\n<< /Size \(size) /Root \(root.num) \(root.gen) R /Prev \(prev) >>\n"))
+                "trailer\n<< /Size \(size) /Root \(root.num) \(root.gen) R\(extra) >>\n"))
         }
         appended.append(contentsOf: latin1("startxref\n\(xrefOffset)\n%%EOF\n"))
-        return appended
+        return (appended, revision.searched)
     }
 
     /// Whether the file's most recent cross-reference section is a stream rather than a classic
@@ -302,7 +338,7 @@ struct PDFWriter {
     private static func crossReferenceStream(objNum: Int,
                                              offsets: [Int: (offset: Int, gen: Int)],
                                              root: (num: Int, gen: Int),
-                                             prev: Int,
+                                             trailing: String,
                                              size: Int) -> [UInt8] {
         let nums = offsets.keys.sorted()
 
@@ -331,7 +367,7 @@ struct PDFWriter {
         }
 
         var out = latin1("\(objNum) 0 obj\n")
-        out += latin1("<< /Type /XRef /Size \(size) /Root \(root.num) \(root.gen) R /Prev \(prev)"
+        out += latin1("<< /Type /XRef /Size \(size) /Root \(root.num) \(root.gen) R\(trailing)"
                     + " /W [ 1 \(offsetWidth) 2 ] /Index [ \(index.trimmingCharacters(in: .whitespaces)) ]"
                     + " /Length \(table.count) >>\nstream\n")
         out += table
@@ -724,6 +760,8 @@ struct PDFWriter {
     }
 
     private static let objKW = Array("obj".utf8)
+    private static let xrefKW = Array("xref".utf8)
+    private static let trailerKW = Array("trailer".utf8)
     private static let endobjKW = Array("endobj".utf8)
     private static let streamKW = Array("stream".utf8)
     private static let endstreamKW = Array("endstream".utf8)
@@ -739,21 +777,28 @@ struct PDFWriter {
             ObjectIndex(topLevel: topLevel, packed: indexObjectStreams(b, topLevel: topLevel))
         }
         let first = index(try indexTopLevelObjects(b))
-
-        var integers: [Int: Int] = [:]
-        for (num, info) in first.topLevel {
-            if let token = PDFSyntax.readToken(b, from: info.bodyStart), token.end <= info.bodyEnd {
-                integers[num] = PDFSyntax.parseInt(token.bytes)
-            }
-        }
-        for (num, object) in first.packed
-        where object.containerStart > first.topLevel[num]?.headerStart ?? -1 {
-            integers[num] = PDFSyntax.parseInt(object.bytes)
-        }
+        let integers = integerObjects(b, in: first)
         guard !integers.isEmpty else { return first }
 
         let topLevel = try indexTopLevelObjects(b, integers: integers)
         return topLevel == first.topLevel ? first : index(topLevel)
+    }
+
+    /// The objects that are whole numbers, as a `/Length` given by reference is.
+    private static func integerObjects<C: RandomAccessCollection>(
+        _ b: C, in index: ObjectIndex) -> [Int: Int]
+    where C.Element == UInt8, C.Index == Int {
+        var integers: [Int: Int] = [:]
+        for (num, info) in index.topLevel {
+            if let token = PDFSyntax.readToken(b, from: info.bodyStart), token.end <= info.bodyEnd {
+                integers[num] = PDFSyntax.parseInt(token.bytes)
+            }
+        }
+        for (num, object) in index.packed
+        where object.containerStart > index.topLevel[num]?.headerStart ?? -1 {
+            integers[num] = PDFSyntax.parseInt(object.bytes)
+        }
+        return integers
     }
 
     /// Index every top-level `N G obj … endobj`, in one forward pass that honours PDF's lexical
@@ -771,6 +816,17 @@ struct PDFWriter {
     static func indexTopLevelObjects<C: RandomAccessCollection>(
         _ b: C, integers: [Int: Int] = [:]) throws -> [Int: IndexedObject]
     where C.Element == UInt8, C.Index == Int {
+        try lex(b, integers: integers).objects
+    }
+
+    /// The pass behind `indexTopLevelObjects`. Also returns each `trailer` outside comments,
+    /// strings and streams: where its dictionary opens, and the `xref` table before it.
+    private static func lex<C: RandomAccessCollection>(
+        _ b: C, integers: [Int: Int]) throws
+        -> (objects: [Int: IndexedObject], trailers: [(tableAt: Int, dictAt: Int)])
+    where C.Element == UInt8, C.Index == Int {
+        var trailers: [(tableAt: Int, dictAt: Int)] = []
+        var tableAt: Int?
         var result: [Int: IndexedObject] = [:]
         var open: (num: Int, gen: Int, headerStart: Int, bodyStart: Int)?
         var dictStart: Int?
@@ -805,6 +861,16 @@ struct PDFWriter {
                 } else {
                     i += streamKW.count
                 }
+            case 0x78 where PDFSyntax.isKeyword(b, at: i, xrefKW):
+                tableAt = i
+                i += xrefKW.count
+            case 0x74 where PDFSyntax.isKeyword(b, at: i, trailerKW):
+                i += trailerKW.count
+                let dictAt = PDFSyntax.skipSpace(b, from: i)
+                if let table = tableAt, dictAt + 1 < n, b[dictAt] == 0x3C, b[dictAt + 1] == 0x3C {
+                    trailers.append((table, dictAt))
+                }
+                tableAt = nil
             case 0x65 where PDFSyntax.isKeyword(b, at: i, endobjKW):
                 if let o = open {
                     result[o.num] = IndexedObject(gen: o.gen, headerStart: o.headerStart,
@@ -826,7 +892,7 @@ struct PDFWriter {
             }
         }
         if result.isEmpty { throw PDFWriterError.malformedPDF }
-        return result
+        return (result, trailers)
     }
 
     /// The index just past `endstream` for the stream whose dictionary starts at `dictAt` and
@@ -1112,55 +1178,113 @@ struct PDFWriter {
 
     // MARK: - Document structure
 
+    /// The newest revision's trailer, and how an update points back at it.
+    struct Revision {
+        /// The `<<` of its trailer dictionary.
+        let trailerAt: Int
+        /// Where its `xref` table or cross-reference stream is in the file.
+        let sectionAt: Int
+        /// The position the file counts its offsets from: not 0 with bytes before `%PDF`.
+        let base: Int
+        /// The last `startxref` could not be followed, so the file was searched.
+        let searched: Bool
+    }
+
+    /// Found as a reader finds it, from the final `startxref`, so that nothing inside a stream is
+    /// taken for it. A damaged file that does not lead there is searched.
+    static func newestRevision<C: RandomAccessCollection>(_ b: C) throws -> Revision
+    where C.Element == UInt8, C.Index == Int {
+        if let offset = try? lastStartxref(b) {
+            for base in [0, headerStart(b)] {
+                if let trailerAt = trailer(b, ofSectionAt: offset + base) {
+                    return Revision(trailerAt: trailerAt, sectionAt: offset + base,
+                                    base: base, searched: false)
+                }
+            }
+        }
+        return try searchedRevision(b)
+    }
+
     /// The `/Root` reference of the newest revision. A file that does not say where that is gets
     /// refused: any other catalog in it may be an old one, or part of an attached file.
     static func findRoot<C: RandomAccessCollection>(_ b: C) throws -> (num: Int, gen: Int)
     where C.Element == UInt8, C.Index == Int {
-        guard let ref = PDFSyntax.dictRef(of: "Root", in: b, dictAt: try newestTrailer(b)) else {
+        try findRoot(b, in: newestRevision(b))
+    }
+
+    private static func findRoot<C: RandomAccessCollection>(
+        _ b: C, in revision: Revision) throws -> (num: Int, gen: Int)
+    where C.Element == UInt8, C.Index == Int {
+        guard let ref = PDFSyntax.dictRef(of: "Root", in: b, dictAt: revision.trailerAt) else {
             throw PDFWriterError.malformedPDF
         }
         return ref
     }
 
-    /// Byte offset of the `<<` opening the newest trailer: found as a reader finds it, from the
-    /// final `startxref`, so that nothing inside a stream is taken for it. It follows the `xref`
-    /// table there (a hybrid file's too), or is the cross-reference stream's own dictionary.
-    private static func newestTrailer<C: RandomAccessCollection>(_ b: C) throws -> Int
+    /// Where `%PDF` starts. Readers allow some bytes before it.
+    private static func headerStart<C: RandomAccessCollection>(_ b: C) -> Int
     where C.Element == UInt8, C.Index == Int {
-        let offset = try lastStartxref(b)
-        guard offset >= b.startIndex, offset < b.endIndex else { throw PDFWriterError.malformedPDF }
+        let header = Array("%PDF".utf8)
+        return (b.startIndex..<Swift.min(b.endIndex, 1024)).first {
+            PDFSyntax.matches(b, at: $0, header)
+        } ?? b.startIndex
+    }
+
+    /// The trailer of the section at `offset`, or nil when there is no section there. It follows an
+    /// `xref` table (a hybrid file's too), or is the cross-reference stream's own dictionary.
+    private static func trailer<C: RandomAccessCollection>(_ b: C, ofSectionAt offset: Int) -> Int?
+    where C.Element == UInt8, C.Index == Int {
+        guard offset >= b.startIndex, offset < b.endIndex else { return nil }
         var i = PDFSyntax.skipSpace(b, from: offset)
-        let isTable = PDFSyntax.isKeyword(b, at: i, Array("xref".utf8))
+        let isTable = PDFSyntax.isKeyword(b, at: i, xrefKW)
         if isTable {
-            i += 4
+            i += xrefKW.count
             // Nothing but numbers and the letters n and f comes before the word `trailer`.
             while true {
-                guard let token = PDFSyntax.readToken(b, from: i) else { throw PDFWriterError.malformedPDF }
+                guard let token = PDFSyntax.readToken(b, from: i) else { return nil }
                 i = token.end
-                if token.bytes == Array("trailer".utf8) { break }
+                if token.bytes == trailerKW { break }
                 guard PDFSyntax.parseInt(token.bytes) != nil || token.bytes == [0x6E]
-                        || token.bytes == [0x66] else { throw PDFWriterError.malformedPDF }
+                        || token.bytes == [0x66] else { return nil }
             }
         } else {
             guard let num = PDFSyntax.readToken(b, from: i), PDFSyntax.parseInt(num.bytes) != nil,
                   let gen = PDFSyntax.readToken(b, from: num.end), PDFSyntax.parseInt(gen.bytes) != nil,
                   let keyword = PDFSyntax.readToken(b, from: gen.end), keyword.bytes == objKW else {
-                throw PDFWriterError.malformedPDF
+                return nil
             }
             i = keyword.end
         }
         let dictAt = PDFSyntax.skipSpace(b, from: i)
         guard dictAt + 1 < b.endIndex, b[dictAt] == 0x3C, b[dictAt + 1] == 0x3C,
               isTable || PDFSyntax.dictName(of: "Type", in: b, dictAt: dictAt) == "XRef" else {
-            throw PDFWriterError.malformedPDF
+            return nil
         }
         return dictAt
     }
 
-    /// `/Size` from the newest trailer.
-    static func trailerSize<C: RandomAccessCollection>(_ b: C) throws -> Int?
+    /// The last trailer or cross-reference stream outside stream contents, if the catalog it names
+    /// is there.
+    private static func searchedRevision<C: RandomAccessCollection>(_ b: C) throws -> Revision
     where C.Element == UInt8, C.Index == Int {
-        PDFSyntax.dictInt(of: "Size", in: b, dictAt: try newestTrailer(b))
+        let index = try indexObjects(b)
+        let found = try lex(b, integers: integerObjects(b, in: index))
+        var sections = found.trailers.map { (at: $0.tableAt, trailerAt: $0.dictAt) }
+        for info in found.objects.values {
+            let dictAt = PDFSyntax.skipSpace(b, from: info.bodyStart)
+            if PDFSyntax.dictName(of: "Type", in: b, dictAt: dictAt) == "XRef" {
+                sections.append((info.headerStart, dictAt))
+            }
+        }
+        guard let last = sections
+                .filter({ PDFSyntax.dictRef(of: "Root", in: b, dictAt: $0.trailerAt) != nil })
+                .max(by: { $0.trailerAt < $1.trailerAt }),
+              let root = PDFSyntax.dictRef(of: "Root", in: b, dictAt: last.trailerAt),
+              let catalog = objectDict(b, objects: index, objNum: root.num),
+              PDFSyntax.dictName(of: "Type", in: catalog.bytes, dictAt: 0) == "Catalog" else {
+            throw PDFWriterError.malformedPDF
+        }
+        return Revision(trailerAt: last.trailerAt, sectionAt: last.at, base: 0, searched: true)
     }
 
     /// Ordered leaf page object numbers, walking `/Root → /Pages → /Kids`.

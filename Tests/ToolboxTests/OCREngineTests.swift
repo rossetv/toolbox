@@ -531,19 +531,6 @@ extension OCREngineTests {
         }
     }
 
-    /// Guessing which catalog is current could bring back an old one.
-    func testAFileWhoseStructureCannotBeFollowedIsRefused() throws {
-        var pdf = RevisedPDF()
-        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
-                 (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-                 (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1)
-        let broken = pdf.data + Data("startxref\n7\n%%EOF\n".utf8)
-
-        XCTAssertThrowsError(try addText(to: broken)) {
-            XCTAssertEqual($0.localizedDescription, PDFWriterError.malformedPDF.localizedDescription)
-        }
-    }
-
     private func addText(to data: Data) throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -674,48 +661,6 @@ extension OCREngineTests {
         guard let union else { return nil }
         return CGRect(x: (union.minX - box.minX) / box.width, y: (union.minY - box.minY) / box.height,
                       width: union.width / box.width, height: union.height / box.height)
-    }
-}
-
-/// A PDF written revision by revision, each with its cross-reference section: a table, or with
-/// `asStream` the stream of that object number.
-private struct RevisedPDF {
-    private(set) var data = Data("%PDF-1.7\n".utf8)
-    private var previous: Int?
-
-    mutating func add(_ objects: [(Int, String)], root: Int, asStream number: Int? = nil,
-                      unlisted: String = "") {
-        var offsets: [(Int, Int)] = []
-        for (num, body) in objects {
-            offsets.append((num, data.count))
-            data.append(Data("\(num) 0 obj\n\(body)\nendobj\n".utf8))
-        }
-        data.append(Data(unlisted.utf8))
-        let start = data.count
-        let size = (objects.map(\.0) + [number ?? 0]).max()! + 1
-        let trailer = "/Size \(size) /Root \(root) 0 R" + (previous.map { " /Prev \($0)" } ?? "")
-        if let number {
-            offsets.append((number, start))
-            var rows = Data()
-            for (_, offset) in offsets {
-                rows.append(1)
-                withUnsafeBytes(of: UInt32(offset).bigEndian) { rows.append(contentsOf: $0) }
-                rows.append(contentsOf: [0, 0])
-            }
-            let index = offsets.map { "\($0.0) 1" }.joined(separator: " ")
-            data.append(Data(("\(number) 0 obj\n<< /Type /XRef \(trailer) /W [1 4 2] /Index [\(index)] "
-                              + "/Length \(rows.count) >>\nstream\n").utf8))
-            data.append(rows)
-            data.append(Data("\nendstream\nendobj\n".utf8))
-        } else {
-            var table = "xref\n0 1\n0000000000 65535 f \n"
-            for (num, offset) in offsets {
-                table += "\(num) 1\n" + String(format: "%010d 00000 n \n", offset)
-            }
-            data.append(Data((table + "trailer\n<< \(trailer) >>\n").utf8))
-        }
-        data.append(Data("startxref\n\(start)\n%%EOF\n".utf8))
-        previous = start
     }
 }
 
