@@ -23,6 +23,7 @@ struct EmptyStateView: View {
     /// handoff's `[data-parallax-stage]`), `nil` while the pointer is away — written by
     /// `parallaxStage(_:)`, which also owns the Reduce Motion gate.
     @State private var pointer: CGPoint?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,6 +61,10 @@ struct EmptyStateView: View {
             .foregroundStyle(Theme.Colors.textTertiary)
         }
         .opacity(isDropTargeted ? 0 : 1)
+        // Leaves at once, but returns only once the drag-over screen has faded off it.
+        .animation(isDropTargeted || reduceMotion ? nil
+                   : .easeOut(duration: Theme.Motion.hover).delay(Theme.Motion.hover),
+                   value: isDropTargeted)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The stage is the whole centred area, not the icon: the icon leans towards the pointer
         // wherever it is in this half of the window (DESIGN.md §8).

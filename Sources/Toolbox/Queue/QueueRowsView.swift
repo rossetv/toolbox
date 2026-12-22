@@ -30,8 +30,22 @@ private struct RowPoof: ViewModifier {
 /// Byte formatting shared by the header/rows/footer copy — one place so a figure never reads
 /// differently two lines apart.
 enum QueueByteFormat {
-    static func size(of url: URL) -> Int? {
-        (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+    /// Views ask on every redraw, so each file is read once. The URL is part of the key because
+    /// "Find it…" points a row at another file; a failed read is not remembered.
+    @MainActor private static var sizes: [ToolJob.ID: (url: URL, bytes: Int)] = [:]
+
+    /// For a row pointed at another file that may sit at the same path.
+    @MainActor static func forgetSize(of id: ToolJob.ID) {
+        sizes[id] = nil
+    }
+
+    @MainActor static func size(of job: ToolJob) -> Int? {
+        if let known = sizes[job.id], known.url == job.url { return known.bytes }
+        // A fresh URL value: `URL` caches resource values of its own.
+        let url = URL(fileURLWithPath: job.url.path)
+        guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
+        sizes[job.id] = (job.url, bytes)
+        return bytes
     }
 
     static func string(_ bytes: Int) -> String {
@@ -60,38 +74,44 @@ struct QueueRowsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 2) {
+            // Lazy, so a long queue builds and animates only the rows on screen.
+            LazyVStack(spacing: 2) {
                 ForEach(model.jobs) { job in
                     row(for: job)
                         // The handoff lands dropped rows rising into place; a removed row puffs
                         // out (see `RowPoof`) rather than the list snapping shut under the pointer.
                         .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .offset(y: 26)),
+                            insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
                             removal: rowRemoval
                         ))
                 }
                 if state == .ready {
                     dropHint
-                        .transition(.opacity)
+                        .transition(.swapping(reduceMotion: reduceMotion))
                 }
             }
             .padding(.horizontal, Theme.Spacing.large)
             .padding(.vertical, Theme.Spacing.medium)
-            // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
-            // from a dozen places across the view model (add, remove, skip, clearFinished, the
-            // run's own state writes), and animating in the view layer keeps every one of them
-            // from having to remember a `withAnimation`. Progress writes don't change the id
-            // list, so a running batch doesn't re-trigger this.
-            .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: model.jobs.map(\.id))
         }
+        // On the scroll view, not its content: the clamp after a removal at the bottom of a
+        // long list must move with the rows.
+        // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
+        // from a dozen places across the view model (add, remove, skip, clearFinished, the
+        // run's own state writes), and animating in the view layer keeps every one of them
+        // from having to remember a `withAnimation`. Progress writes don't change the id
+        // list, so a running batch doesn't re-trigger this.
+        // Under Reduce Motion the other rows jump, and only once a removed row has faded.
+        .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
+                                : Theme.Motion.standard,
+                   value: model.jobs.map(\.id))
     }
 
     /// `RowPoof` on its own fast ease-out, deliberately shorter than the standard spring the rows
     /// below close the gap on: measured on a screen recording, the ghost is gone in ~0.24s while
     /// the gap is still closing, so the two read as one gesture instead of a snap. Under Reduce
-    /// Motion it is a plain fade — the row still leaves visibly, with no transform (DESIGN.md §8).
+    /// Motion it is a plain fade: the row still leaves visibly, with no transform (DESIGN.md §8).
     private var rowRemoval: AnyTransition {
-        guard !reduceMotion else { return .opacity }
+        guard !reduceMotion else { return .opacity.animation(.linear(duration: Theme.Motion.hover)) }
         return .modifier(active: RowPoof(progress: 1), identity: RowPoof(progress: 0))
             .animation(.easeOut(duration: Theme.Motion.rowPoof))
     }
@@ -112,14 +132,23 @@ struct QueueRowsView: View {
     private func row(for job: ToolJob) -> some View {
         let base = Self.describe(job: job, model: model, state: state)
         let descriptor = Self.overlaidForVersionChoice(base, isChoosing: versionsJobID == job.id)
+        let open: (() -> Void)? = descriptor.canOpen
+            ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil
+        let settings: (() -> Void)? = descriptor.canConfigure ? { perFileJobID = job.id } : nil
+        let versions: (() -> Void)? = descriptor.capsuleTitle != nil ? { versionsJobID = job.id } : nil
+        let remove: (() -> Void)? = descriptor.canRemove ? { model.remove(job) } : nil
+        let hasResult = if case .done = job.state { true } else { false }
         QueueRow(
             name: job.url.lastPathComponent,
             meta: descriptor.meta,
             metaAccent: descriptor.metaAccent,
             fileURL: job.url,
             emphasis: descriptor.emphasis,
-            onOpen: descriptor.canOpen ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil,
-            onGear: descriptor.canConfigure ? { perFileJobID = job.id } : nil,
+            metaLineLimit: descriptor.metaLineLimit,
+            speech: Self.speech(for: descriptor, hasResult: hasResult, open: open,
+                                settings: settings, versions: versions, remove: remove),
+            onOpen: open,
+            onGear: settings,
             gearIsMarked: descriptor.isOverridden,
             // Anchored to the gear button itself (see `QueueRow`'s doc comment on this param) —
             // attaching this externally to the whole row, as before, opened it centred in the
@@ -128,10 +157,10 @@ struct QueueRowsView: View {
                 ? Binding(get: { perFileJobID == job.id }, set: { if !$0 { perFileJobID = nil } }) : nil,
             gearPopoverContent: descriptor.canConfigure
                 ? { AnyView(PerFileSettingsPopover(model: model, jobID: job.id)) } : nil,
-            onRemove: descriptor.canRemove ? { model.remove(job) } : nil,
+            onRemove: remove,
             versionsCapsuleTitle: descriptor.capsuleTitle,
             isVersionsCapsuleOpen: versionsJobID == job.id,
-            onVersionsCapsule: descriptor.capsuleTitle != nil ? { versionsJobID = job.id } : nil,
+            onVersionsCapsule: versions,
             // Anchored to the capsule button itself (see `QueueRow`'s doc comment on this param) —
             // attaching this externally to the whole row, as before, opened it centred in the
             // window instead of tailed on the capsule.
@@ -140,7 +169,9 @@ struct QueueRowsView: View {
             versionsPopoverContent: descriptor.capsuleTitle != nil
                 ? { AnyView(VersionsPopoverContent(model: model, jobID: job.id)) } : nil
         ) {
-            trailing(for: job, descriptor: descriptor)
+            AnyView(trailing(for: job, descriptor: descriptor)
+                .id(descriptor.trailing.shape)
+                .transition(.swapping(reduceMotion: reduceMotion)))
         }
         // A row that loses its capsule — a failed switch drops it to `.failed`, a re-run to
         // `.running` — takes its popover with it, so the binding above that clears this never
@@ -177,17 +208,20 @@ struct QueueRowsView: View {
                 return AnyView(HStack(spacing: 9) {
                     column
                     StatusIndicator(kind: kind)
-                })
+                }
+                .accessibilityHidden(true))
             } else {
-                return AnyView(column)
+                return AnyView(column.accessibilityHidden(true))
             }
         case .status(let text, let kind):
             return AnyView(HStack(spacing: 9) {
                 if let text {
                     Text(text).themeFont(statusTextFont(kind)).foregroundStyle(statusTextColor(kind))
+                        .lineLimit(1).fixedSize()
                 }
                 StatusIndicator(kind: kind)
-            })
+            }
+            .accessibilityHidden(true))
         case .problem(let primary, let link):
             return AnyView(HStack(spacing: 10) {
                 if let primary {
@@ -209,6 +243,7 @@ struct QueueRowsView: View {
         case .skipped(let onUndo):
             return AnyView(HStack(spacing: 10) {
                 Text("Skipped").themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                    .accessibilityHidden(true)
                 if let onUndo {
                     LinkButton(title: onUndo.title, action: onUndo.action)
                 }
@@ -227,6 +262,18 @@ struct QueueRowsView: View {
             case problem(primary: RowAction?, link: RowAction?)
             case problemPair(RowAction?, RowAction?)
             case skipped(onUndo: RowAction?)
+
+            /// Which controls the slot holds: a change of these replaces the slot, while a change
+            /// of figures alone updates it in place.
+            var shape: Int {
+                switch self {
+                case .sizeColumn(_, _, let kind, _): return kind == nil ? 0 : 1
+                case .status: return 2
+                case .problem: return 3
+                case .problemPair: return 4
+                case .skipped: return 5
+                }
+            }
 
             static func == (lhs: Trailing, rhs: Trailing) -> Bool {
                 switch (lhs, rhs) {
@@ -254,6 +301,7 @@ struct QueueRowsView: View {
         }
 
         var meta: String
+        var metaLineLimit = 2
         /// `.danger` for a `recompressErrors` note (R12); `.accent` (the `QueueRow` default) for
         /// every other use — e.g. "Its own settings". Nil when the row has no accent text at all.
         /// The colour is the register: `choosingVersion` reads it to tell a failure from a remark.
@@ -271,6 +319,7 @@ struct QueueRowsView: View {
 
         static func == (lhs: RowDescriptor, rhs: RowDescriptor) -> Bool {
             lhs.meta == rhs.meta
+                && lhs.metaLineLimit == rhs.metaLineLimit
                 && lhs.metaAccent?.text == rhs.metaAccent?.text
                 && lhs.metaAccent?.colour == rhs.metaAccent?.colour
                 && emphasisEqual(lhs.emphasis, rhs.emphasis)
@@ -317,6 +366,83 @@ struct QueueRowsView: View {
         }
     }
 
+    /// Pressing a row only ever opens a result. Everything that changes the queue is a named
+    /// action, offered when its control applies.
+    static func speech(for descriptor: RowDescriptor, hasResult: Bool,
+                       open: (() -> Void)? = nil, settings: (() -> Void)? = nil,
+                       versions: (() -> Void)? = nil, remove: (() -> Void)? = nil) -> RowSpeech {
+        var speech = RowSpeech(value: spokenValue(descriptor.trailing))
+        func offer(_ title: String, _ run: (() -> Void)?) {
+            if let run { speech.actions.append(RowSpeech.Action(title: title, run: run)) }
+        }
+        func offer(_ action: RowDescriptor.RowAction?) {
+            if let action { offer(action.title, action.action) }
+        }
+        if hasResult { speech.open = open } else { offer("Open", open) }
+        offer("Settings", settings)
+        offer("Versions", versions)
+        switch descriptor.trailing {
+        case .problem(let first, let second), .problemPair(let first, let second):
+            offer(first)
+            offer(second)
+        case .skipped(let undo):
+            offer(undo)
+        case .sizeColumn, .status:
+            break
+        }
+        offer("Remove", remove)
+        if let versions = descriptor.capsuleTitle { speech.value += ", \(versions)" }
+        return speech
+    }
+
+    private static func spokenValue(_ trailing: RowDescriptor.Trailing) -> String {
+        var parts: [String] = []
+        switch trailing {
+        case .sizeColumn(let current, let target, let kind, let sameSize):
+            parts += spokenSizes(current: current, target: target, sameSize: sameSize)
+            // Only a row in a run is waiting; a kindless one has not been started.
+            parts.append(kind.map(StatusIndicator.spokenStatus) ?? "Ready")
+        case .status(let text, let kind):
+            if case .active = kind {
+                parts.append(StatusIndicator.spokenStatus(kind))
+                if let text, let seconds = Int(text.dropLast("s left".count)) {
+                    parts.append("\(QueueByteFormat.count(seconds, "second")) left")
+                }
+            } else {
+                if let text, !text.isEmpty { parts.append(spokenSize(text)) }
+                parts.append(StatusIndicator.spokenStatus(kind))
+            }
+        case .problem, .problemPair:
+            parts.append(StatusIndicator.spokenStatus(.warn))
+        case .skipped:
+            parts.append("Skipped")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    static func spokenSizes(current: String, target: String, sameSize: Bool) -> [String] {
+        var parts: [String] = []
+        if current != "—" { parts.append(spokenSize(current)) }
+        if !sameSize, target != "—" { parts.append("\(spokenSize(target)) after") }
+        return parts
+    }
+
+    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes".
+    static func spokenSize(_ text: String) -> String {
+        var spoken = text
+        var prefix = ""
+        if let first = spoken.first, first == "\u{2248}" || first == "~" {
+            spoken.removeFirst()
+            prefix = "about "
+        }
+        for (short, word) in [(" KB", "kilobyte"), (" MB", "megabyte"), (" GB", "gigabyte")]
+        where spoken.hasSuffix(short) {
+            let number = String(spoken.dropLast(short.count))
+            spoken = "\(number) \(word)\(number == "1" ? "" : "s")"
+        }
+        return prefix + spoken
+    }
+
     /// The overlay a row wears while its OWN versions popover is open (DESIGN.md §9 07): the meta
     /// reads "Choosing a version" in place of whatever the row would otherwise say.
     ///
@@ -330,6 +456,7 @@ struct QueueRowsView: View {
     static func choosingVersion(_ descriptor: RowDescriptor) -> RowDescriptor {
         var overlaid = descriptor
         overlaid.meta = "Choosing a version"
+        overlaid.metaLineLimit = 2
         if descriptor.metaAccent?.colour != Theme.Colors.danger { overlaid.metaAccent = nil }
         return overlaid
     }
@@ -357,7 +484,7 @@ struct QueueRowsView: View {
         if state == .working {
             // Not yet started while siblings run (screen 05's "Next" queued row).
             let current = job.estimate.map { QueueByteFormat.string($0.predictedBytes) }
-                ?? QueueByteFormat.size(of: job.url).map(QueueByteFormat.string) ?? ""
+                ?? QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? ""
             return RowDescriptor(meta: "Next", trailing: .status(text: current, kind: .queued), canOpen: true)
         }
         // Per-file override (spec §7, DESIGN.md §9 04c): an overridden row's meta gets the
@@ -368,15 +495,17 @@ struct QueueRowsView: View {
         guard model.effectiveVerbs(for: job.id).compress else {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
-            let sizeText = QueueByteFormat.size(of: job.url).map(QueueByteFormat.string) ?? "—"
+            let sizeText = QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? "—"
             return RowDescriptor(meta: meta, metaAccent: metaAccent,
                                   trailing: .sizeColumn(current: sizeText, target: sizeText, sameSize: true),
                                   canOpen: true, canConfigure: true, canRemove: true,
                                   isOverridden: isOverridden)
         }
-        guard let estimate = job.estimate, let inputBytes = QueueByteFormat.size(of: job.url) else {
+        let inputBytes = QueueByteFormat.size(of: job)
+        guard let estimate = job.estimate, let inputBytes else {
+            let current = inputBytes.map(QueueByteFormat.string) ?? "—"
             return RowDescriptor(meta: meta, metaAccent: metaAccent,
-                                  trailing: .sizeColumn(current: "—", target: "—"),
+                                  trailing: .sizeColumn(current: current, target: "—"),
                                   canOpen: true, canConfigure: true, canRemove: true,
                                   isOverridden: isOverridden)
         }
@@ -428,6 +557,7 @@ struct QueueRowsView: View {
     /// picks (spec §7 — refused mid-run inside `rebind` itself).
     private static func rebindViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
+        QueueByteFormat.forgetSize(of: job.id)
         model.rebind(job.id, to: url)
     }
 
@@ -488,6 +618,7 @@ struct QueueRowsView: View {
         }
         let isSearchable = row?.searchableByCard[.shipped] == true
         let meta: String
+        var metaLineLimit = 2
         if sizes.after > sizes.before {
             // Spec §6.3's specified divergence: the design has no "grew" state.
             meta = "Searchable now · grew slightly"
@@ -513,10 +644,11 @@ struct QueueRowsView: View {
                     ?? model.reservedDelivery(for: job.id)?.lastPathComponent
                     ?? job.resultURL?.lastPathComponent ?? job.url.lastPathComponent
                 meta = "\(percent) · saved as \(name)"
+                metaLineLimit = 1
             }
         }
         return RowDescriptor(
-            meta: meta, emphasis: .none,
+            meta: meta, metaLineLimit: metaLineLimit, emphasis: .none,
             trailing: .sizeColumn(current: QueueByteFormat.string(sizes.before),
                                   target: QueueByteFormat.string(sizes.after),
                                   kind: .finished),

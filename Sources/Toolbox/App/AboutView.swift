@@ -12,8 +12,8 @@ import SwiftUI
 /// later" clause is static — it names this project's actual `project.yml` deployment target,
 /// not a fact the running bundle can report about itself.
 ///
-/// Presented as an IN-WINDOW overlay by `QueueView`, not a system sheet: `SheetChrome` already
-/// draws the dim and the card, and a system sheet put a second container around them. Closing is
+/// Presented as an IN-WINDOW overlay by `QueueView`, not a system sheet: `QueueView` draws the
+/// dim and `SheetChrome` the card, and a system sheet put a second container around them. Closing is
 /// therefore a caller-supplied closure rather than `@Environment(\.dismiss)`, which is a no-op
 /// outside a real presentation.
 struct AboutView: View {
@@ -85,9 +85,9 @@ struct AboutView: View {
             // so a `.topTrailing` overlay measured against the block alone sat well short of the
             // card's right edge.
             .frame(maxWidth: .infinity)
-            // Inside the chrome's CONTENT, not on `SheetChrome` itself: the chrome's root is a
-            // window-filling ZStack (it draws the dim), so a `.topTrailing` overlay out there lands
-            // in the window's corner rather than the card's.
+            // Inside the chrome's CONTENT, not on `SheetChrome` itself: the chrome's root fills the
+            // window, so a `.topTrailing` overlay out there lands in the window's corner rather
+            // than the card's.
             .overlay(alignment: .topTrailing) {
                 PopoverCloseButton(action: onClose, style: .about)
                     .padding(.top, 14)

@@ -7,6 +7,27 @@
 
 import SwiftUI
 
+/// Fades the backdrop in over the first half and the content over the second. One value drives
+/// both, so the content only ever shows on a fully opaque backdrop, however often a drag leaves
+/// and returns part-way.
+private struct DragCover: ViewModifier, Animatable {
+    var progress: Double
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(min(1, max(0, progress * 2 - 1)))
+            .background {
+                Theme.Colors.surface.overlay(Theme.Colors.accent.opacity(0.05))
+                    .opacity(min(1, max(0, progress * 2)))
+            }
+    }
+}
+
 /// Screen 02 — drag-over. A full-bleed overlay `QueueView` shows atop WHATEVER screen is
 /// currently underneath (spec §6.5/§7: every screen accepts drops, including mid-run) — the
 /// handoff's one render happens to capture it over the empty state, but the content beneath is
@@ -24,9 +45,13 @@ struct DragOverlayView: View {
     private var overflow: Int { max(0, fileCount - 3) }
     private static let restTilts: [Double] = [-9, 3, 12]
 
+    /// Brings the screen in over an opaque backdrop, and takes it away again. Animate it from
+    /// outside: an `.animation` on the transition would animate every step of the cover again.
+    static let cover = AnyTransition
+        .modifier(active: DragCover(progress: 0), identity: DragCover(progress: 1))
+
     var body: some View {
         ZStack {
-            Theme.Colors.accent.opacity(0.05)
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8]))
                 .foregroundStyle(Theme.Colors.accent.opacity(isPulsing || reduceMotion ? 1 : 0.55))
@@ -55,13 +80,16 @@ struct DragOverlayView: View {
         }
     }
 
+    private func drift(page: Int) -> CGFloat {
+        reduceMotion || !floatPhase ? 0 : (page == 1 ? 8 : -8)
+    }
+
     private var pageFan: some View {
         ZStack {
             ForEach(0..<visiblePages, id: \.self) { index in
                 mockPage
                     .rotationEffect(.degrees(Self.restTilts[index % Self.restTilts.count]))
-                    .offset(x: CGFloat(index - 1) * 14,
-                            y: reduceMotion || !floatPhase ? 0 : CGFloat([-1, 1, -1][index % 3]) * 8)
+                    .offset(x: CGFloat(index - 1) * 14, y: drift(page: index))
                     .offset(y: hasEntered || reduceMotion ? 0 : 45)
                     .opacity(hasEntered || reduceMotion ? 1 : 0)
                     .animation(reduceMotion ? nil
@@ -76,6 +104,12 @@ struct DragOverlayView: View {
                     .background(Theme.Colors.surface, in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.Colors.stroke, lineWidth: 1))
                     .offset(x: 44, y: -30)
+                    // Rides the page it sits on, the last of the fan.
+                    .offset(y: drift(page: visiblePages - 1))
+                    // Arrives with the last page, not ahead of the fan.
+                    .offset(y: hasEntered || reduceMotion ? 0 : 45)
+                    .opacity(hasEntered || reduceMotion ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.5).delay(0.14), value: hasEntered)
             }
         }
         .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 6)
@@ -105,7 +139,8 @@ struct DragOverlayView: View {
 #Preview("Drag-over – 1/2/3/6 files") {
     HStack(spacing: 0) {
         ForEach([1, 2, 3, 6], id: \.self) { count in
-            DragOverlayView(fileCount: count).frame(width: 240, height: 300)
+            DragOverlayView(fileCount: count).modifier(DragCover(progress: 1))
+                .frame(width: 240, height: 300)
         }
     }
 }

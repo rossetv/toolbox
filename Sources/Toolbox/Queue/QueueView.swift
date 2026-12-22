@@ -54,6 +54,9 @@ struct QueueView: View {
     /// same state (spec §7, DESIGN.md §9 04/04b: "the queue behind dims to 40% while open").
     @State private var qualityPresented = false
     @State private var ocrPresented = false
+    /// Counts the lists that have been emptied, so files added while the last list's exit is still
+    /// running get a new queue screen instead of reviving the old one with its leaving rows.
+    @State private var listsEmptied = 0
 
     var screenState: QueueScreenState {
         Self.screenState(jobs: model.jobs, isRunning: model.isRunning, inspections: model.inspections,
@@ -70,23 +73,41 @@ struct QueueView: View {
                     model.add(FilePicker.choosePDFs())
                 }
                 // The window becoming (or ceasing to be) a queue is the biggest change it makes:
-                // the two sides cross-fade and settle a few points rather than cutting.
-                .transition(.opacity.combined(with: .offset(y: 10)))
+                // the new side settles a few points rather than cutting.
+                .transition(.emptyScreen(reduceMotion: reduceMotion))
             } else {
+                // Hidden at once, not `.identity`: SwiftUI keeps a removed screen, redrawn with no
+                // files, until the exits of the rows and texts inside it have finished.
                 queueScreen
-                    .transition(.opacity.combined(with: .offset(y: -10)))
+                    .transition(.asymmetric(
+                        insertion: .swapping(.opacity.combined(with: .offset(y: -10)), reduceMotion: reduceMotion),
+                        removal: .opacity.animation(nil)))
+                    .id(listsEmptied)
             }
         }
+        // A string that changes in place cuts; the default cross-fade draws old and new together.
+        .contentTransition(.identity)
         // Scopes one spring to everything the screen change touches — the empty↔queue swap above,
         // and the header/footer swapping their own copy and controls underneath. Deliberately NOT
-        // `.id(screenState)`: that would give the same cross-fade by tearing the subtree down and
+        // `.id(screenState)`: that would also swap the sides, but by tearing the subtree down and
         // rebuilding it, throwing away every `@State` behind it — each row's rendered thumbnail,
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
         // way from ready to working.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: screenState)
+        // Nothing animates on the way to empty; the empty screen's transition carries its own fade.
+        .animation(screenState == .empty ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+                   value: screenState)
+        .onChange(of: screenState == .empty) { _, isEmpty in
+            if isEmpty { listsEmptied += 1 }
+        }
         .background(Theme.Colors.surface)
         .overlay {
-            if isTargeted { DragOverlayView(fileCount: draggedCount) }
+            ZStack {
+                if isTargeted {
+                    DragOverlayView(fileCount: draggedCount).transition(DragOverlayView.cover)
+                }
+            }
+            // Opacity only, so Reduce Motion keeps it.
+            .animation(.linear(duration: 0.2), value: isTargeted)
         }
         .onDrop(of: [.fileURL], delegate: QueueDropDelegate(
             isTargeted: $isTargeted, draggedCount: $draggedCount,
@@ -96,12 +117,12 @@ struct QueueView: View {
         // The modality a system sheet gave for free, restored by hand: presenting in-window put
         // every control behind the dim back within reach of the keyboard (a `QueueRow` is
         // focusable and answers Return by opening the file) and of VoiceOver, while
-        // `SheetChrome`'s dim only ever stopped the mouse. Applied BEFORE the sheet overlay
+        // the dim only ever stopped the mouse. Applied BEFORE the sheet overlay
         // below, so it covers the screen underneath and never the sheet itself.
         .disabled(activeSheet != nil)
         .accessibilityHidden(activeSheet != nil)
-        // An IN-WINDOW overlay, not `.sheet(...)`: `SheetChrome` draws the whole modal itself — its
-        // own dim, its own card, 52pt below the titlebar (DESIGN.md §9 11) — so a system sheet
+        // An IN-WINDOW overlay, not `.sheet(...)`: the dim below and `SheetChrome`'s card, 52pt
+        // below the titlebar (DESIGN.md §9 11), are the whole modal — so a system sheet
         // wrapped that card in a second window-shaped container, which is what read as a stray
         // frame around About/Recent batches/Change quality. Presenting here also puts every sheet
         // control back inside the main window, so `WindowSetup`'s stray-focus-ring net covers them.
@@ -112,11 +133,17 @@ struct QueueView: View {
         // on every id change, including consent → consent (spec §7's multi-scan case), which a
         // bare `if let` would not — SwiftUI would reuse the view and its `@State` across two
         // different rows' consents.
+        // The dim and the fade belong to the container, which stays while one sheet replaces
+        // another: only the card inside changes, the old one leaving at once.
         .overlay {
             if let sheet = activeSheet {
-                sheetContent(sheet)
-                    .id(sheet.id)
-                    .transition(.opacity)
+                ZStack {
+                    Color.black.opacity(0.22).ignoresSafeArea()
+                    sheetContent(sheet)
+                        .id(sheet.id)
+                        .transition(.identity)
+                }
+                .transition(.opacity)
             }
         }
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: activeSheet)
@@ -137,7 +164,12 @@ struct QueueView: View {
         // value would actually change, so the two handlers below settle in one hop and never ping-pong.
         .onChange(of: showAbout.wrappedValue) { _, isShowing in
             if isShowing {
-                activeSheet = .about
+                // About never replaces an open sheet: it would throw away what was chosen there.
+                if activeSheet == nil {
+                    activeSheet = .about
+                } else if activeSheet != .about {
+                    showAbout.wrappedValue = false
+                }
             } else if case .about = activeSheet {
                 activeSheet = nil
             }
@@ -170,7 +202,7 @@ struct QueueView: View {
     /// Screens 03/05/06/10 — header, rows, footer. One property rather than an inline `else`
     /// branch so the branch can carry a transition without burying it in the body.
     private var queueScreen: some View {
-        Group {
+        VStack(spacing: 0) {
             QueueHeaderView(
                 model: model, state: screenState,
                 onAdd: { model.add(FilePicker.choosePDFs()) },
@@ -297,6 +329,29 @@ struct QueueView: View {
     static func rowsDimOpacity(qualityOpen: Bool, ocrOpen: Bool) -> Double {
         (qualityOpen || ocrOpen) ? 0.4 : 1.0
     }
+}
+
+extension AnyTransition {
+    /// For content that replaces other content in the same place: the outgoing side fades out
+    /// before the incoming one starts, so two texts are never readable on top of each other.
+    static func swapping(_ entrance: AnyTransition = .opacity, reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .asymmetric(insertion: entrance.animation(Theme.Motion.standard.delay(swapExit)),
+                           removal: .opacity.animation(.easeOut(duration: swapExit)))
+    }
+
+    /// The empty screen's: nothing to wait for, since the queue screen is hidden at once. With
+    /// Reduce Motion a short fade in, so it is no hard cut.
+    static func emptyScreen(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else {
+            return .asymmetric(insertion: .opacity.animation(.easeOut(duration: Theme.Motion.hover)),
+                               removal: .identity)
+        }
+        return .asymmetric(insertion: .opacity.combined(with: .offset(y: 10)).animation(Theme.Motion.standard),
+                           removal: .opacity.animation(.easeOut(duration: swapExit)))
+    }
+
+    private static let swapExit = 0.08
 }
 
 /// The single presentation surface for every sheet `QueueView` owns — see the doc comment on the

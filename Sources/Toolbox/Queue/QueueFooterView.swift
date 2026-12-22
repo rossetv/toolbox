@@ -20,14 +20,16 @@ struct QueueFooterView: View {
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
         HStack(spacing: Theme.Spacing.medium) {
             // Both halves swap wholesale between states (estimate → saved-so-far → save
-            // location; Start → Cancel → the finished trio), so each crosses over rather than
-            // cutting. The animation itself is `QueueView`'s, scoped to `screenState`.
-            leading.transition(.opacity)
+            // location; Start → Cancel → the finished trio): the old one leaves, then the new one
+            // fades in. The animation is driven by `QueueView`'s, scoped to `screenState`.
+            leading.transition(.swapping(reduceMotion: reduceMotion))
             Spacer(minLength: Theme.Spacing.small)
-            trailing.transition(.opacity)
+            trailing.transition(.swapping(reduceMotion: reduceMotion))
         }
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.vertical, Theme.Spacing.medium)
@@ -55,6 +57,8 @@ struct QueueFooterView: View {
         case .finished:
             VStack(alignment: .leading, spacing: 1) {
                 Text("Saved in \(Self.folderBreadcrumb(model: model))").themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(Self.folderBreadcrumb(model: model))
                 Text("Click any file to open it. Changed your mind? Pick a different quality.")
                     .themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
             }
@@ -125,7 +129,7 @@ struct QueueFooterView: View {
         let pending = model.pendingJobs
         var before = 0, predicted = 0, counted = 0
         for job in pending {
-            guard let size = QueueByteFormat.size(of: job.url) else { continue }
+            guard let size = QueueByteFormat.size(of: job) else { continue }
             before += size
             if let estimate = job.estimate {
                 predicted += estimate.predictedBytes

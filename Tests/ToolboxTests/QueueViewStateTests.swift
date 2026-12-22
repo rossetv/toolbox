@@ -392,6 +392,59 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(kind, .unchanged)
     }
 
+    // MARK: row sizes
+
+    /// Views ask for a size on every redraw, so it is read once per file; a row pointed at another
+    /// file ("Find it…") is read again, and a file that could not be read is tried again.
+    func testRowSizeIsReadOncePerFileAndAFailedReadIsRetried() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let first = folder.appendingPathComponent("first.pdf")
+        var job = ToolJob(url: first)
+        XCTAssertNil(QueueByteFormat.size(of: job))
+
+        try Data(count: 10).write(to: first)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 10)
+        try Data(count: 20).write(to: first)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 10)
+
+        job.url = folder.appendingPathComponent("second.pdf")
+        try Data(count: 30).write(to: job.url)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 30)
+
+        try Data(count: 40).write(to: job.url)
+        QueueByteFormat.forgetSize(of: job.id)
+        XCTAssertEqual(QueueByteFormat.size(of: job), 40, "another file at the same path")
+    }
+
+    // MARK: a row with no size estimate
+
+    func testReadyRowWithNoEstimateStillShowsThePresentSize() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data(count: 2_000_000).write(to: file)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+
+        let descriptor = QueueRowsView.describe(job: ToolJob(url: file), model: model, state: .ready)
+
+        XCTAssertEqual(descriptor.trailing,
+                       .sizeColumn(current: QueueByteFormat.string(2_000_000), target: "—"))
+    }
+
+    // MARK: a long save-folder name
+
+    func testLongFolderNameIsCutInTheMiddleByWidth() {
+        XCTAssertEqual(QueueHeaderView.shortFolderName("Contracts"), "Contracts")
+        let latin = QueueHeaderView.shortFolderName("Scanned contracts and signed invoices of 2026")
+        XCTAssertTrue(latin.hasPrefix("Scanned") && latin.hasSuffix("2026") && latin.contains("…"), latin)
+        // Under 32 characters, yet far wider than the room the header has for it.
+        let wide = String(repeating: "契約書", count: 10)
+        let cut = QueueHeaderView.shortFolderName(wide)
+        XCTAssertTrue(cut.contains("…"), cut)
+        XCTAssertLessThan(cut.count, latin.count)
+    }
+
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)
 
     /// noGain compress with OCR `.tooFaint` renders the spec's pinned composite "Already optimised · too faint to read"

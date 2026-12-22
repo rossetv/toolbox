@@ -35,7 +35,7 @@ struct VerbChip: View {
             Button(action: toggle) {
                 HStack(spacing: 7) {
                     icon.font(.system(size: 13, weight: .semibold))
-                    Text(title).themeFont(.bodyStrong)
+                    Text(title).themeFont(.bodyStrong).lineLimit(1).fixedSize()
                 }
                 .foregroundStyle(isOn ? .white : Theme.Colors.textSecondary)
                 .contentShape(Rectangle())
@@ -43,7 +43,6 @@ struct VerbChip: View {
             .buttonStyle(MotionButtonStyle())
             .clearsClickFocus()
             .accessibilityLabel("\(title), \(isOn ? "on" : "off")")
-            .accessibilityHint(isOn ? "Double-tap to turn off" : "Double-tap to turn on")
             .accessibilityAddTraits(isOn ? [.isSelected] : [])
 
             if isOn, let openOptions {
@@ -51,6 +50,7 @@ struct VerbChip: View {
                     HStack(spacing: 0) {
                         if let suffix {
                             Text(" · \(suffix)").themeFont(.body13).opacity(0.75)
+                                .lineLimit(1).fixedSize()
                                 .foregroundStyle(.white)
                         }
                         Image(systemName: "chevron.down")
@@ -83,13 +83,11 @@ struct VerbChip: View {
             (isOn ? Color.white.opacity(isHoveringToggle ? 0.12 : 0) : Theme.Colors.fill.opacity(isHoveringToggle ? 1 : 0)),
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
+        // The suffix is laid out at full size at once; this reveals it as the pill widens.
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .continuousHover($isHoveringToggle)
         .pointingHandCursor()
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringToggle)
-        // Turning a verb on/off swaps the pill between accent-filled and outlined, and adds or
-        // removes the suffix — a layout change, so it settles on the standard spring rather than
-        // snapping.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isOn)
     }
 }
 
@@ -134,6 +132,7 @@ struct StatusIndicator: View {
     var size: CGFloat = 18
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.statusCheckPops) private var pops
     @State private var hasAppeared = false
     @State private var isBreathing = false
 
@@ -152,7 +151,9 @@ struct StatusIndicator: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private var accessibilityLabel: String {
+    private var accessibilityLabel: String { Self.spokenStatus(kind) }
+
+    static func spokenStatus(_ kind: Kind) -> String {
         switch kind {
         case .finished: return "Finished"
         case .active(let fraction): return "Working, \(Int((fraction * 100).rounded())) percent"
@@ -169,9 +170,10 @@ struct StatusIndicator: View {
                 .font(.system(size: size * 0.42, weight: .bold))
                 .foregroundStyle(.white)
         }
-        .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.4)
+        .scaleEffect(hasAppeared || reduceMotion || !pops ? 1 : 0.4)
+        .opacity(hasAppeared || reduceMotion || !pops ? 1 : 0)
         .onAppear {
-            guard !reduceMotion else { hasAppeared = true; return }
+            guard !reduceMotion, pops else { hasAppeared = true; return }
             // DESIGN.md §8: "row checks delay 0.25s after the header check" — every production
             // caller of `.finished` is a per-row check (`QueueRowsView`), never the screen 06/10
             // header disc (`QueueHeaderView.headlineGlyph` pops on its own, undelayed).
@@ -213,6 +215,18 @@ struct StatusIndicator: View {
                 .font(.system(size: size * 0.4, weight: .semibold))
                 .foregroundStyle(color)
         }
+    }
+}
+
+/// False while a row is still being built, so a check that is already there does not pop.
+private struct StatusCheckPopsKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    fileprivate var statusCheckPops: Bool {
+        get { self[StatusCheckPopsKey.self] }
+        set { self[StatusCheckPopsKey.self] = newValue }
     }
 }
 
@@ -291,7 +305,10 @@ private struct CapsuleGlowAndSweep: View {
                 .frame(width: clampedCapWidth)
                 .offset(x: width - clampedCapWidth)
             Capsule()
-                .fill(Color.white.opacity(0.4))
+                .fill(LinearGradient(
+                    colors: [.clear, Color.white.opacity(0.4), .clear],
+                    startPoint: .leading, endPoint: .trailing
+                ))
                 .frame(width: totalWidth * 0.26)
                 .offset(x: sweepX * totalWidth)
                 .frame(width: width, alignment: .leading)
@@ -453,16 +470,15 @@ struct CapsuleBadge: View {
 
 // MARK: - QueueRowSizeColumn
 
-/// The 70pt right-aligned trailing size column (README §Screens 03: "predicted size … in a 70px
-/// right-aligned column") used by every "current → target size" `QueueRow.trailing`
+/// The right-aligned trailing size column used by every "current → target size" `QueueRow.trailing`
 /// composition — screen 03's ready rows, screen 08's per-file mechanism lines. One definition so
 /// every screen sharing this shape uses the same column width rather than three tracks each
-/// re-deriving the 70pt magic number independently.
+/// re-deriving the width independently.
 struct QueueRowSizeColumn: View {
     let current: String
     let target: String
     /// Screen 08's nothing-to-change row (html: `only-08.html` 649-655): the arrow collapses to
-    /// a same-width spacer (keeping the 70pt column aligned with changed rows) and `target`
+    /// a same-width spacer (keeping the column aligned with changed rows) and `target`
     /// drops to the SAME grey/small styling as `current`.
     var sameSize: Bool = false
     /// The arrow + target's colour when something actually changes: `textSecondary` (screen 03's
@@ -482,8 +498,12 @@ struct QueueRowSizeColumn: View {
             Text(target)
                 .themeFont(sameSize ? .body13 : .rowName)
                 .foregroundStyle(sameSize ? Theme.Colors.textTertiary : changedColor)
-                .frame(width: 70, alignment: .trailing)
+                // Wide enough for "≈888.8 MB", so the columns stay aligned.
+                .frame(minWidth: 80, alignment: .trailing)
         }
+        .lineLimit(1)
+        // A long file name gives way, never the sizes.
+        .fixedSize()
     }
 }
 
@@ -521,6 +541,20 @@ private struct OptionalPopover: ViewModifier {
     }
 }
 
+/// What VoiceOver says and can do on a row's name, beyond the name and description. Whoever
+/// sets `value` hides the trailing texts it repeats.
+struct RowSpeech {
+    struct Action {
+        let title: String
+        let run: () -> Void
+    }
+
+    var value = ""
+    /// What pressing the row does; nil when pressing does nothing.
+    var open: (() -> Void)?
+    var actions: [Action] = []
+}
+
 struct QueueRow<Trailing: View>: View {
     enum Emphasis {
         case none
@@ -544,6 +578,9 @@ struct QueueRow<Trailing: View>: View {
     var metaAccent: (text: String, colour: Color)? = nil
     var fileURL: URL? = nil
     var emphasis: Emphasis = .none
+    /// Lines the meta may take before it is cut; a file name gets one, cut in the middle.
+    var metaLineLimit = 2
+    var speech = RowSpeech()
 
     var onOpen: (() -> Void)? = nil
     var onGear: (() -> Void)? = nil
@@ -573,6 +610,7 @@ struct QueueRow<Trailing: View>: View {
     @State private var isHovering = false
     @State private var isHoveringGear = false
     @State private var isHoveringRemove = false
+    @State private var isOnScreen = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -592,6 +630,7 @@ struct QueueRow<Trailing: View>: View {
                     // traversal — an invisible control that can still take focus draws a ring
                     // over nothing (DESIGN.md §6).
                     .disabled(!gearIsShown)
+                    .transition(.identity)
                     .modifier(OptionalPopover(isPresented: gearPopoverPresented, content: gearPopoverContent))
             }
             if let versionsCapsuleTitle {
@@ -606,25 +645,31 @@ struct QueueRow<Trailing: View>: View {
                 .buttonStyle(MotionButtonStyle())
                 .clearsClickFocus()
                 .pointingHandCursor()
-                .accessibilityLabel("Choose a version, \(versionsCapsuleTitle)")
+                // The count is already in the row's spoken value; Voice Control still takes it.
+                .accessibilityLabel("Choose a version")
+                .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
                 .modifier(OptionalPopover(isPresented: versionsPopoverPresented, content: versionsPopoverContent))
+                // Fades in with the result, but never out beside the spinner that replaces it.
+                .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
-            trailing()
+            trailing().environment(\.statusCheckPops, isOnScreen)
             // Always drawn, never hover-revealed: it sits at the row's trailing END, so revealing
             // it on hover pushed the whole size column left and let it snap back on exit
             // (DESIGN.md §9 03). It rests quiet and animates under the pointer instead.
             if onRemove != nil {
-                removeButton
+                // Gone at once: the new trailing content moves into its place.
+                removeButton.transition(.identity)
             }
         }
         .padding(.vertical, 12)
         .padding(.horizontal, 12)
-        .background(backgroundColor, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
-        .overlay {
+        // Behind the content, so the sweep never washes out the name or thumbnail.
+        .background {
             if isActive, !reduceMotion {
                 QueueRowShimmer()
             }
         }
+        .background(backgroundColor, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
                 .strokeBorder(Theme.Colors.accent, lineWidth: isFocused ? 2 : 0)
@@ -633,6 +678,8 @@ struct QueueRow<Trailing: View>: View {
         .focusable(onOpen != nil)
         .focused($isFocused)
         .continuousHover($isHovering)
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false }
         // The hover fill fades in (handoff `transition:background .15s`); the gear it also
         // reveals rides the same change, so both are keyed off one animation.
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
@@ -656,8 +703,28 @@ struct QueueRow<Trailing: View>: View {
                 Button("Remove", role: .destructive, action: onRemove)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel)
+        // Contained, never combined: combining makes the first button among the children the
+        // row's press, which could remove or skip the file.
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name)
+    }
+
+    @ViewBuilder
+    private var spokenRow: some View {
+        Group {
+            if let open = speech.open {
+                Button(accessibilityLabel, action: open)
+            } else {
+                Color.clear.accessibilityElement().accessibilityLabel(accessibilityLabel)
+            }
+        }
+        .accessibilityInputLabels([name])
+        .accessibilityValue(speech.value)
+        .accessibilityActions {
+            ForEach(speech.actions, id: \.title) { action in
+                Button(action.title, action: action.run)
+            }
+        }
     }
 
     /// The thumbnail + name + meta stack — and, when the row is openable, the ONLY part of the row
@@ -667,20 +734,28 @@ struct QueueRow<Trailing: View>: View {
     private var leading: some View {
         HStack(spacing: 13) {
             PDFThumbnail(url: fileURL).accessibilityHidden(true)
-                .modifier(RowOpenModifier(onOpen: onOpen))
+                .modifier(RowOpenModifier(onOpen: onOpen, help: "Open this PDF"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).themeFont(.rowName).foregroundStyle(Theme.Colors.text)
                     .lineLimit(1).truncationMode(.middle)
-                    .modifier(RowOpenModifier(onOpen: onOpen))
+                    .modifier(RowOpenModifier(onOpen: onOpen, help: name))
+                    .help(name)
                 HStack(spacing: 4) {
                     Text(meta).themeFont(.meta).foregroundStyle(metaTextColor)
+                        .lineLimit(metaLineLimit).truncationMode(metaLineLimit == 1 ? .middle : .tail)
+                        .help(meta)
                     if let metaAccent {
-                        Text(metaAccent.text).themeFont(.meta).foregroundStyle(metaAccent.colour).lineLimit(1)
+                        Text(metaAccent.text).themeFont(.meta).foregroundStyle(metaAccent.colour)
+                            .lineLimit(2)
+                            .help(metaAccent.text)
+                            // Changes with the line around it, never fading on its own.
+                            .transition(.identity)
                     }
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .accessibilityRepresentation { spokenRow }
     }
 
     /// Marked, hovered or focused — and it stays shown while its own popover is open even after
@@ -758,14 +833,10 @@ struct QueueRow<Trailing: View>: View {
         isActive ? Theme.Colors.accent : Theme.Colors.textTertiary
     }
 
+    /// Names the file although the group does too: VoiceOver's lists show this element on its own.
     private var accessibilityLabel: String {
         var label = "\(name), \(meta)"
         if let metaAccent { label += ", \(metaAccent.text)" }
-        switch emphasis {
-        case .problemDanger, .problemWarn: label += ", needs attention"
-        case .degraded: label += ", needs attention"
-        case .none, .active: break
-        }
         return label
     }
 }
@@ -778,16 +849,19 @@ struct QueueRow<Trailing: View>: View {
 /// shimmer would otherwise never start. Reduce Motion is gated by the caller, which only
 /// instantiates this view when motion is allowed.
 private struct QueueRowShimmer: View {
-    @State private var shimmerX: CGFloat = -0.3
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var shimmerX: CGFloat = -0.4
 
     var body: some View {
+        // White shows far less on the pale light-mode tint than on dark, hence the two strengths.
+        let peak = Color.white.opacity(colorScheme == .dark ? 0.07 : 0.6)
         GeometryReader { geo in
             Rectangle()
                 .fill(LinearGradient(
-                    colors: [.clear, Color.white.opacity(0.5), .clear],
+                    colors: [.clear, peak.opacity(0.3), peak, peak.opacity(0.3), .clear],
                     startPoint: .leading, endPoint: .trailing
                 ))
-                .frame(width: geo.size.width * 0.32)
+                .frame(width: geo.size.width * 0.4)
                 .offset(x: shimmerX * geo.size.width)
         }
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
@@ -1087,7 +1161,7 @@ struct SegmentedRow: View {
             ForEach(options.indices, id: \.self) { index in
                 let isSelected = index == selection
                 Button {
-                    withAnimation(Theme.Motion.standardCurve(reduceMotion: reduceMotion)) { selection = index }
+                    selection = index
                 } label: {
                     Text(options[index])
                         .themeFont(.bodyStrong)
@@ -1116,6 +1190,9 @@ struct SegmentedRow: View {
         .padding(2)
         .background(Theme.Colors.fill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .pointingHandCursor()
+        // Scoped here, not `withAnimation` on the write: figures elsewhere that follow the choice
+        // must change at once, not cross-fade into each other.
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: selection)
     }
 }
 
@@ -1254,6 +1331,9 @@ struct RadioRow: View {
                         .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
                 }
             }
+            // Where the slot comes and goes the labels must jump with it: sliding, the tick
+            // crosses their first letters.
+            .transaction { if !showsUnselectedIndicator { $0.animation = nil } }
             .padding(.vertical, 9)
             .padding(.horizontal, 10)
             // Inside the label so the press scale carries the row (see `MotionButtonStyle`);
@@ -1337,7 +1417,8 @@ struct CheckRow: View {
 
     var body: some View {
         Button {
-            withAnimation(Theme.Motion.standardCurve(reduceMotion: reduceMotion)) { isChecked.toggle() }
+            // Outside any animation, or everything that depends on the choice smears as it changes.
+            isChecked.toggle()
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: isChecked ? "checkmark.square.fill" : "square")
@@ -1347,6 +1428,7 @@ struct CheckRow: View {
                     // A tick that lands slightly over-size and settles reads as a press being
                     // answered; the empty box sits a hair under, so ticking grows into place.
                     .scaleEffect(isChecked ? 1 : 0.92)
+                    .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isChecked)
                 // Truncates rather than wraps, like `PopoverFileHeader`'s own filename: this row
                 // sits in a fixed-width popover, so a long name would otherwise push the list
                 // taller line by line.
@@ -1403,10 +1485,8 @@ struct PopoverChrome<Content: View>: View {
             .padding(7)
             .frame(width: width)
             .background(Theme.Colors.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                    .strokeBorder(Theme.Colors.stroke, lineWidth: 0.5)
-            )
+            // Grouped first, or the shadow falls on every text and control inside the card.
+            .compositingGroup()
             .shadow(color: .black.opacity(0.24), radius: 23, x: 0, y: 16)
             .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.95)
             .opacity(hasAppeared || reduceMotion ? 1 : 0)
@@ -1461,8 +1541,9 @@ private struct NonVibrantWindowAppearance: NSViewRepresentable {
     .background(Theme.Colors.background)
 }
 
-/// Shared sheet container — dim overlay, centred card, corner radius, shadow, and the fade +
-/// rise + scale entrance (Reduce Motion: appears instantly).
+/// Shared sheet container — centred card, corner radius, shadow, and the fade + rise + scale
+/// entrance (Reduce Motion: appears instantly). The dim behind it belongs to the presenter, so
+/// one dim can stay while one card replaces another.
 struct SheetChrome<Content: View>: View {
     var width: CGFloat
     var topOffset: CGFloat = 52
@@ -1473,8 +1554,6 @@ struct SheetChrome<Content: View>: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color.black.opacity(hasAppeared || reduceMotion ? 0.22 : 0)
-                .ignoresSafeArea()
             content()
                 .frame(width: width)
                 .background(Theme.Colors.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
@@ -1482,12 +1561,15 @@ struct SheetChrome<Content: View>: View {
                     RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
                         .strokeBorder(Theme.Colors.stroke, lineWidth: 0.5)
                 )
+                // Grouped first, or the shadow falls on every text and control inside the card.
+                .compositingGroup()
                 .shadow(color: .black.opacity(0.34), radius: 30, x: 0, y: 26)
                 .padding(.top, topOffset)
                 .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.965)
                 .opacity(hasAppeared || reduceMotion ? 1 : 0)
                 .offset(y: hasAppeared || reduceMotion ? 0 : 14)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             guard !reduceMotion else { hasAppeared = true; return }
             withAnimation(.easeOut(duration: Theme.Motion.sheet)) { hasAppeared = true }
@@ -1681,10 +1763,11 @@ struct UpdateBannerChrome<Content: View>: View {
 /// Backs `QueueRow`'s click-to-open.
 private struct RowOpenModifier: ViewModifier {
     let onOpen: (() -> Void)?
+    let help: String
 
     func body(content: Content) -> some View {
         if let onOpen {
-            content.onTapGesture(perform: onOpen).pointingHandCursor().help("Open this PDF")
+            content.onTapGesture(perform: onOpen).pointingHandCursor().help(help)
         } else {
             content
         }

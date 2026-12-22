@@ -287,6 +287,7 @@ struct PDFThumbnail: View {
     var plain: Bool = false
 
     @State private var preview: NSImage?
+    @State private var loadedURL: URL?
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
     /// A fifth of the card. Deep enough to hold the label comfortably, shallow enough that the
@@ -344,6 +345,8 @@ struct PDFThumbnail: View {
     }
 
     private func loadPreview() async {
+        // The task runs again when a lazy row scrolls back: what it already drew stays.
+        if preview != nil, loadedURL == url { return }
         preview = nil
         guard let url else { return }
         let pixels = CGSize(width: width * 3, height: height * 3)   // 3x, so it stays crisp on Retina
@@ -364,6 +367,7 @@ struct PDFThumbnail: View {
         }
         guard !Task.isCancelled else { return }
         preview = rendered
+        if rendered != nil { loadedURL = url }
     }
 }
 
