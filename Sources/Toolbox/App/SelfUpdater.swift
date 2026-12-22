@@ -467,6 +467,20 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private nonisolated static func withCheckedPayload<T>(
         of dmg: URL, expectedVersion: String, systemVersion: String, _ body: (URL) throws -> T
     ) throws -> T {
+        do {
+            return try mountedPayload(of: dmg, expectedVersion: expectedVersion,
+                                      systemVersion: systemVersion, body)
+        } catch is SystemTool.TimedOut {
+            throw InstallFailure.failed(
+                message: "Your Mac took too long over the update, so Toolbox stopped. "
+                    + "The version you have is unchanged. Try again.",
+                canRetry: true)
+        }
+    }
+
+    private nonisolated static func mountedPayload<T>(
+        of dmg: URL, expectedVersion: String, systemVersion: String, _ body: (URL) throws -> T
+    ) throws -> T {
         let mount = try mountDMG(dmg)
         // Best-effort, as install.sh: a busy volume must never fail a completed install.
         defer { detach(mount) }
@@ -525,6 +539,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 try ditto(payload, to: staged)
             } catch {
                 try? FileManager.default.removeItem(at: staged)
+                if error is SystemTool.TimedOut { throw error }
                 throw InstallFailure.failed(
                     message: "Toolbox couldn't copy the new version into place. "
                         + "Check there is free disk space, then try again.",
@@ -536,6 +551,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 try clearQuarantine(staged)
             } catch {
                 try? FileManager.default.removeItem(at: staged)
+                if error is SystemTool.TimedOut { throw error }
                 throw InstallFailure.failed(
                     message: "Toolbox couldn't clear the download's quarantine flag, so it stopped "
                         + "before changing anything. Try again, or download it from the release page.",
@@ -543,7 +559,14 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             }
 
             // After the last change to the staged copy, so what is checked is what gets installed.
-            guard isSignatureIntact(staged) else {
+            let isIntact: Bool
+            do {
+                isIntact = try isSignatureIntact(staged)
+            } catch {
+                try? FileManager.default.removeItem(at: staged)
+                throw error
+            }
+            guard isIntact else {
                 try? FileManager.default.removeItem(at: staged)
                 throw InstallFailure.failed(
                     message: "Toolbox couldn't check the new version, so the version you have is unchanged. "
@@ -624,15 +647,14 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     /// copy (i.e. it isn't notarised). Throws when the strip itself fails.
     nonisolated static func clearQuarantineIfNeeded(_ bundle: URL) throws {
         struct QuarantineStripFailed: Error {}
-        let accepted = (try? SystemTool.run("/usr/sbin/spctl", ["-a", "-t", "exec", bundle.path]).status) == 0
+        let accepted = try SystemTool.run("/usr/sbin/spctl", ["-a", "-t", "exec", bundle.path]).status == 0
         guard !accepted else { return }
-        guard let result = try? SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle.path]),
-              result.status == 0 else { throw QuarantineStripFailed() }
+        let result = try SystemTool.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle.path])
+        guard result.status == 0 else { throw QuarantineStripFailed() }
     }
 
-    private nonisolated static func isSignatureIntact(_ bundle: URL) -> Bool {
-        let result = try? SystemTool.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path])
-        return result?.status == 0
+    private nonisolated static func isSignatureIntact(_ bundle: URL) throws -> Bool {
+        try SystemTool.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path]).status == 0
     }
 
     /// Launch a detached helper that waits for this process to exit and then opens the new
@@ -661,8 +683,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private nonisolated static func mountDMG(_ dmg: URL) throws -> URL {
         // The mount point is PARSED, never assumed: a busy /Volumes/Toolbox silently becomes
         // "/Volumes/Toolbox 1" (install.sh's own lesson).
-        guard let result = try? SystemTool.run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-plist"]),
-              result.status == 0,
+        let result = try SystemTool.run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-plist"])
+        guard result.status == 0,
               let plist = try? PropertyListSerialization.propertyList(
                 from: result.stdout, options: [], format: nil) as? [String: Any],
               let entities = plist["system-entities"] as? [[String: Any]],
@@ -768,13 +790,35 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 /// Every tool path is an absolute literal supplied by the caller; arguments are always passed as
 /// an array, never interpolated into a shell string (see `SelfUpdater.relaunchArguments`).
 internal enum SystemTool {
+    struct TimedOut: Error {}
+
+    /// Generous for a slow disk: only a tool that is stuck takes this long.
+    static let timeLimit: TimeInterval = 300
+
     /// Runs `tool`, waits for it to exit, and captures its stdout. stderr is discarded, never
-    /// left as an undrained pipe — a full stderr buffer would stall the tool forever.
-    static func run(_ tool: String, _ arguments: [String]) throws -> (status: Int32, stdout: Data) {
-        let (process, stdout) = try launch(tool, arguments, captureOutput: true)
-        let data = stdout!.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, data)
+    /// left as an undrained pipe — a full stderr buffer would stall the tool forever. A tool
+    /// still running after `timeLimit` seconds is ended and `TimedOut` thrown.
+    static func run(_ tool: String, _ arguments: [String],
+                    timeLimit: TimeInterval = SystemTool.timeLimit) throws -> (status: Int32, stdout: Data) {
+        final class Output: @unchecked Sendable { var data = Data() }
+        let exited = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
+        let output = Output()
+        let (process, stdout) = try launch(tool, arguments, captureOutput: true) { exited.signal() }
+        // Read aside: a stuck tool never closes its end, and must not hold this thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+            output.data = stdout!.fileHandleForReading.readDataToEndOfFile()
+            drained.signal()
+        }
+        let deadline = DispatchTime.now() + timeLimit
+        guard exited.wait(timeout: deadline) == .success, drained.wait(timeout: deadline) == .success else {
+            process.terminate()
+            if process.isRunning, exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            throw TimedOut()
+        }
+        return (process.terminationStatus, output.data)
     }
 
     /// Launches `tool` and returns immediately, without waiting for it to exit. Used only for
@@ -784,11 +828,13 @@ internal enum SystemTool {
         _ = try launch(tool, arguments, captureOutput: false)
     }
 
-    private static func launch(_ tool: String, _ arguments: [String], captureOutput: Bool) throws
+    private static func launch(_ tool: String, _ arguments: [String], captureOutput: Bool,
+                               onExit: (@Sendable () -> Void)? = nil) throws
         -> (process: Process, stdout: Pipe?) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
+        if let onExit { process.terminationHandler = { _ in onExit() } }
         var stdout: Pipe?
         if captureOutput {
             let pipe = Pipe()

@@ -877,6 +877,33 @@ final class SelfUpdaterTests: XCTestCase {
                        "the staged copy is cleaned up")
     }
 
+    // MARK: - Tool time limit
+
+    func testAToolPastItsTimeLimitIsEnded() {
+        let started = Date()
+        XCTAssertThrowsError(try SystemTool.run("/bin/sleep", ["30"], timeLimit: 0.2)) { error in
+            XCTAssertTrue(error is SystemTool.TimedOut, "\(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testAToolThatTakesTooLongFailsTheUpdateAndLeavesTheOldApp() throws {
+        let bundle = try makeInstalledApp()
+
+        XCTAssertThrowsError(try SelfUpdater.install(
+            dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
+            allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
+            clearQuarantine: { _ in throw SystemTool.TimedOut() })) { error in
+            guard case SelfUpdater.InstallFailure.failed(let message, _) = error else {
+                return XCTFail("expected an install failure, got \(error)")
+            }
+            XCTAssertTrue(message.contains("too long"), message)
+        }
+
+        XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
+        XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
+    }
+
     // MARK: - Signature check
 
     func testAStagedCopyChangedAfterSigningIsNotInstalled() throws {
