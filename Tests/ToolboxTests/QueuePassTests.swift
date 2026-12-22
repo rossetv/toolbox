@@ -1166,7 +1166,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(note.contains(shipped.url.lastPathComponent), note)
     }
 
-    func testANotSearchableNoteOutlivesTheSilentSwitchOnlyWhileItIsTrue() async throws {
+    func testWhyTheTextIsMissingOutlivesTheSilentSwitchOnlyWhileItIsTrue() async throws {
         let ocr = StubOCREngine(document: added)
         let (env, id) = try await rebuiltWithoutAsking(ocr)
         let model = env.model
@@ -1174,7 +1174,11 @@ final class QueuePassTests: XCTestCase {
         ocr.appendShouldThrow = true
         model.preset = .smallestSize
         try await runAndSettle(model)
-        XCTAssertEqual(model.recompressErrors[id]?.hasPrefix("Not searchable"), true)
+        func meta() throws -> String {
+            QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        }
+        XCTAssertTrue(try meta().contains("couldn't add the text"), try meta())
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
 
         // Now only the version that is switched away from fails to take the text.
         ocr.appendShouldThrow = false
@@ -1183,6 +1187,8 @@ final class QueuePassTests: XCTestCase {
         try await runAndSettle(model)
         XCTAssertEqual(model.versions(for: try job(model, id))?.searchableByCard[.shipped], true)
         XCTAssertNil(model.recompressErrors[id])
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+        XCTAssertFalse(try meta().contains("couldn't"), try meta())
     }
 
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
@@ -1380,8 +1386,13 @@ final class QueuePassTests: XCTestCase {
                        "the sibling variant's append succeeded — the failure is that file's alone")
         XCTAssertEqual(row.shipped?.bytes, TestSupport.fileSize(try XCTUnwrap(row.shipped?.url)),
                        "a winner that carries no layer still records what it actually weighs")
-        XCTAssertEqual(model.recompressErrors[id],
-                       "Not searchable — Toolbox couldn't add the text to this PDF.")
+        XCTAssertEqual(outcome(model, id)?.ocr,
+                       .failed("Toolbox couldn't add the text to this PDF."))
+        // Changing the quality again drops the notes, not the reason.
+        model.preset = .balanced
+        XCTAssertEqual(outcome(model, id)?.ocr,
+                       .failed("Toolbox couldn't add the text to this PDF."))
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
     }
 
     /// The untouched original is NEVER appended to (spec §6.4), and that binds the re-run path

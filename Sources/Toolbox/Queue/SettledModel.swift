@@ -72,7 +72,8 @@ extension QueueViewModel {
             if recompressErrors[job.id] != nil { return .note }
             let searchable = versions(for: job)?.searchableByCard[.shipped]
             if isUnread(job) { return .notRead }
-            if outcome.isDegraded && searchable != true { return .note }
+            // False means text was wanted and the file in use has none.
+            if searchable == false || (outcome.isDegraded && searchable != true) { return .note }
             guard deliveredURL(for: job) != nil else { return .same }
             // Asked to make it smaller and it came out bigger. Text alone always adds a little.
             let sizes = displayedSizes(for: job) ?? (outcome.originalBytes, outcome.finalBytes)

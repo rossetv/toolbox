@@ -739,7 +739,12 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(words(env, job).contains("couldn't add the text"), words(env, job))
+    }
+
+    private func words(_ env: HeavyEnv, _ job: ToolJob) -> String {
+        let now = env.model.jobs.first { $0.id == job.id } ?? job
+        return QueueRowsView.describe(job: now, model: env.model, state: .finished).meta
     }
 
     func testAFailedSwitchKeepsWhatWasAlreadySaid() async throws {
@@ -752,7 +757,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(words(env, job).contains("couldn't add the text"), words(env, job))
         XCTAssertTrue(note.contains("Switch failed"), note)
     }
 

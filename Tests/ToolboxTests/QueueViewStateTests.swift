@@ -1054,6 +1054,31 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(row.meta, "Original version, but not searchable")
         XCTAssertEqual(row.emphasis, .degraded)
         XCTAssertEqual(row.trailing, .status(text: QueueByteFormat.string(9_000), kind: .warn))
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .note, "no plain success")
+        XCTAssertTrue(env.model.settled.details.contains { $0.text == "1 has a note" })
+    }
+
+    /// The reading that failed happened while a lost version was being made again.
+    func testARebuiltVersionWhoseTextCouldNotBeReadSaysWhy() async throws {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: [PositionedText(text: "HELLO",
+                                          boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        env.model.ocrOn = true
+        let job = try await env.runToDone()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+        ocr.throwOnRecogniseCall = 2
+
+        await env.model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+
+        let now = try XCTUnwrap(env.model.jobs.first)
+        let row = QueueRowsView.describe(job: now, model: env.model, state: .finished)
+        XCTAssertTrue(row.meta.hasPrefix("Text couldn't be read."), row.meta)
+        XCTAssertEqual(env.model.standing(of: now), .note)
     }
 
     func testARowWhoseFileHasGoneSaysSo() {

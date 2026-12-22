@@ -2668,16 +2668,21 @@ final class QueueViewModel: ObservableObject {
         }
         if let report { rerunReports[plan.id] = report }
         if destination != current { noteMoved(plan.id, from: current, to: destination) }
-        // The queue's outcome is the first pass's, so a re-run reports its own reading here.
-        if case .failed(let reason) = outcome.ocr {
-            recompressErrors[plan.id] = [recompressErrors[plan.id], Self.notSearchablePrefix + reason]
-                .compactMap { $0 }.joined(separator: " ")
-        } else if outcome.ocr != nil, outcome.ocr != .cancelled,
-                  case .done(var first)? = queue.jobs.first(where: { $0.id == plan.id })?.state,
-                  first.ocr == .cancelled {
-            first.ocr = outcome.ocr
-            readOutcomes[plan.id] = first
-        }
+        noteReading(outcome.ocr, for: plan.id)
+    }
+
+    /// The queue's outcome is the first pass's, so what a later read found is kept here: it is why
+    /// a version without the text says so, after a switch too.
+    private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID) {
+        guard let reading, reading != .cancelled, var outcome = latestOutcome(for: id) else { return }
+        outcome.ocr = reading
+        readOutcomes[id] = outcome
+    }
+
+    private func latestOutcome(for id: ToolJob.ID) -> RowOutcome? {
+        if let read = readOutcomes[id] { return read }
+        guard case .done(let outcome)? = queue.jobs.first(where: { $0.id == id })?.state else { return nil }
+        return outcome
     }
 
     // MARK: per-file estimate
@@ -3311,8 +3316,6 @@ final class QueueViewModel: ObservableObject {
         if let now, now != parked.source { versionStore.setOriginalBytes(now.size, for: job.id) }
     }
 
-    private static let notSearchablePrefix = "Not searchable — "
-
     private func noteMoved(_ id: ToolJob.ID, from kept: URL, to new: URL) {
         let note = Self.keptNote(kept, new)
         movedNotes[id] = note
@@ -3320,26 +3323,17 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func noteKept(_ id: ToolJob.ID, _ message: String) {
-        var said = recompressErrors[id] ?? ""
-        let moved = movedNotes[id].flatMap { said.hasPrefix($0) ? $0 : nil }
-        if let earlier = keptVersionNotes[id] { said = said.replacingOccurrences(of: earlier, with: "") }
-        let unsearchable = said.range(of: Self.notSearchablePrefix).map {
-            said[$0.lowerBound...].trimmingCharacters(in: .whitespaces)
-        }
-        recompressErrors[id] = [moved, unsearchable, message].compactMap { $0 }.joined(separator: " ")
+        let moved = movedNotes[id].flatMap { recompressErrors[id]?.hasPrefix($0) == true ? $0 : nil }
+        recompressErrors[id] = [moved, message].compactMap { $0 }.joined(separator: " ")
         keptVersionNotes[id] = message
     }
 
     /// Call once a switch has landed and the row's versions say so. A retry that succeeds must not
-    /// leave the previous attempt's failure note, nor a file that reads be called not searchable.
+    /// leave the previous attempt's failure note.
     private func clearNotesSettledBySwitch(_ id: ToolJob.ID) {
         forgetRefusedRead(id)
         guard var note = recompressErrors[id] else { return }
         if let kept = keptVersionNotes[id] { note = note.replacingOccurrences(of: kept, with: "") }
-        let nowReads = versionStore.versions(for: id)?.searchableByCard[.shipped] == true
-        if nowReads, let settled = note.range(of: Self.notSearchablePrefix) {
-            note = String(note[..<settled.lowerBound])
-        }
         note = note.trimmingCharacters(in: .whitespaces)
         recompressErrors[id] = note.isEmpty ? nil : note
     }
@@ -3522,6 +3516,7 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSearchable(original, card: .originalReference, for: id)
         }
         clearNotesSettledBySwitch(id)
+        noteReading(outcome.ocr, for: id)
         rerunReports[id] = capturedReport
 
         // The switch, mapped onto what actually came back rather than onto what the row used to
