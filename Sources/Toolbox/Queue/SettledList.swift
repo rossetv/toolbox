@@ -9,7 +9,7 @@ import Foundation
 
 /// Where one row of the list stands, which decides its group and its words.
 enum RowStanding: Equatable {
-    case done, note, same, question, blocked, skipped, ready, notStarted, notRead, switching
+    case done, note, same, question, blocked, skipped, ready, notStarted, notRead, switching, notRedone
 }
 
 /// What the window says about the list while nothing is running: the headline and detail line,
@@ -38,7 +38,7 @@ struct SettledList: Equatable {
         var readQueued = false
     }
 
-    enum Kind: Equatable { case needsLook, ready, finished, notStarted, skipped }
+    enum Kind: Equatable { case needsLook, ready, finished, notRedone, notStarted, skipped }
 
     struct Group: Equatable {
         let kind: Kind
@@ -119,6 +119,8 @@ struct SettledList: Equatable {
         let files: [File]
         let ready: [File]
         let notStarted: [File]
+        /// Finished before, and still waiting for a redo that a stop kept from running.
+        let notRedone: [File]
         let finished: [File]
         let blocked: [File]
         let skipped: [File]
@@ -130,7 +132,8 @@ struct SettledList: Equatable {
         let stoppedBeforeAnything: Bool
 
         init(_ input: [File]) {
-            let finishedStandings: [RowStanding] = [.done, .note, .same, .question, .notRead, .switching]
+            let finishedStandings: [RowStanding] = [.done, .note, .same, .question, .notRead, .switching,
+                                                    .notRedone]
             let anyFinished = input.contains { finishedStandings.contains($0.standing) }
             stoppedBeforeAnything = !anyFinished && input.contains { $0.standing == .notStarted }
             var files = input
@@ -144,6 +147,7 @@ struct SettledList: Equatable {
             self.files = files
             ready = standing(.ready)
             notStarted = standing(.notStarted)
+            notRedone = standing(.notRedone)
             finished = files.filter { finishedStandings.contains($0.standing) }
             blocked = standing(.blocked)
             skipped = standing(.skipped)
@@ -176,15 +180,17 @@ struct SettledList: Equatable {
             isStrong: true)
 
         // The button counts these too, so the line has to say so.
-        let toRead = rows.notStarted.isEmpty || rows.notRead.isEmpty ? nil
+        let left = rows.notStarted.count + rows.notRedone.count
+        let toRead = left == 0 || rows.notRead.isEmpty ? nil
             : "\(rows.notRead.count) still to be read"
-        if !rows.notStarted.isEmpty {
-            let left = rows.notStarted.count
-            var untouched = left == 1 ? "the other file hasn't been touched"
-                : "the other \(left) haven't been touched"
-            if lighter == nil { untouched = "T" + untouched.dropFirst() }
+        if left > 0 {
+            var untouched = rows.notStarted.isEmpty ? nil
+                : rows.notStarted.count == 1 ? "the other file hasn't been touched"
+                : "the other \(rows.notStarted.count) haven't been touched"
+            if lighter == nil { untouched = untouched.map { "T" + $0.dropFirst() } }
             return (.stopped, "Stopped after \(total - left) of \(QueueByteFormat.count(total, "file"))",
-                    lines(lighter.map { "\($0) so far" }, untouched, toRead) + [look, question].compactMap { $0 })
+                    lines(lighter.map { "\($0) so far" }, untouched, notRedone(rows), toRead)
+                        + [look, question].compactMap { $0 })
         }
 
         let missed = rows.blocked.count + rows.skipped.count
@@ -251,8 +257,13 @@ struct SettledList: Equatable {
             : "\(rows.notRead.count) still to be read"
         let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil,
                            rows.stoppedBeforeAnything ? "Stopped. Nothing was changed." : nil,
-                           rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started", toRead)
+                           rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started",
+                           notRedone(rows), toRead)
         return (rows.stoppedBeforeAnything ? .stopped : .same, headline, line)
+    }
+
+    private static func notRedone(_ rows: Rows) -> String? {
+        rows.notRedone.isEmpty ? nil : "\(rows.notRedone.count) not redone"
     }
 
     private static func lines(_ texts: String?...) -> [Detail] {
@@ -318,6 +329,7 @@ struct SettledList: Equatable {
             (.needsLook, needsTitle, needs),
             (.ready, "\(rows.ready.count) ready to start", rows.ready),
             (.finished, "\(finished.count) finished", finished),
+            (.notRedone, "\(rows.notRedone.count) not redone", rows.notRedone),
             (.notStarted, "\(rows.notStarted.count) not started", rows.notStarted),
             (.skipped, "\(rows.skipped.count) skipped", rows.skipped),
         ].filter { !$0.2.isEmpty }

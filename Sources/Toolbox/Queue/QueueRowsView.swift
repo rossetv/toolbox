@@ -416,6 +416,7 @@ struct QueueRowsView: View {
             case .needsLook: return 0.1
             case .ready: return 0.2
             case .finished: return 0.3
+            case .notRedone: return 0.35
             case .notStarted: return 0.4
             case .skipped: return 0.5
             }
@@ -995,7 +996,9 @@ struct QueueRowsView: View {
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
         let forms = row?.shipped?.lacksFormFields == true
             ? "This copy’s form fields can’t be filled in any more." : nil
-        let isNote = words.isNote || note != nil || forms != nil
+        let notRedone = model.standing(of: job) == .notRedone
+            ? "Not redone at \(model.effectivePreset(for: job.id).title)." : nil
+        let isNote = words.isNote || note != nil || forms != nil || notRedone != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 
         let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
@@ -1010,8 +1013,8 @@ struct QueueRowsView: View {
         let retry = !model.canRetryRead(job.id) ? nil
             : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: [words.meta, moved, forms].compactMap { $0 }.joined(separator: "\n"),
-            metaLineLimit: moved == nil && forms == nil ? 3 : nil,
+            meta: [words.meta, notRedone, moved, forms].compactMap { $0 }.joined(separator: "\n"),
+            metaLineLimit: notRedone == nil && moved == nil && forms == nil ? 3 : nil,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },

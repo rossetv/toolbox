@@ -296,6 +296,8 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var isStopping = false
     /// Waiting rows a stopped run left behind.
     @Published private(set) var stoppedRows: Set<ToolJob.ID> = []
+    /// Finished rows whose redo a stop kept from running.
+    @Published private(set) var stoppedRedos: Set<ToolJob.ID> = []
     /// Rows asked to be read again, waiting for Start: nothing stopped them.
     @Published private(set) var queuedReads: Set<ToolJob.ID> = []
     private var lastRun: (seconds: Double, ids: Set<ToolJob.ID>)?
@@ -1803,6 +1805,7 @@ final class QueueViewModel: ObservableObject {
         }
         heldNames = reserved.subtracting(owned)
         let queuedIDs = runnableIDs
+        stoppedRedos.subtract(plans.map(\.id))
         let unread = unreadJobs.map(\.id)
         queuedReads.subtract(unread)
         runReadOnly = Set(unread)
@@ -1918,6 +1921,7 @@ final class QueueViewModel: ObservableObject {
                 stoppedRows.formUnion(queue.jobs.filter {
                     runQueuedIDs.contains($0.id) && isStillQueued($0) && !runSkipped.contains($0.id)
                 }.map(\.id))
+                stoppedRedos.formUnion(plans.map(\.id).filter { !runCompleted.contains($0) })
             }
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames = []
@@ -3161,6 +3165,7 @@ final class QueueViewModel: ObservableObject {
         inspections = inspections.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
+        stoppedRedos = stoppedRedos.filter { liveIDs.contains($0) }
         queuedReads = queuedReads.filter { liveIDs.contains($0) }
         // A removed row's figures still count towards its entry while another of its rows is listed.
         let liveEntries = Set(counted.filter { liveIDs.contains($0.key) }.map(\.value.entry))

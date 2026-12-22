@@ -488,14 +488,17 @@ A scan's question, or a change the person asked for that failed, turns a green c
 amber "!". The detail line is made of what applies: "{before} → {after}", "{n} made
 searchable", "{n} already small enough", "{n} has a note", "took {time}"; after a stop, "{saved}
 lighter so far", "the other {n} haven't been touched" and, where files are still to be
-read, "{n} still to be read" (the ready header with files not started says it too). A run stopped with only reading
+read, "{n} still to be read" (the ready header with files not started says it too). A stop that
+kept finished files from being redone at a new quality says "{n} not redone", on the ready header
+too, and does not count them in "Stopped after {n}". A run stopped with only reading
 left has the grey pause and "Stopped before the text of {n} files was read". Stopped with
 nothing finished is the ready header again, with "Stopped. Nothing
 was changed."
 
 **Groups**, in this order, named only when there are two or more, the name pinned while its
 rows scroll: "{n} need a look" (questions first; "Skip All" when two or more failed), "{n}
-ready to start", "{n} finished" (notes first), "{n} not started", "{n} skipped".
+ready to start", "{n} finished" (notes first), "{n} not redone", "{n} not started", "{n} skipped".
+A row not redone adds "Not redone at {quality}." with a note mark, while it still waits for that.
 
 **Rows.** "Compressed · 78% smaller", "Rebuilt and searchable", "Original version",
 "Already as small as it can be", "Already searchable", "Made searchable". A file whose
