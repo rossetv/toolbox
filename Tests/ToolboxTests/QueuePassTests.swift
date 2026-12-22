@@ -786,7 +786,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertNil(row.shipped, "no compress artefact, so no version pair to offer")
         XCTAssertEqual(row.searchableByCard[.shipped], true)
         let descriptor = QueueRowsView.describe(job: theJob, model: model, state: .finished)
-        XCTAssertEqual(descriptor.meta, "Already optimised · made searchable")
+        XCTAssertEqual(descriptor.meta, "Made searchable")
     }
 
     // MARK: selecting the Original reference row (design screen 07)
@@ -1045,7 +1045,7 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.pendingConsents, [third])
 
-        model.clearFinished()
+        model.clearList()
 
         XCTAssertTrue(model.pendingConsents.isEmpty, "⊗ Clear takes the row's consent with it")
     }
@@ -1166,7 +1166,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(note.contains(shipped.url.lastPathComponent), note)
     }
 
-    func testANotSearchableNoteOutlivesTheSilentSwitchOnlyWhileItIsTrue() async throws {
+    func testWhyTheTextIsMissingOutlivesTheSilentSwitchOnlyWhileItIsTrue() async throws {
         let ocr = StubOCREngine(document: added)
         let (env, id) = try await rebuiltWithoutAsking(ocr)
         let model = env.model
@@ -1174,7 +1174,12 @@ final class QueuePassTests: XCTestCase {
         ocr.appendShouldThrow = true
         model.preset = .smallestSize
         try await runAndSettle(model)
-        XCTAssertEqual(model.recompressErrors[id]?.hasPrefix("Not searchable"), true)
+        func meta() throws -> String {
+            QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        }
+        let why = try meta()
+        XCTAssertTrue(why.contains("couldn't add the text"), why)
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
 
         // Now only the version that is switched away from fails to take the text.
         ocr.appendShouldThrow = false
@@ -1183,6 +1188,57 @@ final class QueuePassTests: XCTestCase {
         try await runAndSettle(model)
         XCTAssertEqual(model.versions(for: try job(model, id))?.searchableByCard[.shipped], true)
         XCTAssertNil(model.recompressErrors[id])
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+        let after = try meta()
+        XCTAssertFalse(after.contains("couldn't"), after)
+    }
+
+    func testARedoWithoutTextForgetsTheEarlierReadFailure() async throws {
+        let ocr = StubOCREngine(document: added)
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        ocr.appendShouldThrow = true
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+
+        model.ocrOn = false
+        model.preset = .maximumQuality
+        try await runAndSettle(model)
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+        let meta = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertFalse(meta.contains("couldn't"), meta)
+    }
+
+    func testARedoWithoutTextForgetsThatTheFileWasTooFaintToRead() async throws {
+        let ocr = StubOCREngine(document: tooFaint)
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+
+        model.ocrOn = false
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+    }
+
+    func testASwitchThatRebuildsWithTextOffKeepsWhyTheTextIsMissing() async throws {
+        let ocr = StubOCREngine(document: added)
+        ocr.appendShouldThrow = true
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        model.ocrOn = false
+        let calls = env.stub.callCount
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: try job(model, id))?.runnerUp?.url))
+
+        await model.useVersion(.runnerUp, for: try job(model, id))
+        try await waitUntil(timeout: 15) { env.stub.callCount > calls && model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+        let meta = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(meta.contains("couldn't"), meta)
     }
 
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
@@ -1380,8 +1436,14 @@ final class QueuePassTests: XCTestCase {
                        "the sibling variant's append succeeded — the failure is that file's alone")
         XCTAssertEqual(row.shipped?.bytes, TestSupport.fileSize(try XCTUnwrap(row.shipped?.url)),
                        "a winner that carries no layer still records what it actually weighs")
-        XCTAssertEqual(model.recompressErrors[id],
-                       "Not searchable — Toolbox couldn't add the text to this PDF.")
+        XCTAssertEqual(outcome(model, id)?.ocr,
+                       .failed("Toolbox couldn't add the text to this PDF."))
+        // Changing the quality again drops the notes, not the reason.
+        model.preset = .balanced
+        await model.resolveConsent(id, keepRebuilt: true)
+        XCTAssertEqual(outcome(model, id)?.ocr,
+                       .failed("Toolbox couldn't add the text to this PDF."))
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
     }
 
     /// The untouched original is NEVER appended to (spec §6.4), and that binds the re-run path
@@ -1746,7 +1808,7 @@ final class QueuePassTests: XCTestCase {
         }
     }
 
-    func testACancelledResumeRecordsOnlyTheReadsThatStarted() async throws {
+    func testACancelledResumeRecordsOnlyTheFilesItCompressed() async throws {
         let ocr = ResumedReads(base: StubOCREngine(document: added))
         let env = try HeavyEnv(ocrEngine: ocr)
         let model = env.model
@@ -1767,10 +1829,8 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 20) { !model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.fileCount, 6)
-        XCTAssertEqual(recorded.successCount, 1)
-        XCTAssertTrue(recorded.failureNote?.contains("3 not started") == true,
-                      recorded.failureNote ?? "no note")
+        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
+        XCTAssertEqual(recorded.failureNote, "cancelled")
     }
 
     /// A file delivered but not read, its read cancelled.
@@ -1810,7 +1870,9 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 2)
+        // The file read again belongs to the entry that compressed it.
+        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
+        XCTAssertEqual(recorded.savedBytes, env.history.lifetimeSavedBytes - (env.history.batches.last?.savedBytes ?? 0))
         XCTAssertFalse(recorded.partial)
     }
 
@@ -1837,7 +1899,7 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 2)
+        XCTAssertEqual(recorded.successCount, 1)
         XCTAssertTrue(recorded.partial)
         XCTAssertFalse(recorded.problem)
     }
@@ -1867,7 +1929,7 @@ final class QueuePassTests: XCTestCase {
 
         let recorded = try XCTUnwrap(env.history.batches.first)
         XCTAssertEqual(recorded.successCount, 1)
-        XCTAssertEqual(recorded.failureNote, "cancelled, one not started")
+        XCTAssertEqual(recorded.failureNote, "cancelled, 3 not started")
     }
 
     func testASkippedFileDroppedAgainDuringARunIsProcessedByIt() async throws {

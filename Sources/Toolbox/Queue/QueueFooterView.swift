@@ -5,35 +5,38 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import AppKit
 import SwiftUI
 
-/// The window's bottom bar across every non-empty screen state: screen 03's estimate + Start,
-/// screen 05's saved-so-far + Cancel, screen 06's save location + Show in Finder/Change
-/// quality/Add More, screen 10's "files that failed…" + Add More (plus Start while the batch still
-/// has runnable work — `showsStart`).
+/// The window's bottom bar: while a run is on, what has been saved and Cancel; otherwise where
+/// things stand (the estimate, or where the new files are) and the next step.
 struct QueueFooterView: View {
     @ObservedObject var model: QueueViewModel
     let state: QueueScreenState
     let onStart: () -> Void
     let onCancel: () -> Void
-    let onShowInFinder: () -> Void
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var folderMenu = PopUpMenu.Anchor()
+    /// The last estimate that covered every file then ready.
+    @State private var held: Estimate?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.medium) {
-            // Both halves swap wholesale between states (estimate → saved-so-far → save
-            // location; Start → Cancel → the finished trio): the old one leaves, then the new one
-            // fades in. The animation is driven by `QueueView`'s, scoped to `screenState`.
-            leading.transition(.swapping(reduceMotion: reduceMotion))
-            Spacer(minLength: Theme.Spacing.small)
-            trailing.transition(.swapping(reduceMotion: reduceMotion))
+            leading.frame(maxWidth: .infinity, alignment: .leading)
+            // The buttons keep their words on one line; the text beside them gives way.
+            trailing.fixedSize()
         }
+        // Swapped in one frame, so old and new words never show through each other.
+        .id(state == .working)
+        .transition(.identity)
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.vertical, Theme.Spacing.medium)
         .background(Theme.Colors.surface)
+        .onChange(of: measured, initial: true) { _, new in
+            if let new { held = new }
+        }
     }
 
     @ViewBuilder
@@ -41,29 +44,29 @@ struct QueueFooterView: View {
         switch state {
         case .empty:
             EmptyView()
-        case .ready:
-            VStack(alignment: .leading, spacing: 1) {
-                Text(Self.readyHeadline(model: model)).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
-                Text(Self.readySubline(model: model)).themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
-            }
         case .working:
-            VStack(alignment: .leading, spacing: 1) {
-                Text(Self.workingHeadline(model: model)).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
-                // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
-                // so the handoff's "one core at a time" line would be false.
-                Text("Toolbox works several files at once on your Mac's fastest cores.")
-                    .themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
-            }
-        case .finished:
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Saved in \(Self.folderBreadcrumb(model: model))").themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(Self.folderBreadcrumb(model: model))
-                Text("Click any file to open it. Changed your mind? Pick a different quality.")
-                    .themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
-            }
-        case .problems:
-            Text("Files that failed were not touched at all.").themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+            // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
+            // so the handoff's "one core at a time" line would be false.
+            lines(Self.workingHeadline(model: model),
+                  "Toolbox works several files at once on your Mac's fastest cores.")
+        case .ready, .finished, .problems:
+            let words = Self.words(model: model)
+            let title = isEstimate
+                ? Self.estimateLine(Estimate(line: words.title, ids: readyIDs),
+                                    waiting: isMeasuring, held: held)
+                : words.title
+            lines(title, words.detail)
+        }
+    }
+
+    private func lines(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                .lineLimit(1).truncationMode(.middle)
+                .help(title)
+            Text(detail).themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                .lineLimit(2)
+                .help(detail)
         }
     }
 
@@ -72,74 +75,139 @@ struct QueueFooterView: View {
         switch state {
         case .empty:
             EmptyView()
-        case .ready:
-            PrimaryButton(title: Self.startTitle(model: model), isEnabled: model.canStart, action: onStart)
         case .working:
-            SecondaryButton(title: "Cancel", action: onCancel)
-        case .finished:
+            SecondaryButton(title: model.isStopping ? "Stopping\u{2026}" : "Cancel", action: onCancel)
+                .disabled(model.isStopping)
+        case .ready, .finished, .problems:
+            let list = model.settled
             HStack(spacing: Theme.Spacing.small) {
-                SecondaryButton(title: "Show in Finder", icon: Image(systemName: "folder"), action: onShowInFinder)
-                SecondaryButton(title: "Change quality", action: onChangeQuality)
-                PrimaryButton(title: "Add More", action: onAddMore)
-            }
-        case .problems:
-            HStack(spacing: Theme.Spacing.small) {
-                if Self.showsStart(state: state, canStart: model.canStart) {
-                    SecondaryButton(title: Self.startTitle(model: model), action: onStart)
+                if list.offersChangeQuality {
+                    SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
                 }
-                PrimaryButton(title: "Add More", action: onAddMore)
+                switch list.nextStep {
+                case .start(let title):
+                    if list.offersFinder { finderButton(list.folders, primary: false) }
+                    PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
+                case .showInFinder:
+                    finderButton(list.folders, primary: true)
+                case .addFiles:
+                    PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                case .rowHasIt:
+                    SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                }
             }
         }
     }
 
-    /// Whether this footer offers Start at all. Screen 03 always does (disabled when refused — the
-    /// button IS that screen's point). Screen 10 does too whenever the batch still has runnable
-    /// work: Add More on a batch carrying an unresolved failure keeps the screen on `.problems`
-    /// (`QueueView.screenState` — a clean pending row never launders a failure away), so without
-    /// this the added row would sit there with an estimate and no control on screen that calls
-    /// `compress()`. Spec §7's "the batch keeps going": problems never block the rest.
-    ///
-    /// Additive, never a re-styling: with nothing runnable this renders exactly DESIGN.md §10's
-    /// footer ("Files that failed were not touched at all." + `PrimaryButton` "Add More"). The
-    /// composite state — problems AND runnable rows — only exists because §7's Add More creates
-    /// it; the handoff has no depiction of it, so this is a recorded divergence (DESIGN.md §11,
-    /// "Problems footer... gains a secondary Start"; DECISIONS 2026-07-31), not a design-sanctioned
-    /// one — Start joins as the SecondaryButton so screen 10 keeps its one filled CTA.
-    ///
-    /// The one production call site (`trailing`'s `.problems` arm) always passes `state: .problems`
-    /// — screen 03's own Start button is unconditional in `trailing`'s `.ready` arm and never asks
-    /// this function. `default` covers every other state honestly (no Start) rather than an
-    /// exhaustive per-case claim nothing else consults.
-    static func showsStart(state: QueueScreenState, canStart: Bool) -> Bool {
-        switch state {
-        case .problems: return canStart
-        default: return false
+    @ViewBuilder
+    private func finderButton(_ folders: [SettledList.DeliveredFolder], primary: Bool) -> some View {
+        let several = folders.count > 1
+        let title = several ? "Show in Finder \u{25BE}" : "Show in Finder"
+        let action = { several ? chooseFolder(folders) : folders.first.map(Self.show) ?? () }
+        Group {
+            if primary {
+                PrimaryButton(title: title, action: action)
+            } else {
+                SecondaryButton(title: title, action: action)
+            }
         }
+        .background(folderMenu.marker)
+        .accessibilityLabel("Show in Finder")
+        .accessibilityHint(several ? "Opens a menu of folders" : "")
+    }
+
+    // MARK: Show in Finder
+
+    private func chooseFolder(_ folders: [SettledList.DeliveredFolder]) {
+        PopUpMenu.show(zip(Self.folderTitles(folders), folders).map { title, folder in
+            .action(title: title, run: { Self.show(folder) })
+        }, below: folderMenu)
+    }
+
+    /// Looked at only when asked for, so drawing never touches the disk.
+    private static func show(_ folder: SettledList.DeliveredFolder) {
+        let found = reveal(folder) { FileManager.default.fileExists(atPath: $0.path) }
+        if let open = found.open {
+            NSWorkspace.shared.open(open)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting(found.select)
+        }
+    }
+
+    /// The files still there to select, or the folder to open when none are.
+    static func reveal(_ folder: SettledList.DeliveredFolder,
+                       exists: (URL) -> Bool) -> (select: [URL], open: URL?) {
+        let present = folder.files.filter(exists)
+        return (present, present.isEmpty ? folder.url : nil)
+    }
+
+    /// Each folder by name and count, with its parent where two share a name.
+    static func folderTitles(_ folders: [SettledList.DeliveredFolder]) -> [String] {
+        let names = folders.map(\.url.lastPathComponent)
+        return zip(folders, names).map { folder, name in
+            let shared = names.filter { $0 == name }.count > 1
+            let parent = folder.url.deletingLastPathComponent().lastPathComponent
+            let shown = shared ? "\(parent) \u{203A} \(name)" : name
+            return "\(shown) (\(QueueByteFormat.count(folder.files.count, "file")))"
+        }
+    }
+
+    // MARK: what the left-hand side says
+
+    struct Estimate: Equatable {
+        let line: String
+        let ids: Set<ToolJob.ID>
+    }
+
+    static func words(model: QueueViewModel) -> (title: String, detail: String) {
+        words(model.settled, loadError: model.loadError, verbsOn: model.compressOn || model.ocrOn)
+    }
+
+    static func words(_ list: SettledList, loadError: String?,
+                      verbsOn: Bool) -> (title: String, detail: String) {
+        if loadError != nil {
+            return ("Part of Toolbox is missing",
+                    "It can't work on your files. Download Toolbox again.")
+        }
+        if !verbsOn, case .start = list.nextStep {
+            return (list.place, "Choose Compress or OCR to start.")
+        }
+        return (list.place, list.placeDetail)
+    }
+
+    /// Keeps the last saving on screen while files added since are still being measured, so the
+    /// figure does not fall back to a bare total and then return.
+    static func estimateLine(_ current: Estimate, waiting: Bool, held: Estimate?) -> String {
+        guard waiting, let held, held.line.contains("\u{2192}"), held.ids.isSubset(of: current.ids)
+        else { return current.line }
+        return held.line
+    }
+
+    private var isEstimate: Bool {
+        model.loadError == nil && model.settled.groups.contains { $0.kind == .ready }
+    }
+
+    private var readyIDs: Set<ToolJob.ID> {
+        Set(model.settled.groups.filter { $0.kind == .ready || $0.kind == .notStarted }.flatMap(\.ids))
+    }
+
+    private var isMeasuring: Bool { Self.isMeasuring(readyIDs, model: model) }
+
+    /// Whether an estimate is still being worked out: a finished analysis may have none to give.
+    static func isMeasuring(_ ids: Set<ToolJob.ID>, model: QueueViewModel) -> Bool {
+        model.jobs.contains {
+            ids.contains($0.id) && $0.estimate == nil && model.effectiveVerbs(for: $0.id).compress
+                && model.analysis(for: $0)?.isFinal != true
+        }
+    }
+
+    /// The estimate worth remembering: one that covers every ready file.
+    private var measured: Estimate? {
+        guard state != .working, isEstimate, !isMeasuring else { return nil }
+        return Estimate(line: model.settled.place, ids: readyIDs)
     }
 
     // MARK: pure, testable copy
-
-    /// "48.2 MB → about 12.6 MB" from every still-pending row's own input size and estimate — a
-    /// row already `.done`/`.failed` (Add More on a finished batch, spec §7) contributed nothing
-    /// last run and won't run again from this Start, so it is excluded from both the sum and the
-    /// denominator here, not just the sum: counting it in `before`/`predicted` while measuring
-    /// completeness against `model.jobs.count` would silently fall through to the honest-but-vague
-    /// "total" form on every mixed done+pending screen.
-    static func readyHeadline(model: QueueViewModel) -> String {
-        let pending = model.pendingJobs
-        var before = 0, predicted = 0, counted = 0
-        for job in pending {
-            guard let size = QueueByteFormat.size(of: job) else { continue }
-            before += size
-            if let estimate = job.estimate {
-                predicted += estimate.predictedBytes
-                counted += 1
-            }
-        }
-        guard before > 0 else { return "Ready to start" }
-        guard counted == pending.count else { return "\(QueueByteFormat.string(before)) total" }
-        return "\(QueueByteFormat.string(before)) \u{2192} about \(QueueByteFormat.string(predicted))"
-    }
 
     /// Screen 03's subline: the divergence note (DESIGN.md §9 04c) whenever any row has its
     /// own per-file settings, else the plain originals-are-safe reassurance. Only the singular
@@ -188,21 +256,10 @@ struct QueueFooterView: View {
         guard searchable > 0 else { return "Working…" }
         return "\(QueueByteFormat.count(searchable, "file")) made searchable so far"
     }
-
-    /// The last two path components ("Documents › Contracts") of the save destination, or the
-    /// first queued row's own folder when nothing was overridden — mirrors `HistoryStore`'s own
-    /// nil-folder resolution (a batch with no destination delivers each file beside itself).
-    static func folderBreadcrumb(model: QueueViewModel) -> String {
-        let folder = model.outputFolder ?? model.jobs.first?.url.deletingLastPathComponent()
-        guard let folder else { return "its original folder" }
-        let components = folder.pathComponents.filter { $0 != "/" }
-        let tail = components.suffix(2)
-        return tail.isEmpty ? folder.lastPathComponent : tail.joined(separator: " \u{203A} ")
-    }
 }
 
 #Preview("Footer – Ready") {
     QueueFooterView(model: QueueViewModel(), state: .ready,
-                    onStart: {}, onCancel: {}, onShowInFinder: {}, onChangeQuality: {}, onAddMore: {})
+                    onStart: {}, onCancel: {}, onChangeQuality: {}, onAddMore: {})
         .frame(width: 900)
 }

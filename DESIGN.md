@@ -116,7 +116,7 @@ call sites are unchanged.
 
 - **`PrimaryButton`** — the filled accent CTA: white 14/semibold label, flat `accent`
   fill (no gradient, no glow — §7), `control` (8) radius. "Choose Files…", "Start",
-  "Update", "Add More". A `compact` variant (13/semibold, 6×16 padding) exists for the
+  "Update", "Add Files…". A `compact` variant (13/semibold, 6×16 padding) exists for the
   update banner only — a full-size CTA overpowers a slim strip of 13pt text.
 - **`LinkButton`** — a borderless `link`-blue text action: "+ Add", "Clear", "Change…",
   "Reset override", "See what changed". See §11 for its recorded size divergence.
@@ -135,15 +135,11 @@ All defined in `Sources/Toolbox/DesignSystem/QueueComponents.swift`.
   toggles the verb on/off, the suffix/chevron (present only once the verb is on and has
   options) opens that verb's options popover — two separate VoiceOver actions, never one
   ambiguous control.
-- **`StatusIndicator`** — the queue row's one trailing status glyph. `finished` (filled
-  check, pops in), `active(fraction)` (accent arc trimmed to `fraction`, starting at
-  twelve o'clock — it does not spin, §11), `queued` (breathing dashed
-  ring), `unchanged` (outline check, `textTertiary` — a fully successful no-op row),
-  `warn` (the *same* outline-check shape as `unchanged`, only re-tinted `warn` — this is
-  deliberately **not** the filled warn-disc a batch-summary header draws for "this batch
-  needs attention"; that is a different glyph entirely, drawn by the screen itself, not
-  this component). `size` is overridable so a screen's big finished/warn header (06, 10)
-  reuses the same glyph at 30pt instead of a second component.
+- **`StatusIndicator`** — the queue row's one trailing mark: `finished` (green disc with a
+  check, pops in), `warn` (amber disc with "!" — done, with something to say; never a
+  tick), `unchanged` (grey disc with "−" — nothing needed doing), `problem` (red triangle —
+  could not be done), `active(fraction)` (accent arc trimmed to `fraction`, starting at
+  twelve o'clock — it does not spin, §11) and `queued` (breathing dashed ring).
 - **`CapsuleProgressBar`** — the Working screen's batch-wide bar: gradient `accent`
   fill, a glowing leading cap, a periodic light sweep. Sweep and cap gate on Reduce
   Motion; the fill-width animation itself does not, since it communicates real progress.
@@ -156,18 +152,17 @@ All defined in `Sources/Toolbox/DesignSystem/QueueComponents.swift`.
 - **`QueueRowSizeColumn`** — the shared 70pt right-aligned current→target size column
   (Ready and Change-quality rows), so both screens compose the same column rather than
   each re-deriving the width.
-- **`QueueRow`** — the one row shape spanning Ready, Working, Finished, Versions and
-  Problems. Fixed mechanics: hover/keyboard focus (2px accent ring — §6), the leading
-  thumbnail + name + meta, a hover- and focus-revealed gear whose slot is reserved
-  whenever the row is configurable, so revealing it never moves the trailing column
-  (it stays visible in `accent` while the row carries per-file settings), an always-drawn
-  26pt circular × at the row's trailing end that takes the file back out of the queue
-  (`textTertiary` at rest, growing to a tinted `danger` disc on hover; absent on rows that
-  cannot be removed), the versions capsule, problem-row tinting (`emphasis`: none /
-  degraded / problemDanger / problemWarn), and a context menu
-  mirroring every hover-only affordance for the non-hover/keyboard path. Only the leading
-  thumbnail + name open the file — never the meta line, and never the row's full width. Trailing content is
-  composed per screen.
+- **`QueueRow`** — the one row shape in every queue state. Keyboard focus is a 2px accent
+  ring (§6); thumbnail, name and meta lead, and only the thumbnail and name open the file,
+  never the meta line or the row's full width. A waiting file has a hover-revealed gear in a
+  reserved slot (it stays, in `accent`, while the file has its own settings) and an
+  always-drawn × (26pt, `textTertiary`, a `danger` disc on hover). A file that has run has
+  "Open" and "…" on hover or focus instead. A file with a way out ("Locate…", "Try
+  Again", "Choose…", "Skip", "Undo") shows it all the time. Return opens, Space shows the
+  menu, Delete takes the row off the list, and a right-click gives the same menu. A note
+  about what happened gets up to three lines of its own under the meta, the whole text on
+  hover: neutral when it only says where the new file went, `danger` when something failed.
+  In a very wide window the buttons stay beside the words.
 - **`BatchCard`** — a recent-batch summary tile: the empty-state history strip
   (`trailingLink`, e.g. "Open folder") and the Recent-batches sheet's rows
   (`trailingValue`, a plain savings figure) — the two trailing shapes are mutually
@@ -206,8 +201,8 @@ All defined in `Sources/Toolbox/DesignSystem/QueueComponents.swift`.
 
 Recorded so a reader sees "no component" rather than "component missing": the `⋯` menu
 and the "Saving beside the originals ⌄" control are native SwiftUI `Menu`s; the
-Finished/Problems screens' large headers are composed directly from `StatusIndicator` +
-`Theme` text, not a shared component; the scan-choice screen's "without asking" toggle is
+finished header's mark and title are composed in `QueueHeaderView` itself, not a shared
+component; the scan-choice screen's "without asking" toggle is
 a native `Toggle` + label; the About sheet's content (icon, version, links) is composed
 by the app layer, not pinned here.
 
@@ -342,9 +337,13 @@ they ride *is* a token (`standard`, or `hover` where a hover drives the change),
 `Theme.Motion` constant with a single caller is scatter, not vocabulary. The set the motion
 polish of §11 added, each with its home:
 
-- the header's title row settles from −8pt and its verb-chip row from −6pt, and the
-  progress bar grows out of the hairline from scale 0.4 anchored leading
+- the header swaps what it says in one frame, so old and new words never overlap, while its
+  height glides on `standard`; a result's mark pops from scale 0.4 on `checkPop`
   (`QueueHeaderView`);
+- rows travel to their groups on `standard` when a run ends; where the list has to jump to
+  its top, the old list fades out over 0.25s on top of the new. With Reduce Motion the list
+  changes at once as a run starts or ends, and fades when rows change places otherwise. A
+  list at its top stays there as group names come or go (`QueueRowsView`);
 - the empty↔queue screen swap cross-fades ±10pt (+10 for the empty side, −10 for the
   queue) (`QueueView`);
 - a queue row lands from +26pt and leaves on `rowPoof` (`QueueRowsView`);
@@ -352,9 +351,9 @@ polish of §11 added, each with its home:
 - a radio row's selection dot springs from scale 0.1 (`RadioRow`) and a tick box's mark
   from 0.92 (`CheckRow`).
 
-Of these the handoff itself pins the −8pt header settle (`@keyframes landHead`) and the
-+26pt row landing (`@keyframes landRow`); the rest of these transforms are this app's own
-(the gear's *fade* is the handoff's, its 0.7 scale is not) — §11. The popover, sheet and
+Of these the handoff itself pins the +26pt row landing (`@keyframes landRow`); the rest of
+these transforms are this app's own (the gear's *fade* is the handoff's, its 0.7 scale is
+not) — §11. The popover, sheet and
 banner entrances above are separate: their durations are tokens (`popover`, `sheet`,
 `banner`) and their own offsets/scales sit with their chrome views.
 
@@ -397,7 +396,7 @@ Start." (`textSecondary`).
 ### 03 — Ready
 
 Header: "{n} files" (`windowHeadline`) + total size (`body13`, `textTertiary`),
-baseline-aligned; trailing `LinkButton`s "+ Add" / "⊗ Clear", a 28pt `⋯` menu (native
+baseline-aligned; trailing `LinkButton`s "+ Add" / "Clear", a 28pt `⋯` menu (native
 `Menu`, indicator hidden — the glyph is the whole affordance). Verb-chip row: `VerbChip`
 Compress (active, reads "✕→ Compress · {preset} ⌄"),
 `VerbChip` OCR (inactive by default). Trailing: a folder icon + "Saving beside the
@@ -452,30 +451,72 @@ settings, so its estimate differs from the batch."
 
 ### 05 — Working
 
-Header: "Working on {n} files" (`windowHeadline`) beside "{pct}% · about {n} seconds
-left" (`body13`, `textTertiary`); trailing a `LinkButton` "Cancel". Below: a full-width
-`CapsuleProgressBar`. Each `QueueRow`'s trailing carries a `StatusIndicator` in its single
-16–18pt status slot: **finished** — green check, meta "{pct}% smaller · finished in {n}
-seconds", sizes filled; **active** — accent-tinted row with a slow shimmer, meta accent
-"Reading page {n} of {m}", trailing "{n}s left"; **queued** — 50% opacity, meta "Next".
+Header: "Working on {n} files" (`windowHeadline`), the files in this run, beside "{pct}% ·
+about {time} left" (`body13`, `textTertiary`); trailing a `LinkButton` "Cancel", which
+reads "Stopping…" from the press until the run has stopped. Below: a full-width
+`CapsuleProgressBar`. The list keeps the order it had at Start. A row's trailing mark is
+**finished**, **active** (accent-tinted row with a slow shimmer, meta accent "Reading page
+{n} of {m}", "{time} left") or **queued** (meta "Waiting its turn", the file's size).
 Footer: "{total} saved so far" (`bodyStrong`) / "Toolbox works several files at once on
-your Mac's fastest cores." (`textTertiary` — see §11, D2 divergence); a `SecondaryButton`
-"Cancel". Finished files are banked immediately, not held to batch end.
+your Mac's fastest cores." (`textTertiary` — see §11); a `SecondaryButton` "Cancel".
+Finished files are banked at once, not held to the end of the run.
 
 ### 06 — Finished
 
-Header: a 30pt green check (via `StatusIndicator(.finished, size: 30)`) + "{total} lighter"
-(`windowHeadline`) + "{before} → {after} across {n} files. One is now searchable."
-(`textSecondary`); trailing, the Ready screen's own "⊗ Clear" `LinkButton` (same copy, same
-place, same `canClearFinished` condition) beside the `⋯` menu. Rows: outcome meta lines —
-"Rebuilt and searchable · 78% smaller",
-"75% smaller · saved as {name}-compressed.pdf", "Already optimised". Trailing: a versions
-`CapsuleBadge` where a second variant exists, old size → new size (`rowName`) + a
-`StatusIndicator(.finished)`; a no-op row shows grey sizes + `StatusIndicator(.unchanged)`.
-Row click opens the file. Footer: "Saved in {folder}" / "Click any file to open it.
-Changed your mind? Pick a different quality." — `SecondaryButton` "Show in Finder",
-`SecondaryButton` "Change quality" (→ 08), `PrimaryButton` "Add More". Header numbers are
-always computed from the actual rows, never hard-coded.
+The same window, settled: the rows stay, the title becomes the result, and the next step
+sits where Start was. One screen serves a run that went well, one that did not and one that
+was stopped; 10 covers the files that need a look.
+
+**Header.** A 22pt mark, the headline (`windowHeadline`), trailing "+ Add", "Clear" and
+`⋯`, and under them one detail line (`body13`, `textSecondary`; what needs the person is
+semibold `text`). "Clear" empties the whole list, on a ready list too; no file is deleted.
+
+| What happened | Mark | Headline |
+|---|---|---|
+| Smaller files | green check | "{saved} lighter", or "{n} files done" when the saving is under 1 KB or 0.1% |
+| Only text added | green check | "Your file is now searchable" / "{n} files are now searchable" |
+| Nothing to do | grey "−" | "Nothing needed doing" |
+| Some left out | green check if only skipped, amber "!" if any failed | "{n} of {m} files done" |
+| No new file, one or more with a note | amber "!" (red triangle if any failed) | "Nothing new was made", or "{n} files need a look" |
+| Every file failed | red triangle | "This file couldn't be done" / "None of the {n} files could be done" |
+| Stopped | grey pause | "Stopped after {n} of {m} files" |
+
+A scan's question, or a change the person asked for that failed, turns a green check into
+amber "!". The detail line is made of what applies: "{before} → {after}", "{n} made
+searchable", "{n} already small enough", "{n} has a note", "took {time}"; after a stop, "{saved}
+lighter so far" and "the other {n} haven't been touched". A run stopped with only reading
+left has the grey pause and "Stopped before the text of {n} files was read". Stopped with
+nothing finished is the ready header again, with "Stopped. Nothing
+was changed."
+
+**Groups**, in this order, named only when there are two or more, the name pinned while its
+rows scroll: "{n} need a look" (questions first; "Skip All" when two or more failed), "{n}
+ready to start", "{n} finished" (notes first), "{n} not started", "{n} skipped".
+
+**Rows.** "Compressed · 78% smaller", "Rebuilt and searchable", "Original version",
+"Already as small as it can be", "Already searchable", "Made searchable". A file whose
+version in use lacks the text that was wanted is never a tick: "Compressed, but not
+searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped
+before reading" or "Text couldn't be read. {why}", the last with "Try Again" when another
+read can help. A file asked to be read again that waits for the others says "Will be read
+when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A versions
+`CapsuleBadge` sits beside the sizes while there is another version to choose.
+
+**Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
+with a line saying whether that is beside the originals — and the next step, the one
+filled button:
+
+| Waiting | Next step | Beside it |
+|---|---|---|
+| Added files | "Start" | "Show in Finder" |
+| Files to redo at another quality | "Recompress {n} PDFs" | "Show in Finder" (and "Change Quality…") |
+| Rows a stop left | "Start the Other {n}", {n} counting files still to be read | "Show in Finder" |
+| Rows a stop left, and files added since | "Start {n}" | "Show in Finder" |
+| Text not read | "Finish Reading" | "Show in Finder" |
+| Nothing | "Show in Finder" (▾ and a menu of folders when there are several) | "Change Quality…" (→ 08) |
+| Nothing, and no new file | "Add Files…" | — |
+
+Header numbers are always worked out from the rows, never hard-coded.
 
 ### 07 — Versions popover
 
@@ -518,17 +559,15 @@ above is fixed (§11).
 
 ### 10 — Problems
 
-Header: a 30pt warn glyph (`StatusIndicator(.warn, size: 30)`) + "{n} of {m} files done" +
-"{total} saved. Two files need something from you."; trailing, "⊗ Clear" + `⋯`, exactly as
-screen 06 — clearing takes the finished and failed rows (`ToolQueue.removeCompleted`) and
-leaves the unresolved ones. Problem rows: `QueueRow` with
-`.emphasis(.problemDanger)` (danger tint 7%) or `.problemWarn` (warn tint 10%) — meta
-states the condition ("Needs a password to open" / "Moved or renamed since you added it")
-with the fix beside it: a `SecondaryButton` ("Find it…" — password entry does not ship,
-see the spec's non-goals) + a `LinkButton` ("Skip" / "Remove"). A degraded outcome shows
-`.emphasis(.degraded)` (no tint) + `StatusIndicator(.warn)`: "Too faint to read —
-compressed, but not searchable". Footer: "Files that failed were not touched at all." +
-`PrimaryButton` "Add More".
+Not a screen of its own: files that need a look rise to the top of 06, under "{n} need a
+look", each tinted `danger` 7% with its reason and its way out. "Needs a password to open"
+and a file that cannot be read offer "Skip"; a moved file offers "Locate…" and "Skip"; any
+other failure offers "Try Again" and "Skip" (not a lost version switch, whose
+message says where the file is). "Locate…" and "Try Again" run the file at once
+when nothing else is waiting in a list that has run; otherwise it joins "ready to start".
+A skipped row reads "Skipped. The original hasn't been changed." with "Undo". A scan with a
+question waits in the same group with "Choose…" (→ 09). Any row can be removed while
+nothing is working on it.
 
 ### 11 — Recent batches / Update banner / About
 
@@ -537,7 +576,9 @@ compressed, but not searchable". Footer: "Files that failed were not touched at 
 TODAY/YESTERDAY; rows: a status square, "{n} files in {folder}" (`bodyStrong`), "{time} ·
 {preset} · one made searchable" (`caption`), a right-aligned savings figure
 (`bodyStrong`, success — "no change" in grey for an OCR-only batch) via `BatchCard`'s
-`trailingValue`. Row click opens the folder. Footer: "Kept on this Mac. Clearing it
+`trailingValue`. A row's figure and file count are of the files that run compressed, redone
+ones with their whole saving; the total counts each file's saving once, as it is now. Row
+click opens the folder. Footer: "Kept on this Mac. Clearing it
 doesn't delete any files." + a "Clear list" link + a `PrimaryButton` "Done".
 **Update banner** (`UpdateBannerChrome`, under the titlebar): a download-circle icon, "A
 newer version {version} is available" with a `LinkButton` "See what changed" (→ the
@@ -585,7 +626,7 @@ stands for.
 | Empty-state lifetime total | "{total} saved since you installed Toolbox" |
 | Drag-over headline | "Drop {n} PDFs" |
 | Drag-over subtitle | "Nothing runs until you press Start." |
-| Ready — clear all | "⊗ Clear" |
+| Header — clear the list | "Clear" |
 | Ready — add more | "+ Add" |
 | Ready — save destination | "Saving beside the originals ⌄" |
 | Ready — drop hint | "Drop more PDFs anywhere in this window" |
@@ -603,9 +644,13 @@ stands for.
 | Per-file settings — override note | "Its own settings" / "One file has its own settings, so its estimate differs from the batch." |
 | Working — footer | "Toolbox works several files at once on your Mac's fastest cores." (§11 divergence) |
 | Working — active row meta | "Reading page {n} of {m}" |
-| Working — queued row meta | "Next" |
-| Finished — subtitle | "{before} → {after} across {n} files. One is now searchable." |
-| Finished — footer | "Saved in {folder}" / "Click any file to open it. Changed your mind? Pick a different quality." |
+| Working — queued row meta | "Waiting its turn" |
+| Working — while cancelling | "Stopping…" |
+| Finished — headlines, detail line, groups, row words | §9 06 |
+| Finished — next step | "Start" / "Start {n}" / "Start the Other {n}" / "Finish Reading" / "Show in Finder" / "Add Files…" |
+| Finished — other buttons | "Change Quality…" / "Open" / "Skip All" / "Choose…" / "Try Again" |
+| Finished — file gone since | "The new file has been moved or deleted since." |
+| Finished — kept an edited file | "The new version is {name}. You changed {name}, so it was left as it is." |
 | Versions popover — header | "Switch any time before you quit" |
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |
@@ -624,12 +669,10 @@ stands for.
 | Scan choice — compare | "Open both in Preview" |
 | Scan choice — footer note | "The one you don't keep is deleted when you quit." |
 | Scan choice — buttons | "Keep photographs" / "Keep rebuilt" |
-| Problems — header | "{n} of {m} files done" / "{total} saved. Two files need something from you." |
 | Problems — locked | "Needs a password to open" |
 | Problems — moved/renamed | "Moved or renamed since you added it" |
-| Problems — degraded | "Too faint to read — compressed, but not searchable" |
-| Problems — fix affordances | "Find it…" / "Skip" / "Remove" |
-| Problems — footer | "Files that failed were not touched at all." |
+| Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
+| Row menu — remove | "Remove from List" / "Files on your Mac stay where they are." |
 | Recent batches — title/footer | "{total} saved in total" / "Kept on this Mac. Clearing it doesn't delete any files." |
 | Recent batches — controls | "Clear list" / "Done" |
 | Update banner | "A newer version {version} is available" / "See what changed" / "Update" |
@@ -646,17 +689,20 @@ Every deliberate departure from the handoff's visual/copy law, each with its aut
 A divergence is recorded here or it does not exist (`CODE_GUIDELINES.md` §8.4).
 
 - **`LinkButton` renders at 14pt; the handoff specifies 13pt** ("+ Add"/"⊗ Clear" links,
-  README: "13/link"). App-wide, not one screen — every `LinkButton` call site (Ready's
-  "+ Add"/"⊗ Clear", "Reset override", "See what changed", the Problems screen's
-  Skip/Remove, `BatchCard`'s "Open folder"). Only the **size** diverges — tracking stays
+  README: "13/link"). App-wide, not one screen — every `LinkButton` call site (the header's
+  "+ Add"/"Clear", "Reset override", "See what changed", a row's "Skip", `BatchCard`'s
+  "Open folder"). Only the **size** diverges — tracking stays
   the incumbent −0.224 (§3). Plan-pinned (Task F7); not a defect to silently correct.
 - **`PDFThumbnail`'s two-layer shadow** (tight contact + wide soft) rather than a single
   treatment (DECISIONS 2026-07-25) — a single mid-radius shadow reads as a grey smudge at
   thumbnail size.
-- **Combined-pass "grew" state** (spec §6.3): when a compress+OCR pass nets a larger file
-  (small compression gain, larger text layer), the row shows honest sizes ("12.4 MB →
-  13.1 MB") with meta "Searchable now · grew slightly". The handoff has no "grew" state —
-  honesty over fidelity.
+- **The finished screen is not the handoff's 06 and 10.** The list stays and settles into
+  groups under one header, footer and set of row words (§9 06), so that nobody scrolls
+  through a long list to find the files that need them. Chosen by the human from drawn
+  directions, 2026-12-22.
+- **A result that came out bigger** (spec §6.3): when text was added and the file could not
+  be made smaller, the row shows both sizes with "Now searchable, but couldn't be made
+  smaller" and a warning mark. The handoff has no such state — honesty over fidelity.
 - **Working-screen footer copy** (spec §6.8): "Toolbox works several files at once on
   your Mac's fastest cores." replaces the handoff's "Toolbox uses one core at a time, so
   your Mac stays responsive." — the app runs P-core-parallel by design (human decision
@@ -667,33 +713,18 @@ A divergence is recorded here or it does not exist (`CODE_GUIDELINES.md` §8.4).
 - **Scan-choice card honesty** (spec §7): if a card's honest numbers undercut its fixed
   copy (e.g. the rebuilt file is larger than the alternative), the card states the truth;
   percentages and sizes never lie even when the fixed strings in §10 imply a direction.
-- **Compress-failure rescue copy** (spec §6.5) — none of the following four strings
-  exist in the handoff, which has no state for a compress-specific engine failure:
-  - the successful OCR-only rescue's row meta names the compress failure, e.g.
-    "Couldn't be compressed — made searchable instead";
-  - the no-gain+OCR composite rows: "Already optimised · made searchable" and "Already
-    optimised · too faint to read";
-  - the compress-failure-with-OCR-off problem row: "Couldn't be compressed" (with the
-    same Skip/Remove affordances as any other problem row);
-  - the switch re-run's no-such-version line: "That version is no longer available —
-    kept your {preset} version." (composed from strings already in this register).
-- **Problems footer (§9 screen 10) gains a secondary Start** when `canStart` is true —
-  the handoff depicts only "Files that failed were not touched at all." + `PrimaryButton`
-  "Add More". Authority: review-team r4 adjudication, ladder key
-  `QueueView.screenState` tier-3, commit 5cfb1f4. Rationale: spec §7's "the batch keeps
-  going" — a clean pending row added from the Problems screen (via Add More) must stay
-  startable without first resolving the unrelated failure; Add More stays the one filled
-  `PrimaryButton`, Start joins as a `SecondaryButton` so screen 10 keeps its single accent
-  CTA. With nothing runnable the footer renders exactly as the handoff depicts.
+- **Compress-failure rescue copy** (spec §6.5) — the handoff has no state for a
+  compress-specific engine failure: "Now searchable, but couldn't be made smaller",
+  "Already searchable, but couldn't be made smaller", "Couldn't be made smaller, and too
+  faint to read", and, with OCR off, "Couldn't be compressed — … Your file is unchanged."
+- **The switch re-run's no-such-version line**: "That version is no longer available —
+  kept your {name} version." {name} is what the versions menu calls the version in use
+  ("Rebuilt", "Photographs" or "Original"), with its size where another version has the same
+  name. A failed switch says "Switch failed — kept your {name} version. Try again."
 
-- **Problem-row fix affordances vanish for the duration of a run.** "Find it…" (missing),
-  Skip, Remove and Undo are all absent from a locked/moved/unreadable/failed row while
-  `model.isRunning` — the row's trailing zone renders empty rather than a disabled button
-  (commit ce35682 for "Find it…", 324d9e5 for Skip/Remove/Undo). The handoff depicts screen
-  10 only in its idle state, so this has no counterpart there. Authority: review-team
-  finding, DECISIONS 2026-08-01 ("problem-row affordances hidden mid-run"). Rationale: a
-  refused, silently-no-op button (Skip/Remove/rebind/setSkipped all guard `!isRunning`) is
-  worse than no button at all — the affordance reappears the instant the run ends.
+- **A row's way out vanishes for the duration of a run.** "Locate…", "Try Again", Skip and
+  Undo are absent while `model.isRunning`, rather than disabled: a button that silently does
+  nothing is worse than none, and it comes back the instant the run ends.
 
 - **Motion polish beyond the handoff's own hover/active CSS** — human instruction,
   2026-08-01: "Make sure all the animations are very polished… feel free to polish it even
@@ -703,15 +734,14 @@ A divergence is recorded here or it does not exist (`CODE_GUIDELINES.md` §8.4).
   tick boxes or the versions capsule. Every button in the app therefore gets the §8
   `pressScale` press state.
 
-  It does pin two entrance motions and one hover reveal, and those are reproduced rather
-  than invented: rows land rising 26px (`@keyframes landRow`, .45s on the standard curve,
-  90ms per-row stagger, also scaling .985→1), the header settles from −8px
-  (`@keyframes landHead`, .4s), and the row gear fades in on hover (README: "a 26px gear
-  button fades in before the sizes"). The app carries the 26pt row rise
-  (`QueueRowsView`), the −8pt header settle (`QueueHeaderView`) and the gear's fade
-  (`QueueRow`) on the shared `standard` curve, with two deliberate simplifications: one
-  spring drives the whole list rather than a per-row stagger, and `landRow`'s .985 scale
-  is dropped (the gear's fade gains a 0.7 scale instead).
+  It does pin two entrance motions and one hover reveal: rows land rising 26px
+  (`@keyframes landRow`, .45s on the standard curve, 90ms per-row stagger, also scaling
+  .985→1), the header settles from −8px (`@keyframes landHead`, .4s), and the row gear fades
+  in on hover (README: "a 26px gear button fades in before the sizes"). The app carries the
+  26pt row rise (`QueueRowsView`) and the gear's fade (`QueueRow`) on the shared `standard`
+  curve, with two deliberate simplifications: one spring drives the whole list rather than a
+  per-row stagger, and `landRow`'s .985 scale is dropped (the gear's fade gains a 0.7 scale
+  instead). The header settle is not carried: its words swap in one frame (§8).
 
   What the handoff leaves genuinely static or undefined is the rest — the tick box's draw
   (the handoff draws no tick box anywhere), a radio row's selection dot, row *removal*,

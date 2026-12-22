@@ -94,15 +94,6 @@ final class ToolQueue: ObservableObject {
         jobs.remove(at: i)
     }
 
-    func removeCompleted() {
-        jobs.removeAll { job in
-            switch job.state {
-            case .done, .failed: return true
-            default: return false
-            }
-        }
-    }
-
     /// Run every queued job through `body`, at most `maxConcurrent` at once — including rows
     /// added after the batch started (see `add`). Returns when all launched jobs have reached a
     /// terminal state (or been cancelled).
@@ -214,9 +205,8 @@ final class ToolQueue: ObservableObject {
         // A progress tick hops through the main queue (see `report` in `process`) and can still
         // land after the job already reached `.done`/`.failed` — e.g. `OCREngine.ocr` calls
         // `progress(1.0)` immediately before returning, immediately before `process` sets `.done`.
-        // Applying it anyway would resurrect a finished job back to `.running`, and since
-        // `removeCompleted()` only matches `.done`/`.failed`, that job would then be stranded
-        // forever. Only apply `.running` while the job is still `.queued` or already `.running`.
+        // Applying it anyway would resurrect a finished job back to `.running`, and a running job
+        // cannot be removed, so it would be stranded forever. Only apply `.running` while the job is still `.queued` or already `.running`.
         if case .running = state {
             switch jobs[index].state {
             case .queued, .running: break

@@ -32,11 +32,11 @@ struct RecentBatchesSheet: View {
                                 VStack(spacing: 2) {
                                     ForEach(group.batches) { batch in
                                         BatchCard(
-                                            icon: batch.problem ? .warn : .finished,
+                                            icon: EmptyStateView.icon(for: batch),
                                             title: Self.title(for: batch),
                                             subtitle: Self.subtitle(for: batch),
                                             trailingValue: (text: Self.savedText(batch),
-                                                           isMuted: batch.savedBytes <= 0),
+                                                           isMuted: !batch.hasSaving),
                                             action: { NSWorkspace.shared.open(batch.folderURL) })
                                     }
                                 }
@@ -75,7 +75,8 @@ struct RecentBatchesSheet: View {
         } else if batch.ocrOn {
             parts.append("OCR only")
         }
-        if let note = batch.failureNote {
+        if batch.cancelled { parts.append("stopped") }
+        if let note = batch.noteBesideStopped {
             parts.append(note)
         } else if batch.problem {
             parts.append("some files needed attention")
@@ -94,7 +95,7 @@ struct RecentBatchesSheet: View {
     /// The trailing figure: green savings, or grey "no change" for an OCR-only/no-saving batch
     /// (OCR-only reads grey, never a bare "0 MB").
     static func savedText(_ batch: HistoryBatch) -> String {
-        batch.savedBytes <= 0 ? "no change" : QueueByteFormat.string(batch.savedBytes)
+        !batch.hasSaving ? "no change" : QueueByteFormat.string(batch.savedBytes)
     }
 
     static func dayLabel(_ day: Date, now: Date = Date(), calendar: Calendar = .current) -> String {

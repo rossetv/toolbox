@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import Combine
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -52,10 +53,40 @@ final class QueueAdmissionTests: XCTestCase {
         let id = try await addOne(env)
         env.model.setSkipped(true, for: id)
 
-        XCTAssertTrue(env.model.canClearFinished, "a skipped row has nothing left to wait for")
-        env.model.clearFinished()
+        XCTAssertTrue(env.model.canClearList, "a skipped row has nothing left to wait for")
+        env.model.clearList()
 
         XCTAssertTrue(env.model.jobs.isEmpty)
+    }
+
+    func testClearEmptiesAListWithFilesStillWaitingAndKeepsEveryFile() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let delivered = try XCTUnwrap(env.model.deliveredURL(for: job))
+        let waiting = try Fixtures.imagePDF()
+        _ = try await addOne(env, waiting)
+
+        XCTAssertEqual(rebuilds(of: env.model) { env.model.clearList() }, 1)
+
+        XCTAssertTrue(env.model.jobs.isEmpty)
+        for url in [env.input, waiting, delivered] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), url.lastPathComponent)
+        }
+    }
+
+    func testClearIsRefusedWhileARunIsOn() async throws {
+        let env = try HeavyEnv()
+        let gate = Gate()
+        env.stub.gate = gate
+        _ = try await addOne(env)
+        env.model.compress()
+
+        XCTAssertFalse(env.model.canClearList)
+        env.model.clearList()
+        XCTAssertEqual(env.model.jobs.count, 1)
+
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
     }
 
     func testRemovingAFinishedRowKeepsItsDeliveredFile() async throws {
@@ -115,7 +146,7 @@ final class QueueAdmissionTests: XCTestCase {
         model.add(absentFiles(40))
         for job in model.jobs { model.setSkipped(true, for: job.id) }
 
-        XCTAssertLessThan(rebuilds(of: model) { model.clearFinished() }, 5)
+        XCTAssertLessThan(rebuilds(of: model) { model.clearList() }, 5)
 
         XCTAssertTrue(model.jobs.isEmpty)
         XCTAssertTrue(model.skippedRows.isEmpty)
@@ -231,6 +262,34 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: now.url).count, now.bytes, file: file, line: line)
     }
 
+    func testANoteAboutAKeptFileNamesTheNewOneFirstAndIsNotAFailure() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        func note() throws -> (text: String, colour: Color) {
+            let now = try XCTUnwrap(env.model.jobs.first)
+            return try XCTUnwrap(QueueRowsView.describe(job: now, model: env.model, state: .finished).metaAccent)
+        }
+
+        let kept = try note()
+        XCTAssertTrue(kept.text.hasPrefix("The new version is \(new.lastPathComponent)"), kept.text)
+        XCTAssertTrue(kept.text.contains(url.lastPathComponent), kept.text)
+        XCTAssertEqual(kept.colour, Theme.Colors.textSecondary)
+        XCTAssertEqual(env.model.settled.mark, .done, "nothing failed")
+
+        // A switch that fails beside it is a failure.
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+        await env.model.useVersion(.runnerUp, for: job)
+
+        XCTAssertEqual(try note().colour, Theme.Colors.danger)
+        XCTAssertEqual(env.model.settled.mark, .note)
+    }
+
     func testAQualityChangeLeavesAnEditedFileAndDeliversUnderANewName() async throws {
         let (env, job, url) = try await deliveredThenEdited()
 
@@ -249,6 +308,17 @@ final class QueueAdmissionTests: XCTestCase {
 
         try assertKeptAndMovedOn(env, job, url)
         XCTAssertEqual(env.model.versions(for: job)?.shipped?.bytes, HeavyEnv.normalBytes)
+    }
+
+    func testARowStillOffersItsVersionsAfterSwitchingPastAnEditedFile() async throws {
+        let (env, job, _) = try await deliveredThenEdited()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        let now = try XCTUnwrap(env.model.jobs.first)
+        let row = QueueRowsView.describe(job: now, model: env.model, state: .finished)
+        XCTAssertEqual(row.capsuleTitle, "2 versions")
     }
 
     func testSwitchingToTheOriginalLeavesAnEditedFile() async throws {
@@ -593,6 +663,89 @@ final class QueueAdmissionTests: XCTestCase {
         }
     }
 
+    func testTextThatCouldNotBeAddedIsTriedAgainWhenAsked() async throws {
+        let (env, ocr) = try readingEnv()
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        func row() throws -> QueueRowsView.RowDescriptor {
+            let now = try XCTUnwrap(env.model.jobs.first)
+            return QueueRowsView.describe(job: now, model: env.model, state: .finished)
+        }
+        XCTAssertEqual(try row().retry?.title, "Try Again")
+
+        try row().retry?.action()
+        try await waitUntil(timeout: 5) { !env.model.isRunning && env.model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(env.model.versions(for: job)?.searchableByCard[.shipped], true)
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .done)
+        XCTAssertNil(try row().retry)
+        XCTAssertEqual(ocr.appendCallCount, 3, "not added twice to the version that had it")
+    }
+
+    func testAnotherTryBesideAWaitingFileIsLeftForStart() async throws {
+        let (env, ocr) = try readingEnv()
+        ocr.throwOnAppendCall = 1
+        let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        _ = try await addOne(env, try Fixtures.imagePDF())
+
+        env.model.retryRead(job.id)
+
+        XCTAssertFalse(env.model.isRunning, "the added file has not been started")
+        XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .notRead)
+        func meta() -> String {
+            QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .ready).meta
+        }
+        XCTAssertEqual(meta(), "Will be read when you press Start")
+
+        env.model.remove(env.model.jobs[1])
+        XCTAssertEqual(meta(), "Will be read when you press Finish Reading", "the button that is there")
+
+        env.model.ocrOn = false
+        XCTAssertEqual(meta(), "Not searchable", "nothing stopped it")
+    }
+
+    func testAFileThatGoesWhileItIsBeingReadIsOfferedAgainOnceItIsBack() async throws {
+        let (env, ocr, _) = try await deliveredUnread()
+        let gate = Gate()
+        ocr.gate = gate
+        ocr.recogniseError = OCRError.validationFailed
+        ocr.throwOnRecogniseCall = 2
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 2 }
+
+        let aside = env.input.appendingPathExtension("aside")
+        try FileManager.default.moveItem(at: env.input, to: aside)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        try FileManager.default.moveItem(at: aside, to: env.input)
+
+        XCTAssertTrue(env.model.canStart)
+    }
+
+    func testComingForwardSeesFilesThatHaveComeBack() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        // A scan's question comes before anything else its row has to say.
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        let aside = env.input.appendingPathExtension("aside")
+        try FileManager.default.moveItem(at: env.input, to: aside)
+        XCTAssertEqual(env.model.settled.nextStep, .showInFinder)
+        try FileManager.default.moveItem(at: aside, to: env.input)
+
+        env.model.lookForReturnedFiles()
+
+        XCTAssertEqual(env.model.settled.nextStep, .start(title: "Finish Reading"))
+        let gone = env.input.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).pdf")
+        let added = try await addOne(env, gone)
+        try await waitUntil(timeout: 5) { env.model.inspections[added]?.problem == .missing }
+        try FileManager.default.copyItem(at: try Fixtures.imagePDF(), to: gone)
+
+        env.model.lookForReturnedFiles()
+
+        try await waitUntil(timeout: 5) { env.model.inspections[added]?.problem == nil }
+    }
+
     func testAReadThatFindsAFileGoneIsOfferedAgainOnceItIsBack() async throws {
         for takesOriginal in [true, false] {
             let (env, _, job) = try await deliveredUnread()
@@ -709,7 +862,12 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
+    }
+
+    private func words(_ env: HeavyEnv, _ job: ToolJob) -> String {
+        let now = env.model.jobs.first { $0.id == job.id } ?? job
+        return QueueRowsView.describe(job: now, model: env.model, state: .finished).meta
     }
 
     func testAFailedSwitchKeepsWhatWasAlreadySaid() async throws {
@@ -722,8 +880,13 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
         XCTAssertTrue(note.contains("Switch failed"), note)
+        // Where the file went stays neutral; only the failure is red.
+        let row = QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .finished)
+        XCTAssertTrue(row.metaAccent?.text.hasPrefix("Switch failed") == true, row.metaAccent?.text ?? "none")
+        XCTAssertEqual(row.metaAccent?.colour, Theme.Colors.danger)
+        XCTAssertTrue(row.meta.contains("You changed"), row.meta)
     }
 
     func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
@@ -983,7 +1146,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         model.compress()
         try await waitUntil(timeout: 15) { !model.isRunning }
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertNil(model.reservedDelivery(for: id))
 

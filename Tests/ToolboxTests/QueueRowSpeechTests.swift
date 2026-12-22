@@ -25,8 +25,8 @@ final class QueueRowSpeechTests: XCTestCase {
             hasResult: false, open: {}, settings: {}, remove: { removed = true })
         // A problem row cannot be opened.
         let locked = QueueRowsView.speech(
-            for: Descriptor(meta: "", trailing: .problemPair(action("Skip"), action("Remove"))),
-            hasResult: false)
+            for: Descriptor(meta: "", trailing: .problem(button: nil, link: action("Skip"))),
+            hasResult: false, remove: {})
 
         XCTAssertNil(ready.open, "a row with no result has no press")
         XCTAssertNil(locked.open)
@@ -50,10 +50,10 @@ final class QueueRowSpeechTests: XCTestCase {
 
     func testActionsFollowTheControlsOnTheRow() {
         XCTAssertEqual(speech(.skipped(onUndo: action("Undo"))).actions.map(\.title), ["Open", "Undo"])
-        XCTAssertEqual(speech(.problem(primary: action("Find it…"), link: action("Remove"))).actions.map(\.title),
-                       ["Open", "Find it…", "Remove"])
+        XCTAssertEqual(speech(.problem(button: action("Locate…"), link: action("Skip"))).actions.map(\.title),
+                       ["Open", "Locate…", "Skip"])
         // Mid-run a problem row has no buttons.
-        XCTAssertEqual(speech(.problemPair(nil, nil)).actions.map(\.title), ["Open"])
+        XCTAssertEqual(speech(.problem(button: nil, link: nil)).actions.map(\.title), ["Open"])
     }
 
     func testSizesAndStatusAreSpoken() {
@@ -64,8 +64,9 @@ final class QueueRowSpeechTests: XCTestCase {
         XCTAssertEqual(speech(.sizeColumn(current: "184 KB", target: "184 KB",
                                           kind: .unchanged, sameSize: true)).value,
                        "184 kilobytes, Unchanged")
-        XCTAssertEqual(speech(.status(text: "8s left", kind: .active(0.62))).value,
+        XCTAssertEqual(speech(.working(0.62, secondsLeft: 8)).value,
                        "Working, 62 percent, 8 seconds left")
+        XCTAssertEqual(speech(.working(0.62, secondsLeft: 250)).value, "Working, 62 percent, 4 minutes left")
         XCTAssertEqual(speech(.status(text: "1 GB", kind: .warn)).value, "1 gigabyte, Needs attention")
     }
 
@@ -74,7 +75,7 @@ final class QueueRowSpeechTests: XCTestCase {
     }
 
     func testOneSecondLeftIsSingular() {
-        XCTAssertEqual(speech(.status(text: "1s left", kind: .active(0.9))).value,
+        XCTAssertEqual(speech(.working(0.9, secondsLeft: 1)).value,
                        "Working, 90 percent, 1 second left")
     }
 
@@ -82,6 +83,14 @@ final class QueueRowSpeechTests: XCTestCase {
         let row = Descriptor(meta: "", trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "3 versions")
         XCTAssertEqual(QueueRowsView.speech(for: row, hasResult: true).value,
                        "1 megabyte, Needs attention, 3 versions")
+    }
+
+    func testRowsWithoutAMarkSayTheirOwnState() {
+        var stopped = Descriptor(meta: "", trailing: .sizeColumn(current: "4 MB", target: "—"))
+        stopped.spokenState = "Not started"
+
+        XCTAssertEqual(QueueRowsView.speech(for: stopped, hasResult: false).value, "4 megabytes, Not started")
+        XCTAssertEqual(speech(.question(action("Choose…"))).value, "Has a question")
     }
 
     func testSkippedRowNoLongerNeedsAttention() {

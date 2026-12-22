@@ -86,7 +86,7 @@ struct EmptyStateView: View {
             HStack(spacing: 10) {
                 ForEach(recentBatches) { batch in
                     BatchCard(
-                        icon: batch.problem ? .warn : .finished,
+                        icon: Self.icon(for: batch),
                         title: batch.displayTitle,
                         subtitle: Self.subtitle(for: batch),
                         trailingLink: (title: "Open folder", action: { openFolder(batch) }),
@@ -101,11 +101,8 @@ struct EmptyStateView: View {
 
     private var recentBatches: [HistoryBatch] { Array(history.batches.prefix(2)) }
 
-    /// "14:22 · Smallest · one was password-locked" for a batch with a problem row (screen 01,
-    /// `failureNote`) — the quality segment rides alongside the note rather than being replaced
-    /// by it, matching `RecentBatchesSheet.subtitle`'s composition. "14:22 · 21.2 MB smaller" for
-    /// a clean run. Falls back to a generic line only for a batch recorded before `failureNote`
-    /// existed (an older on-disk schema).
+    /// "14:22 · Balanced · 21.2 MB smaller · one was password-locked": the saving, then whatever
+    /// went wrong. The generic "needs attention" covers batches saved before `failureNote` existed.
     static func subtitle(for batch: HistoryBatch) -> String {
         var parts = [batch.date.formatted(date: .omitted, time: .shortened)]
         if batch.compressOn, let preset = batch.presetTitle {
@@ -113,18 +110,20 @@ struct EmptyStateView: View {
         } else if batch.ocrOn {
             parts.append("OCR only")
         }
-        if let note = batch.failureNote {
-            parts.append(note)
-        } else if batch.problem {
-            parts.append("needs attention")
-        } else if batch.savedBytes > 0 {
+        if batch.cancelled { parts.append("stopped") }
+        let note = batch.noteBesideStopped ?? (batch.problem ? "needs attention" : nil)
+        if batch.hasSaving {
             parts.append("\(QueueByteFormat.string(batch.savedBytes)) smaller")
-        } else if batch.searchableCount > 0 {
-            parts.append("made searchable")
-        } else {
-            parts.append("no change")
+        } else if note == nil, !batch.cancelled {
+            parts.append(batch.searchableCount > 0 ? "made searchable" : "no change")
         }
+        if let note { parts.append(note) }
         return parts.joined(separator: " · ")
+    }
+
+    /// No green tick for a run that was stopped.
+    static func icon(for batch: HistoryBatch) -> StatusIndicator.Kind {
+        batch.problem ? .warn : batch.cancelled ? .unchanged : .finished
     }
 
     private func openFolder(_ batch: HistoryBatch) {
