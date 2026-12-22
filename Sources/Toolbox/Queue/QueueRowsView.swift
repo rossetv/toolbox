@@ -1071,9 +1071,10 @@ struct QueueRowsView: View {
         }
     }
 
-    /// The versions capsule renders only when a parked version exists (component doc comment).
+    /// The versions capsule renders only when there is another version to choose.
     private static func capsuleTitle(_ row: RowVersions?) -> String? {
-        guard let row, row.runnerUp != nil || row.previous != nil else { return nil }
+        guard let row, row.count > 1,
+              row.runnerUp != nil || row.previous != nil || row.leftAnEditedFile else { return nil }
         return row.capsuleTitle
     }
 

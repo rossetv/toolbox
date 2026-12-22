@@ -309,6 +309,17 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(env.model.versions(for: job)?.shipped?.bytes, HeavyEnv.normalBytes)
     }
 
+    func testARowStillOffersItsVersionsAfterSwitchingPastAnEditedFile() async throws {
+        let (env, job, _) = try await deliveredThenEdited()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        let now = try XCTUnwrap(env.model.jobs.first)
+        let row = QueueRowsView.describe(job: now, model: env.model, state: .finished)
+        XCTAssertEqual(row.capsuleTitle, "2 versions")
+    }
+
     func testSwitchingToTheOriginalLeavesAnEditedFile() async throws {
         let (env, job, url) = try await deliveredThenEdited()
 
