@@ -5,7 +5,6 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
-import AppKit
 import SwiftUI
 
 /// The scan-rebuild consent sheet (handoff screen 09), surfaced one at a time (FIFO) as each
@@ -15,6 +14,8 @@ import SwiftUI
 struct ScanConsentSheet: View {
     @ObservedObject var model: QueueViewModel
     let jobID: ToolJob.ID
+
+    @State private var couldNotOpen = false
 
     var body: some View {
         Group {
@@ -32,7 +33,8 @@ struct ScanConsentSheet: View {
         SheetChrome(width: 700) {
             VStack(alignment: .leading, spacing: 16) {
                 SheetTitleRow(title: "\(job.url.lastPathComponent) came out two ways",
-                             caption: "Both are on disk. Nothing is decided yet.")
+                             caption: couldNotOpen ? "Couldn't open them. Try again."
+                                                   : "Both are on disk. Nothing is decided yet.")
                 HStack(alignment: .top, spacing: 14) {
                     variantCard(pair.mrc, isShipped: pair.shipped.variant == .mrc, originalSize: originalBytes(job))
                     variantCard(pair.plain, isShipped: pair.shipped.variant == .plain, originalSize: originalBytes(job))
@@ -45,8 +47,11 @@ struct ScanConsentSheet: View {
                     .tint(Theme.Colors.accent)
                     Spacer(minLength: Theme.Spacing.small)
                     LinkButton(title: "Open both in Preview") {
-                        NSWorkspace.shared.open(pair.mrc.url)
-                        NSWorkspace.shared.open(pair.plain.url)
+                        let both = [pair.mrc, pair.plain].map { version in
+                            (key: version.url == pair.shipped.url ? VersionCardKey.shipped : .runnerUp,
+                             version: version)
+                        }
+                        Task { couldNotOpen = !(await VersionPreview.open(both, of: job.url)) }
                     }
                 }
                 Divider()

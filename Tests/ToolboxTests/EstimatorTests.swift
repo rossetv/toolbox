@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import Combine
 import CoreText
 import PDFKit
 import XCTest
@@ -363,6 +364,19 @@ final class EstimatorTests: XCTestCase {
         XCTAssertTrue(analysis.estimates.isEmpty)
     }
 
+    func testALinkIsEstimatedByTheSizeOfTheFileItPointsTo() async throws {
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let link = input.deletingLastPathComponent().appendingPathComponent("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: input)
+        let halved = ScriptedEngine { _, _ in .compressed(before: 1000, after: 500) }
+        let estimator = CompressEstimator(engine: halved, timer: ManualTimer().timer)
+
+        let analysis = await estimator.lastAnalysis(link)
+
+        XCTAssertEqual(analysis.estimates[.balanced]?.predictedBytes,
+                       Int((Double(TestSupport.fileSize(input)) * 0.5).rounded()))
+    }
+
     func testFileThatDoesNotShrinkIsEstimatedAtItsOwnSize() async throws {
         let estimator = CompressEstimator(engine: CompressEngine(runner: HoldingRunner()),
                                           timer: ManualTimer().timer)
@@ -515,6 +529,204 @@ final class EstimatorTests: XCTestCase {
         XCTAssertEqual(model.analysis(for: job)?.estimates.isEmpty, true)
     }
 
+    /// Halves every file, at once unless it is held, and counts what it is asked.
+    private final class SampleEngine: Compressing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _calls = 0
+        private var _inFlight = 0
+        private var _isHeld: Bool
+
+        init(held: Bool = false) { _isHeld = held }
+
+        var calls: Int { lock.withLock { _calls } }
+        var inFlight: Int { lock.withLock { _inFlight } }
+        func release() { lock.withLock { _isHeld = false } }
+
+        func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                      alternateOutput: URL?, rebuildScan: Bool?,
+                      mrcReport: ((MRCDocumentReport) -> Void)?,
+                      progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+            lock.withLock { _calls += 1; _inFlight += 1 }
+            defer { lock.withLock { _inFlight -= 1 } }
+            while lock.withLock({ _isHeld }) { try await Task.sleep(nanoseconds: 5_000_000) }
+            return .compressed(before: 1000, after: 500)
+        }
+    }
+
+    private func copies(_ count: Int) throws -> [URL] {
+        let original = try Fixtures.bornDigitalPDF(pages: 1)
+        return try (0..<count).map { number in
+            let copy = original.deletingLastPathComponent().appendingPathComponent("copy-\(number).pdf")
+            try FileManager.default.copyItem(at: original, to: copy)
+            return copy
+        }
+    }
+
+    private func runEngine() -> StubCompressEngine {
+        StubCompressEngine(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200,
+                           runnerUpBytes: 0)
+    }
+
+    @MainActor
+    private func figures(_ model: QueueViewModel) -> [Int] {
+        model.jobs.map { model.analysis(for: $0)?.estimates.count ?? 0 }
+    }
+
+    @MainActor
+    private func isPriced(_ model: QueueViewModel) -> Bool {
+        model.jobs.allSatisfy { model.analysis(for: $0)?.isFinal == true }
+    }
+
+    @MainActor
+    func testNothingIsSampledWhileARunIsOnAndEveryFileIsPricedAfterIt() async throws {
+        let samples = SampleEngine(held: true), run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: samples, run: run)
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(3))
+        try await waitUntil(timeout: patience) { samples.inFlight == 2 }
+
+        model.compress()
+        try await waitUntil(timeout: patience) { samples.inFlight == 0 && run.callCount == 3 }
+        let sampled = samples.calls
+        model.add([try Fixtures.bornDigitalPDF(pages: 1)])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(samples.calls, sampled, "the file added during the run was sampled")
+        samples.release()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model) == [3, 3, 3, 3] }
+    }
+
+    @MainActor
+    func testEstimatesReachTheListAFewTimesASecondHoweverManyArrive() async throws {
+        let model = try queue(engine: SampleEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(30))
+        var publishes = 0
+        let watch = model.$jobs.dropFirst().sink { _ in publishes += 1 }
+        defer { watch.cancel() }
+        let start = Date()
+
+        try await waitUntil(timeout: patience) { [self] in model.jobs.allSatisfy { $0.estimate != nil } && isPriced(model) }
+
+        XCTAssertLessThanOrEqual(publishes, Int(Date().timeIntervalSince(start) * 10) + 2)
+    }
+
+    @MainActor
+    func testFarDownTheListOnlyTheChosenQualityIsPricedUntilItChanges() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples)
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(62))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        XCTAssertEqual(figures(model), Array(repeating: 3, count: 60) + [1, 1])
+        XCTAssertEqual(samples.calls, 182)
+
+        model.preset = .smallestSize
+
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
+    }
+
+    @MainActor
+    func testAFinishedFileFarDownTheListIsPricedAtEveryQuality() async throws {
+        let model = try queue(engine: SampleEngine(), run: runEngine())
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+
+        model.compress()
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+    }
+
+    /// Far down the list, so that a quality chosen just before Start still has to be priced.
+    @MainActor
+    private func startWhilePricingAgain(_ model: QueueViewModel, run: StubCompressEngine) async throws {
+        model.add(try copies(62))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: patience) { run.callCount > 0 }
+    }
+
+    @MainActor
+    func testAPricingStoppedByARunIsDoneAfterItIsCancelled() async throws {
+        let run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: SampleEngine(), run: run)
+        defer { model.jobs.forEach(model.remove) }
+        try await startWhilePricingAgain(model, run: run)
+
+        model.cancel()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) {
+            !model.isRunning && model.jobs.allSatisfy { model.analysis(for: $0)?.estimates[.smallestSize] != nil }
+        }
+    }
+
+    @MainActor
+    func testAPricingStoppedByARunIsDoneAfterIt() async throws {
+        let run = runEngine()
+        let model = try queue(engine: SampleEngine(), run: run)
+        defer { model.jobs.forEach(model.remove) }
+        try await startWhilePricingAgain(model, run: run)
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+    }
+
+    /// A rebuilt scan comes out smaller than one left as photographs.
+    private struct RebuildSensitive: Compressing {
+        func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                      alternateOutput: URL?, rebuildScan: Bool?,
+                      mrcReport: ((MRCDocumentReport) -> Void)?,
+                      progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+            .compressed(before: 1000, after: rebuildScan == false ? 650 : 400)
+        }
+    }
+
+    @MainActor
+    func testARebuildTurnedOffJustBeforeAStoppedRunIsPricedWithoutIt() async throws {
+        let run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: RebuildSensitive(), run: run, lanes: 1)
+        defer { model.jobs.forEach(model.remove) }
+        let files = try copies(2)
+        let size = Double(TestSupport.fileSize(files[1]))
+        model.add(files)
+        try await waitUntil(timeout: patience) {
+            model.jobs.last?.estimate?.predictedBytes == Int((size * 0.4).rounded())
+        }
+
+        model.setOverride(RowOverride(rebuildScan: false), for: try XCTUnwrap(model.jobs.last).id)
+        model.compress()
+        try await waitUntil(timeout: patience) { run.callCount == 1 }
+        model.cancel()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) {
+            !model.isRunning && model.jobs.last?.estimate?.predictedBytes == Int((size * 0.65).rounded())
+        }
+    }
+
+    @MainActor
+    func testTurningOnAlwaysRebuildingPricesTheScansAgain() async throws {
+        let model = try queue(engine: Self.photographsWin)
+        defer { model.jobs.forEach(model.remove) }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let size = Double(TestSupport.fileSize(input))
+        model.add([input])
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
+        }
+
+        model.rebuildWithoutAsking = true
+
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())
+        }
+    }
+
     // MARK: against the real engine
 
     func testPhotosOnUnevenPagesAreEstimatedCloseToTheRealResult() async throws {
@@ -626,15 +838,18 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    private func queue(engine: any Compressing) throws -> QueueViewModel {
+    private func queue(engine: any Compressing, run: (any Compressing)? = nil,
+                       lanes: Int = SystemInfo.performanceCoreCount) throws -> QueueViewModel {
         let folder = try Fixtures.uniqueURL("history")
         return QueueViewModel(
-            engine: nil,
+            engine: run,
             estimator: CompressEstimator(analyser: FixedAnalyser(type: .scanColour), engine: engine,
-                                         timer: ManualTimer().timer),
+                                         timer: ManualTimer().timer, samples: Slots(count: 2),
+                                         inspections: Slots(count: 4)),
             store: RunnerUpStore(rootOverride: folder.appendingPathComponent("cache", isDirectory: true)),
             history: HistoryStore(directory: folder),
-            defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")))
+            defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")),
+            lanes: lanes)
     }
 
     /// `missing` is an attachment entry that points at a file that is not there.

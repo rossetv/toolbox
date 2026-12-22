@@ -291,6 +291,17 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(list.nextStep, .start(title: "Start the Other 3"))
     }
 
+    func testTheFilesStillToBeReadAreNamedBesideTheButtonThatCountsThem() {
+        let stopped = SettledList(files: [done("a", 3_000, 1_000, .notRead), row("b", .notStarted)])
+        let added = SettledList(files: [done("a", 3_000, 1_000, .notRead), row("b", .notStarted),
+                                        row("c", .ready)])
+
+        XCTAssertEqual(stopped.nextStep, .start(title: "Start the Other 2"))
+        XCTAssertTrue(texts(stopped).contains("1 still to be read"), "\(texts(stopped))")
+        XCTAssertEqual(added.nextStep, .start(title: "Start 3"))
+        XCTAssertTrue(texts(added).contains("1 still to be read"), "\(texts(added))")
+    }
+
     func testAStoppedRunWithNoSavingStartsTheSentenceProperly() {
         let list = SettledList(files: [row("a", .same), row("b", .notStarted)])
 
@@ -323,6 +334,45 @@ final class SettledListTests: XCTestCase {
         var file = row(name, .ready, kilobytes)
         file.estimatedBytes = guess * 1_000
         return file
+    }
+
+    func testAFileGivenANumberIsNotSaidToHaveTheSuffixAlone() {
+        var numbered = done("b", 3_000, 1_000)
+        numbered.delivered = URL(fileURLWithPath: "/files/Contracts/b-compressed-1.pdf")
+
+        let list = SettledList(files: [done("a", 3_000, 1_000), numbered])
+
+        XCTAssertEqual(list.placeDetail, "Beside the originals, with \u{201C}-compressed\u{201D} added to the name, "
+                       + "and a number where that name was taken.")
+    }
+
+    func testAStoppedRedoIsCountedApartFromTheFilesNotStarted() {
+        let list = SettledList(files: [done("a", 3_000, 1_000), done("b", 3_000, 1_000, .notRedone),
+                                       row("c", .notStarted)],
+                               armed: 1, startTitle: "Compress 1 \u{00B7} Recompress 1")
+
+        XCTAssertEqual(list.headline, "Stopped after 1 of 3 files")
+        XCTAssertEqual(texts(list), ["4 MB lighter so far", "the other file hasn't been touched", "1 not redone"])
+        XCTAssertEqual(titles(list), ["1 finished", "1 not redone", "1 not started"])
+        XCTAssertEqual(list.nextStep, .start(title: "Compress 1 \u{00B7} Recompress 1"))
+        XCTAssertEqual(list.mark, .stopped)
+    }
+
+    func testAStoppedRedoStillNamesTheFilesToBeRead() {
+        let list = SettledList(files: [done("a", 3_000, 1_000, .notRead), done("b", 3_000, 1_000, .notRedone)],
+                               armed: 1, startTitle: "Recompress 1 PDF")
+
+        XCTAssertEqual(texts(list), ["4 MB lighter so far", "1 not redone", "1 still to be read"])
+    }
+
+    func testStartIsSaidToAddTextToTheFinishedFilesStillUnread() {
+        let unread = done("a", 3_000, 1_000, .notRead)
+
+        let one = SettledList(files: [unread, ready("c", 3_200, guess: 1_400)])
+        let two = SettledList(files: [unread, done("b", 3_000, 1_000), ready("c", 3_200, guess: 1_400)])
+
+        XCTAssertEqual(one.placeDetail, "Text will also be added to the file you already did.")
+        XCTAssertEqual(two.placeDetail, "Text will also be added to 1 of the 2 files you already did.")
     }
 
     func testAddedFilesWaitAboveTheFinishedOnes() {
@@ -434,6 +484,93 @@ final class SettledListTests: XCTestCase {
                                       compress: .compressed(before: 90_000, after: 1_200)),
                   shippedBytes: 1_200, runnerUpBytes: nil)
         }
+    }
+
+    func testARedoThatAStopKeptFromRunningIsNotShownAsDone() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        compresses(env)
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await finished(env)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await finished(env)
+
+        XCTAssertEqual(model.standing(of: model.jobs[0]), .notRedone)
+        let words = QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished).meta
+        XCTAssertTrue(words.contains("Not redone at Smallest"), words)
+        model.preset = .balanced
+        XCTAssertEqual(model.standing(of: model.jobs[0]), .done, "nothing is left to redo")
+
+        model.preset = .smallestSize
+        model.compress()
+        try await finished(env)
+        XCTAssertEqual(model.standing(of: model.jobs[0]), .done)
+    }
+
+    func testAStoppedRedoOfScansWithAQuestionIsCountedAndStillAsks() async throws {
+        let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
+        let model = env.model
+        model.preset = .balanced
+        for index in 1...3 {
+            let url = env.input.deletingLastPathComponent().appendingPathComponent("scan\(index).pdf")
+            try FileManager.default.copyItem(at: env.input, to: url)
+            try await env.addRow(url)
+        }
+        model.compress()
+        try await finished(env)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount > 3 }
+        model.cancel()
+        await gate.open()
+        try await finished(env)
+
+        let list = model.settled
+        XCTAssertEqual(list.headline, "Stopped after 0 of 3 files")
+        XCTAssertEqual(list.details.map(\.text).filter { $0.contains("redone") || $0.contains("question") },
+                       ["3 not redone", "3 scans have a question for you"])
+        XCTAssertEqual(list.groups.map(\.kind), [.notRedone])
+        XCTAssertEqual(list.groups.first?.ids.count, 3)
+        XCTAssertEqual(list.nextStep, .start(title: "Recompress 3 PDFs"))
+        for job in model.jobs {
+            let row = QueueRowsView.describe(job: job, model: model, state: .finished, onChoose: { _ in })
+            guard case .question = row.trailing else { return XCTFail("the question can't be reached") }
+            XCTAssertTrue(row.meta.contains("Not redone at Smallest"), row.meta)
+        }
+    }
+
+    func testAStopIsForgottenOnceTheQualityIsPutBack() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        compresses(env)
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await finished(env)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
+        model.cancel()
+        await gate.open()
+        try await finished(env)
+
+        model.preset = .balanced
+        model.preset = .smallestSize
+
+        XCTAssertEqual(model.standing(of: model.jobs[0]), .done)
+        XCTAssertFalse(model.settled.headline.hasPrefix("Stopped"), model.settled.headline)
     }
 
     func testAFinishedRowPointsAtItsNewFile() async throws {

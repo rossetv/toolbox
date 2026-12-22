@@ -352,7 +352,8 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
-    private static let unclosed = "Unrecoverable error on closing pdfwrite device"
+    private static let unclosed = 
+        "GPL Ghostscript 10.07.1: ERROR: ioerror (-12) on closing pdfwrite device."
 
     /// A full disk can also leave gs reporting success with a cut-off file, which is only found out
     /// when the output is checked. The input is large enough that four times its size is well over
@@ -767,6 +768,47 @@ extension CompressEngineTests {
         XCTAssertEqual(Fixtures.attachedText(in: output), contents)
     }
 
+    /// A copy cut short, as on a full disk, must not be offered to the person. A large Ghostscript
+    /// result loses to the rebuild and parks the original; a tiny one wins and parks the rebuild.
+    func testAVersionCopiedShortIsNotOffered() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 1)
+        let results = [try Data(contentsOf: input), try TestSupport.tinyValidPDF(matching: input)]
+        for (index, result) in results.enumerated() {
+            let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: result),
+                                        copyVersion: { try Data(contentsOf: $0).dropLast().write(to: $1) })
+            let folder = input.deletingLastPathComponent()
+            let slot = folder.appendingPathComponent("slot-\(index).pdf")
+
+            let outcome = try await engine.compress(input, preset: .balanced,
+                                                    to: folder.appendingPathComponent("short-\(index).pdf"),
+                                                    alternateOutput: slot) { _ in }
+
+            guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+            XCTAssertNil(outcome.runnerUp, "run \(index)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: slot.path), "run \(index)")
+        }
+    }
+
+    /// The copy of a locked original comes out locked, and could then never be cleared away.
+    func testAParkedVersionIsNeverLocked() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 1)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)),
+                                    copyVersion: {
+            try FileManager.default.copyItem(at: $0, to: $1)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: $1.path)
+        })
+        let folder = input.deletingLastPathComponent()
+        let slot = folder.appendingPathComponent("slot.pdf")
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: slot.path) }
+
+        let outcome = try await engine.compress(input, preset: .balanced,
+                                                to: folder.appendingPathComponent("out.pdf"),
+                                                alternateOutput: slot) { _ in }
+
+        XCTAssertNotNil(outcome.runnerUp, "\(outcome)")
+        XCTAssertFalse(FileManager.default.isLocked(slot))
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)
@@ -918,8 +960,7 @@ extension CompressEngineTests {
         bmp.fill(CGRect(x: 90, y: Double(h) - 520, width: 420, height: 420))
         let image = bmp.makeImage()!
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("asym-bilevel-\(UUID().uuidString).pdf")
+        let url = try Fixtures.uniqueURL("asym-bilevel.pdf")
         var media = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = CGContext(url as CFURL, mediaBox: &media, nil)!
         pdf.beginPDFPage(nil)

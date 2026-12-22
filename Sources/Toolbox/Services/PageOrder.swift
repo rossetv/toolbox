@@ -78,33 +78,57 @@ extension PDFDocument {
         fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
     }
 
-    /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
-    /// document byte for byte. Ghostscript can cut one short and still report success.
-    func keepsAttachedFiles(of source: PDFDocument) -> Bool {
-        guard attachedFileCount >= source.attachedFileCount else { return false }
-        let expected = source.attachedFileDigests
-        return expected.isEmpty || expected.isSubset(of: attachedFileDigests)
+    /// False when an attached file is larger than `keepsAttachedFiles` will compare.
+    func canCompareAttachedFiles(largest: Int = largestComparedFile) -> Bool {
+        attachedFileDigests(largest: largest) != nil
     }
 
-    /// One digest for each different attached file, read one at a time as they can be large.
-    private var attachedFileDigests: Set<Data> {
+    static var largestComparedFile: Int { 200_000_000 }
+
+    /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
+    /// document byte for byte. Ghostscript can cut one short and still report success.
+    ///
+    /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
+    ///   bytes than this counts as not kept.
+    func keepsAttachedFiles(of source: PDFDocument, largest: Int = largestComparedFile) -> Bool {
+        guard attachedFileCount >= source.attachedFileCount,
+              let expected = source.attachedFileDigests(largest: largest) else { return false }
+        return expected.isEmpty
+            || attachedFileDigests(largest: largest).map(expected.isSubset) == true
+    }
+
+    /// One digest for each different attached file, read one at a time as they can be large. Nil
+    /// when one is larger than `largest`.
+    private func attachedFileDigests(largest: Int) -> Set<Data>? {
         var digests: Set<Data> = []
         var seen: Set<CGPDFStreamRef> = []
         for stream in (fileSpecifications + noteSpecifications).flatMap(Self.fileStreams)
         where seen.insert(stream).inserted {
-            autoreleasepool {
+            let small = autoreleasepool { () -> Bool in
+                // The size the file states, where it does, saves unpacking one that is too large.
+                let dictionary = CGPDFStreamGetDictionary(stream)
+                var parameters: CGPDFDictionaryRef?
+                var stated: CGPDFInteger = 0
+                if let dictionary, CGPDFDictionaryGetDictionary(dictionary, "Params", &parameters),
+                   let parameters, CGPDFDictionaryGetInteger(parameters, "Size", &stated),
+                   stated > largest {
+                    return false
+                }
                 var format = CGPDFDataFormat.raw
                 if let data = CGPDFStreamCopyData(stream, &format) {
+                    guard CFDataGetLength(data) <= largest else { return false }
                     digests.insert(Data(SHA256.hash(data: data as Data)))
                 } else {
                     // Core Graphics cannot decode it, so only its stored length can be compared.
                     var length: CGPDFInteger = 0
-                    if let dictionary = CGPDFStreamGetDictionary(stream) {
+                    if let dictionary {
                         CGPDFDictionaryGetInteger(dictionary, "Length", &length)
                     }
                     digests.insert(Data("undecoded \(length)".utf8))
                 }
+                return true
             }
+            guard small else { return nil }
         }
         return digests
     }
@@ -144,11 +168,16 @@ extension PDFDocument {
 
     /// The file specifications of the attachment notes on the pages.
     private var noteSpecifications: [CGPDFDictionaryRef] {
+        // Looking each page up by its number is slow in a long flat tree, so the tree is walked once.
+        // The lookup is left for a tree that disagrees with the page count.
+        let leaves = pageTreeLeaves()
+        let pages = leaves?.count == pageCount ? leaves ?? [] : (0..<pageCount).compactMap {
+            documentRef?.page(at: $0 + 1)?.dictionary
+        }
         var specifications: [CGPDFDictionaryRef] = []
-        for number in 0..<pageCount {
+        for page in pages {
             var notes: CGPDFArrayRef?
-            guard let page = documentRef?.page(at: number + 1)?.dictionary,
-                  CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
+            guard CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
             for index in 0..<CGPDFArrayGetCount(notes) {
                 var note: CGPDFDictionaryRef?
                 var specification: CGPDFDictionaryRef?

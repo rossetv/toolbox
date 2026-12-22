@@ -18,6 +18,7 @@ final class VersionStoreTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("version-store-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(root)
         let cache = RunnerUpStore(rootOverride: root)
         return (VersionStore(cache: cache), cache, root)
     }
@@ -351,7 +352,7 @@ final class VersionStoreTests: XCTestCase {
         let url = try file(root, "out.pdf", bytes: 100)
         XCTAssertFalse(store.isAsDelivered(url), "nothing is known about a file never noted")
 
-        store.noteDelivered(url)
+        store.noteDelivered(url, as: FileStamp(url))
         XCTAssertTrue(store.isAsDelivered(url))
 
         try Data(repeating: 0x42, count: 100).write(to: url, options: .atomic)
