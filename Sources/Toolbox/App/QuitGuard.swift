@@ -99,7 +99,10 @@ final class QuitGuard {
     }
 
     private static func ask(_ question: String) -> Bool {
-        alert(question).runModal() == .alertSecondButtonReturn
+        // macOS may refuse to bring a background app forward, so the Dock icon asks as well.
+        let attention = NSApp.isActive ? nil : NSApp.requestUserAttention(.criticalRequest)
+        defer { if let attention { NSApp.cancelUserAttentionRequest(attention) } }
+        return alert(question).runModal() == .alertSecondButtonReturn
     }
 
     static func alert(_ question: String) -> NSAlert {
