@@ -131,11 +131,17 @@ final class PageOriginTests: XCTestCase {
     /// so a page moved by a few hundredths of its size reads differently.
     private func corners(of image: CGImage) throws -> [Double] {
         let levels = try greyLevels(of: image)
-        return [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)].flatMap { left, top in
-            [(0.03, 0.03), (0.47, 0.03), (0.47, 0.47), (0.03, 0.47)].map { dx, dy in
-                levels[Int((top + dy) * Double(image.height))][Int((left + dx) * Double(image.width))]
+        let quadrants: [(left: Double, top: Double)] = [(0, 0), (0.5, 0), (0.5, 0.5), (0, 0.5)]
+        let insets: [(x: Double, y: Double)] = [(0.03, 0.03), (0.47, 0.03), (0.47, 0.47), (0.03, 0.47)]
+        var found: [Double] = []
+        for quadrant in quadrants {
+            for inset in insets {
+                let row = Int((quadrant.top + inset.y) * Double(image.height))
+                let column = Int((quadrant.left + inset.x) * Double(image.width))
+                found.append(levels[row][column])
             }
         }
+        return found
     }
 
     /// The box around everything drawn, as fractions of the page from its bottom left.
