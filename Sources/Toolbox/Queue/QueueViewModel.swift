@@ -939,8 +939,9 @@ final class QueueViewModel: ObservableObject {
         var done = readPages
         var left = 0.0
         var rows = 0
+        // A file with text of its own reads almost at once: it is left out of the figure and the rate.
         for id in runIDs where !runCompleted.contains(id) && !readRows.contains(id)
-            && effectiveVerbs(for: id).ocr {
+            && effectiveVerbs(for: id).ocr && inspections[id]?.hasTextLayer != true {
             let pages = Double(inspections[id]?.pageCount ?? 1)
             var read = 0.0
             if readingRows.contains(id), let span = legSpans[id],
@@ -2168,7 +2169,8 @@ final class QueueViewModel: ObservableObject {
     private func releaseOCRSlot(for id: ToolJob.ID) {
         readingRows.remove(id)
         readRows.insert(id)
-        if !Task.isCancelled, let span = legSpans[id], let pages = inspections[id]?.pageCount {
+        if !Task.isCancelled, let span = legSpans[id], inspections[id]?.hasTextLayer != true,
+           let pages = inspections[id]?.pageCount {
             readSeconds += Date().timeIntervalSince(span.began)
             readPages += Double(pages)
         }
