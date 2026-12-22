@@ -323,6 +323,25 @@ final class StubOCREngine: OCRing, @unchecked Sendable {
     }
 }
 
+/// Stands in for the estimator's sample compression: a fixed ratio per preset, at once. Turning
+/// the rebuild off makes every result a little larger, as it does for a scan.
+struct RatioEngine: Compressing {
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        let before = TestSupport.fileSize(input)
+        var percent: Int
+        switch preset {
+        case .smallestSize: percent = 30
+        case .balanced: percent = 50
+        case .maximumQuality: percent = 80
+        }
+        if rebuildScan == false { percent += 10 }
+        return .compressed(before: before, after: before * percent / 100)
+    }
+}
+
 struct TimedOut: Error, CustomStringConvertible {
     let seconds: TimeInterval
     var description: String { "condition not met within \(seconds)s" }
@@ -385,8 +404,9 @@ struct HeavyEnv {
         // The limit is generous because a loaded machine can overrun a short one, and an overrun
         // analysis gives no estimate, so no amount of waiting would recover it.
         let estimator = contentType.map {
-            CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget)
-        } ?? CompressEstimator(timeBudget: timeBudget)
+            CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget,
+                              engine: RatioEngine())
+        } ?? CompressEstimator(timeBudget: timeBudget, engine: RatioEngine())
         model = QueueViewModel(engine: stub, ocrEngine: ocrEngine ?? OCREngine(),
                                estimator: estimator,
                                store: RunnerUpStore(rootOverride: storeRoot),

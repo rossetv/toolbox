@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import Foundation
+import PDFKit
 
 /// Abstracts the PDF analysis calls `CompressEstimator` needs, so tests can inject a
 /// slow/misbehaving analyser and exercise the time box without waiting on real
@@ -18,168 +19,237 @@ protocol PDFAnalysing {
 
 extension PDFService: PDFAnalysing {}
 
-enum CompressEstimatorError: Error {
-    /// The input is missing, empty, or otherwise unreadable — analysis never starts.
-    case unreadable
-}
-
-/// Predicts a compressed file's size **before** Ghostscript runs, so the batch UI can show
-/// "~2.1 MB" next to a queued file (plan C.1).
+/// Predicts a compressed file's size **before** the run, so the batch UI can show "~2.1 MB" next
+/// to a queued file.
 ///
-/// Sample-based: classifies the document (`PDFService.classify`, itself page-sampled) and
-/// combines that with an image-payload-ratio heuristic derived from byte density per page —
-/// a plain vector/text page runs far below a typical PDF's per-page image payload, so density
-/// above that baseline is attributed to embedded images. Time-boxed: real per-file analysis is
-/// milliseconds, and the box only guards a pathological/huge input or a slow classifier. On
-/// overrun, or on any analysis failure, there is no estimate at all rather than a guess. The
-/// reduction figures are a concrete provisional baseline (mirrors `CompressPreset`'s own
-/// baseline) except `.scanColour` on the scan-rebuild path, which is measured against the real
-/// pipeline (see `scanColourRebuildReduction`).
+/// The prediction is measured, not assumed: the real engine compresses two sample pages (or the
+/// whole of a small file) and the source size is scaled by what that achieved. Time-boxed: on
+/// overrun, cancellation or any failure there is no estimate at all rather than a guess.
 struct CompressEstimator {
     private let analyser: PDFAnalysing
     private let timeBudget: TimeInterval
+    private let engine: (any Compressing)?
 
-    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 5) {
+    /// - Parameter engine: what compresses the sample; nil means the real engine.
+    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 10,
+         engine: (any Compressing)? = nil) {
         self.analyser = analyser
         self.timeBudget = timeBudget
+        self.engine = engine ?? (try? GhostscriptRunner()).map { CompressEngine(runner: $0) }
     }
 
-    /// A single analysis pass's result: the per-preset predictions, and the classification they
-    /// were derived from. When the analysis failed or overran its time box the classification is
-    /// nil and there are no estimates, so a caller that reasons about the engine path (R16) must
-    /// not assume one.
+    /// A single analysis pass's result: the per-preset predictions, and the document's
+    /// classification. The classification is nil when it failed or did not arrive within the time
+    /// box, so a caller that reasons about the engine path must not assume one. There can be a
+    /// classification and no estimates.
     struct Analysis {
         let contentType: PDFContentType?
         let estimates: [CompressPreset: SizeEstimate]
     }
 
-    /// Predictions for EVERY preset, from a single analysis pass.
+    /// Predictions for EVERY preset, from a single analysis pass, so that switching preset is a
+    /// dictionary lookup rather than a fresh analysis.
     ///
-    /// The costly part is inspecting the document (page count + content classification); the
-    /// per-preset arithmetic is trivial. Doing all three at once means switching preset is a
-    /// dictionary lookup rather than a fresh analysis — previously each switch re-analysed every
-    /// queued file, blanking the rows into their "analysing" state and making the list appear to
-    /// reload on every click.
+    /// Cancelling the calling task stops the sample, Ghostscript included.
     ///
-    /// - Parameter mrcEligible: the caller's half of `CompressEngine`'s own `wantsMRC` rule —
-    ///   the row's `rebuildScan` override, defaulted to `true` where the user has expressed no
-    ///   preference. The other two conjuncts (`.scanColour`, and a preset other than
-    ///   `.maximumQuality`) are this type's own to apply, because it is the one that classifies
-    ///   the document and it prices every preset in a single pass. Deliberately has NO default:
-    ///   the opt-out is only honest if every call site states it, and a defaulted parameter is
-    ///   how this input silently stops being passed.
+    /// - Parameter mrcEligible: the row's `rebuildScan` override, defaulted to `true` where the
+    ///   user has expressed no preference. Deliberately has NO default: the opt-out is only honest
+    ///   if every call site states it.
     func analyse(_ input: URL, mrcEligible: Bool) async -> Analysis {
+        // A stream rather than the task's value: awaiting the value would raise the sample's
+        // priority to the caller's.
+        let results = AsyncStream<Analysis> { continuation in
+            let work = Task.detached(priority: .utility) {
+                await Self.slots.acquire()
+                if !Task.isCancelled {
+                    await timeBoxed { await measure(input, mrcEligible: mrcEligible) { continuation.yield($0) } }
+                }
+                await Self.slots.release()
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in work.cancel() }
+        }
+        var latest = Analysis(contentType: nil, estimates: [:])
+        for await result in results { latest = result }
+        return latest
+    }
+
+    /// Cancels `work` once the time box, counted from now, runs out.
+    private func timeBoxed(_ work: @escaping @Sendable () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work() }
+            group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeBudget * 1_000_000_000)) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    /// Reports the classification as soon as it is known, then again with the estimates. Nothing
+    /// is reported once the task is cancelled.
+    private func measure(_ input: URL, mrcEligible: Bool,
+                         report: (Analysis) -> Void) async {
         let inputSize = Self.fileSize(input)
         let analyser = self.analyser
-        let measured = await Self.timeBoxed(seconds: timeBudget) {
-            try? Self.measure(input, inputSize: inputSize, analyser: analyser)
+        let inspected = await Self.offPool {
+            () -> (pages: Int, type: PDFContentType)? in
+            guard inputSize > 0, let pages = try? analyser.pageCount(input),
+                  let type = try? analyser.classify(input) else { return nil }
+            return (pages, type)
         }
-        var out: [CompressPreset: SizeEstimate] = [:]
-        if let measured {
+        guard let (pageCount, contentType) = inspected, !Task.isCancelled else { return }
+        report(Analysis(contentType: contentType, estimates: [:]))
+        guard let engine else { return }
+
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: work) }
+        do {
+            try fm.createDirectory(at: work, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            var sample = input
+            // A small file is cheap to run whole, and a sample's fixed overhead would skew it.
+            if pageCount > Self.samplePageCount, inputSize >= Self.smallFileBytes {
+                sample = work.appendingPathComponent("sample.pdf")
+                let target = sample
+                guard await Self.offPool({ Self.writeSample(of: input, type: contentType, to: target) })
+                else { return }
+            }
+            var estimates: [CompressPreset: SizeEstimate] = [:]
             for preset in CompressPreset.allCases {
-                out[preset] = Self.predict(measured, inputSize: inputSize, preset: preset,
-                                           mrcEligible: mrcEligible)
+                try Task.checkCancellation()
+                let outcome = try await engine.compress(
+                    sample, preset: preset, to: work.appendingPathComponent("\(preset.rawValue).pdf"),
+                    alternateOutput: nil, rebuildScan: mrcEligible ? nil : false,
+                    mrcReport: nil) { _ in }
+                let ratio = Double(outcome.finalBytes) / Double(outcome.originalBytes)
+                let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
+                estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)
+            }
+            try Task.checkCancellation()
+            report(Analysis(contentType: contentType, estimates: estimates))
+        } catch {
+            return
+        }
+    }
+
+    // MARK: sampling
+
+    private static let samplePageCount = 2
+    private static let smallFileBytes = 500_000
+
+    /// Writes the sample pages of `input` to `output`; false when it cannot.
+    private static func writeSample(of input: URL, type: PDFContentType, to output: URL) -> Bool {
+        guard let document = PDFDocument(url: input), !document.isLocked else { return false }
+        let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
+        guard pages.count == document.pageCount, !pages.isEmpty else { return false }
+
+        let sample = PDFDocument()
+        for index in sampleIndices(weights: pages.map(weight(of:))) {
+            guard let copy = pages[index].copy() as? PDFPage else { return false }
+            sample.insert(copy, at: sample.pageCount)
+        }
+        // The engine never rebuilds a bookmarked document, so a bookmark keeps the sample on the
+        // Ghostscript path when the whole file would stay on it.
+        if !mayRebuild(document, pages: pages, type: type), let first = sample.page(at: 0) {
+            let root = PDFOutline()
+            let child = PDFOutline()
+            child.label = "1"
+            child.destination = PDFDestination(page: first, at: .zero)
+            root.insertChild(child, at: 0)
+            sample.outlineRoot = root
+        }
+        return sample.write(to: output)
+    }
+
+    /// The pages at the middle of each equal share of the document's weight, so that pages with
+    /// pictures are sampled wherever they sit.
+    private static func sampleIndices(weights: [Int]) -> [Int] {
+        let total = Double(weights.reduce(0, +))
+        var chosen: Set<Int> = []
+        for share in 0..<samplePageCount {
+            let target = (Double(share) + 0.5) / Double(samplePageCount) * total
+            var sum = 0.0
+            if let index = weights.firstIndex(where: { sum += Double($0); return sum >= target }) {
+                chosen.insert(index)
             }
         }
-        return Analysis(contentType: measured?.contentType, estimates: out)
+        return chosen.sorted()
     }
 
-    /// What a single analysis pass yields — preset-independent.
-    struct Measurement {
-        let contentType: PDFContentType
-        let payloadRatio: Double
+    /// Whether the engine could rebuild the whole document, which a sample of it cannot tell.
+    private static func mayRebuild(_ document: PDFDocument, pages: [PDFPage],
+                                   type: PDFContentType) -> Bool {
+        guard document.outlineRoot == nil else { return false }
+        switch type {
+        case .scanColour:
+            return pages.count <= CompressEngine.maxMRCPages
+                && pages.allSatisfy { MRCClassifier.structure(of: $0) == .simpleSingleImage }
+        case .scanBilevel:
+            return pages.count <= CompressEngine.maxBilevelPages
+                && pages.allSatisfy { $0.annotations.isEmpty }
+        case .bornDigital, .mixedColour:
+            return false
+        }
     }
 
-    private static func measure(_ input: URL, inputSize: Int,
-                                analyser: PDFAnalysing) throws -> Measurement {
-        guard inputSize > 0 else { throw CompressEstimatorError.unreadable }
-        let pageCount = try analyser.pageCount(input)
-        let contentType = try analyser.classify(input)
-        let bytesPerPage = pageCount > 0 ? Double(inputSize) / Double(pageCount) : Double(inputSize)
-        let textBaselineBytesPerPage = 20_000.0
-        let payloadRatio = bytesPerPage > textBaselineBytesPerPage
-            ? 1.0 - (textBaselineBytesPerPage / bytesPerPage)
-            : 0.0
-        return Measurement(contentType: contentType, payloadRatio: payloadRatio)
-    }
-
-    private static func predict(_ m: Measurement, inputSize: Int,
-                                preset: CompressPreset, mrcEligible: Bool) -> SizeEstimate {
-        // `CompressEngine.compress`'s own `wantsMRC` conjunction, re-derived from the inputs this
-        // type has: the row's opt-out, the classification, and the preset (MRC never runs at
-        // `.maximumQuality` — MRC D3). All three, or the document is priced on the gs-only path.
-        let rebuilds = mrcEligible && m.contentType == .scanColour && preset != .maximumQuality
-        let table = rebuilds ? scanColourRebuildReduction : baseReduction[m.contentType]
-        let base = table?[preset] ?? 0.2
-        let reduction = m.contentType == .bornDigital ? base : base * (0.3 + 0.7 * m.payloadRatio)
-        let predicted = max(1, Int(Double(inputSize) * (1 - reduction)))
-        return SizeEstimate(predictedBytes: predicted, isFallback: false)
-    }
-
-    /// `.scanColour` on the scan-rebuild path (spec §6.7) — the ONE table here MEASURED against
-    /// the engine rather than assumed. `baseReduction`'s `.scanColour` row prices the gs-only
-    /// path a rebuild opt-out leaves and stays where it was; pricing a rebuilt scan from it made
-    /// the design's own figures unreachable, which is the defect §6.7 names.
-    ///
-    /// Derived by running the real pipeline (bundled gs + the Rung-3 race and its D7 gate) over
-    /// the repo's `.scanColour` fixtures and the private corpus, then fitting one untempered
-    /// constant per preset to each set's median delivered reduction. The tempered prediction
-    /// (`base * (0.3 + 0.7 * payloadRatio)`) lands within ±25% of the measured median for
-    /// `.balanced` and within ±15% for `.smallestSize`, relative — no single `.balanced` constant
-    /// reaches ±15% on both sets, because the fixtures are raw bitmaps that gs alone crushes ~99%
-    /// while a real scan delivers less. `.balanced` is within 1% of the median of the documents
-    /// where the hybrid ACTUALLY shipped.
-    ///
-    /// No `.maximumQuality` entry, and the branch above cannot ask for one: the rebuild never
-    /// runs at that preset (MRC D3), so its figure stays the gs-only 0.12 in `baseReduction` —
-    /// one home for that number, not two that can drift apart.
-    private static let scanColourRebuildReduction: [CompressPreset: Double] = [
-        .balanced: 0.82,
-        .smallestSize: 0.90,
-    ]
-
-    private static let baseReduction: [PDFContentType: [CompressPreset: Double]] = [
-        .bornDigital: [.maximumQuality: 0.05, .balanced: 0.10, .smallestSize: 0.15],
-        .mixedColour: [.maximumQuality: 0.10, .balanced: 0.35, .smallestSize: 0.55],
-        .scanColour: [.maximumQuality: 0.12, .balanced: 0.45, .smallestSize: 0.65],
-        .scanBilevel: [.maximumQuality: 0.05, .balanced: 0.20, .smallestSize: 0.30],
-    ]
-
-    // MARK: time-boxing
-
-    /// Most analyses that may run at once, process-wide.
-    ///
-    /// One estimate is scheduled per file the user drops, and an image-dominated document's
-    /// analysis holds a full-page raster (`PDFService.classify` renders at 1500 px) while it runs —
-    /// so without a bound the peak is set by the drop size, which is exactly the input-scaled
-    /// growth every sibling path here bounds by a named constant (`CompressEngine.maxBilevelPixels`,
-    /// `maxBilevelPages`, `maxMRCPages`). Same figure as `ToolQueue`'s batch cap, for the same
-    /// reason: it is what the machine can genuinely work on at once.
-    static let maxConcurrentEstimates = SystemInfo.performanceCoreCount
-
-    /// The bounded pool every analysis runs on. Static so the bound holds across estimator
-    /// instances (each `QueueViewModel` builds its own).
-    private static let analysisQueue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = maxConcurrentEstimates
-        queue.qualityOfService = .utility
-        return queue
-    }()
-
-    /// Races `work` against a deadline off the Swift concurrency cooperative pool (mirrors
-    /// `GhostscriptRunner`'s continuation bridge) and returns whichever finishes first. The
-    /// `seconds` count from when `work` starts, so a long line for a slot costs no file its
-    /// estimate.
-    /// A `work` that overruns keeps running to completion in the background; its (now-unused)
-    /// result is simply discarded.
-    private static func timeBoxed<T>(seconds: TimeInterval, work: @escaping () -> T?) async -> T? {
-        await withCheckedContinuation { continuation in
-            let once = OnceContinuation(continuation)
-            analysisQueue.addOperation {
-                DispatchQueue.global(qos: .utility)
-                    .asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
-                once.resume(work())
+    /// A rough size for a page: a base for its text, plus its pictures' stored bytes. Nothing is
+    /// decoded.
+    private static func weight(of page: PDFPage) -> Int {
+        let base = 2000
+        var node = page.pageRef?.dictionary
+        // Resources may be inherited from the page tree; the depth limit guards a cyclic one.
+        for _ in 0..<8 {
+            guard let dictionary = node else { break }
+            var resources: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(dictionary, "Resources", &resources), let resources {
+                return base + imageBytes(in: resources, formDepth: 2)
             }
+            var parent: CGPDFDictionaryRef?
+            node = CGPDFDictionaryGetDictionary(dictionary, "Parent", &parent) ? parent : nil
+        }
+        return base
+    }
+
+    private static func imageBytes(in resources: CGPDFDictionaryRef, formDepth: Int) -> Int {
+        var xobjects: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects), let xobjects else { return 0 }
+        var bytes = 0
+        CGPDFDictionaryApplyBlock(xobjects, { _, value, _ in
+            var stream: CGPDFStreamRef?
+            guard CGPDFObjectGetValue(value, .stream, &stream), let stream,
+                  let dictionary = CGPDFStreamGetDictionary(stream) else { return true }
+            var subtype: UnsafePointer<Int8>?
+            guard CGPDFDictionaryGetName(dictionary, "Subtype", &subtype), let subtype else { return true }
+            if strcmp(subtype, "Image") == 0 {
+                var length = 0
+                if CGPDFDictionaryGetInteger(dictionary, "Length", &length) {
+                    bytes += min(max(0, length), 1 << 32)
+                }
+            } else if formDepth > 0, strcmp(subtype, "Form") == 0 {
+                var inner: CGPDFDictionaryRef?
+                if CGPDFDictionaryGetDictionary(dictionary, "Resources", &inner), let inner {
+                    bytes += imageBytes(in: inner, formDepth: formDepth - 1)
+                }
+            }
+            return true
+        }, nil)
+        return bytes
+    }
+
+    // MARK: limits
+
+    /// Most samples that may run at once, process-wide: one estimate is scheduled per dropped
+    /// file, and a big drop must not make the Mac busy.
+    static let maxConcurrentEstimates = 2
+
+    /// Static so the bound holds across estimator instances.
+    private static let slots = SampleSlots(free: maxConcurrentEstimates)
+
+    /// Keeps blocking PDF work off the cooperative pool, at the sample's low priority.
+    private static func offPool<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
         }
     }
 
@@ -188,22 +258,29 @@ struct CompressEstimator {
     }
 }
 
-/// Resumes a checked continuation at most once — whichever of two racing callbacks fires
-/// first wins; the other is a no-op.
-private final class OnceContinuation<T> {
-    private let continuation: CheckedContinuation<T, Never>
-    private let lock = NSLock()
-    private var resumed = false
+/// A first-come, first-served count of free sample slots. A cancelled waiter still takes its turn
+/// and hands the slot straight back.
+private actor SampleSlots {
+    private var free: Int
+    private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(_ continuation: CheckedContinuation<T, Never>) {
-        self.continuation = continuation
+    init(free: Int) {
+        self.free = free
     }
 
-    func resume(_ value: T) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !resumed else { return }
-        resumed = true
-        continuation.resume(returning: value)
+    func acquire() async {
+        if free > 0 {
+            free -= 1
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    func release() {
+        if waiting.isEmpty {
+            free += 1
+        } else {
+            waiting.removeFirst().resume()
+        }
     }
 }

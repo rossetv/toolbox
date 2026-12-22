@@ -299,7 +299,8 @@ final class QueueViewModelTests: XCTestCase {
         // `~/Library/Application Support/Toolbox/history.json`.
         let historyRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("history-\(UUID().uuidString)", isDirectory: true)
-        let model = QueueViewModel(history: HistoryStore(directory: historyRoot))
+        let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()),
+                                   history: HistoryStore(directory: historyRoot))
         XCTAssertNil(model.loadError, "Ghostscript should resolve from the test host bundle")
 
         // Three distinct basenames: a shared output folder collision-avoidance race between
@@ -372,7 +373,7 @@ final class QueueViewModelTests: XCTestCase {
     }
 
     func testChangingPresetReestimatesQueuedJobs() async throws {
-        let model = QueueViewModel()
+        let model = QueueViewModel(estimator: CompressEstimator(engine: RatioEngine()))
         let input = try Fixtures.imagePDF()
         model.add([input])
 
