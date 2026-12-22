@@ -180,6 +180,8 @@ struct CompressEstimator {
 
         let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
         guard pages.count == document.pageCount else { return nil }
+        // Attached files belong to no page, so a sample's ratio says nothing about them.
+        if hasAttachments(document, pages: pages) { return size < smallFileBytes ? input : nil }
 
         let sample = PDFDocument()
         for index in sampleIndices(weights: pages.map(weight(of:)), count: count) {
@@ -221,6 +223,32 @@ struct CompressEstimator {
         case .scanColour: return mrcEligible && CompressEngine.canRebuildMRC(document)
         case .scanBilevel: return CompressEngine.canRebuildBilevel(document)
         case .bornDigital, .mixedColour: return false
+        }
+    }
+
+    /// Whether files are attached, to the document itself or as a note on a page.
+    private static func hasAttachments(_ document: PDFDocument, pages: [PDFPage]) -> Bool {
+        var names: CGPDFDictionaryRef?, files: CGPDFDictionaryRef?
+        if let catalog = document.documentRef?.catalog,
+           CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
+           CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files {
+            for key in ["Names", "Kids"] {
+                var entries: CGPDFArrayRef?
+                if CGPDFDictionaryGetArray(files, key, &entries), let entries,
+                   CGPDFArrayGetCount(entries) > 0 { return true }
+            }
+        }
+        return pages.contains { page in
+            var notes: CGPDFArrayRef?
+            guard let dictionary = page.pageRef?.dictionary,
+                  CGPDFDictionaryGetArray(dictionary, "Annots", &notes), let notes else { return false }
+            return (0..<CGPDFArrayGetCount(notes)).contains { index in
+                var note: CGPDFDictionaryRef?
+                var subtype: UnsafePointer<Int8>?
+                guard CGPDFArrayGetDictionary(notes, index, &note), let note,
+                      CGPDFDictionaryGetName(note, "Subtype", &subtype), let subtype else { return false }
+                return strcmp(subtype, "FileAttachment") == 0
+            }
         }
     }
 
