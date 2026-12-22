@@ -25,8 +25,13 @@ final class PageBoxTests: XCTestCase {
         return (outcome, output)
     }
 
+    /// On macOS 15 a page whose document is gone counts its characters one off.
+    private var opened: [PDFDocument] = []
+
     private func onlyPage(_ url: URL) throws -> PDFPage {
-        try XCTUnwrap(PDFDocument(url: url)?.page(at: 0), "nothing was delivered")
+        let document = try XCTUnwrap(PDFDocument(url: url), "nothing was delivered")
+        opened.append(document)
+        return try XCTUnwrap(document.page(at: 0))
     }
 
     private func scan(colour: Bool = false, rotation: Int = 0, overlay: String = "", font: String = "Helvetica",
