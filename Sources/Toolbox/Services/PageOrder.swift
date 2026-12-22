@@ -47,6 +47,19 @@ extension PDFDocument {
         }
     }
 
+    /// Whether files are attached to the document as a whole (not through an annotation on a page).
+    var hasAttachedFiles: Bool {
+        var names: CGPDFDictionaryRef?
+        var files: CGPDFDictionaryRef?
+        guard let catalog = documentRef?.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
+              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &files), let files else { return false }
+        return ["Names", "Kids"].contains { key in
+            var entries: CGPDFArrayRef?
+            return CGPDFDictionaryGetArray(files, key, &entries) && entries.map(CGPDFArrayGetCount) ?? 0 > 0
+        }
+    }
+
     /// The page dictionaries in page-tree order, or nil when the tree is damaged. The same node may
     /// legally appear twice, so cycles are stopped by the limits, not by remembering nodes.
     private func pageTreeLeaves() -> [CGPDFDictionaryRef]? {

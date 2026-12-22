@@ -457,6 +457,16 @@ extension CompressEngineTests {
         XCTAssertEqual(try Data(contentsOf: input), original, "the original is never written to")
     }
 
+    /// The rebuild would win on size, and cannot carry an attached file over.
+    func testABlackAndWhiteScanKeepsItsAttachedFile() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.greyscaleScanPDF())
+        let output = input.deletingLastPathComponent().appendingPathComponent("attached-out.pdf")
+
+        _ = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
+
+        XCTAssertEqual(Fixtures.attachedText(in: output), "kept")
+    }
+
     /// Size race, both directions, via a stubbed gs candidate of a chosen size. Rung 2's CCITT
     /// rebuild ships only when it beats the gs output, else gs ships — the guard that makes opening
     /// Rung 2 to more scans safe. Both directions of the *numeric* race, with the gs candidate

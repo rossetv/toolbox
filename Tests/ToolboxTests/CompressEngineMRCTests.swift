@@ -253,6 +253,21 @@ final class CompressEngineRoutingTests: XCTestCase {
         }
     }
 
+    /// The rebuilt pages could not carry the attached file, so there is no rebuilt version at all,
+    /// neither delivered nor offered.
+    func testAColourScanWithAnAttachedFileIsNotRebuilt() async throws {
+        let input = try Fixtures.attaching("kept", to: Fixtures.colourTextScanPDF(pages: 1))
+        let engine = CompressEngine(runner: try GhostscriptRunner())
+        let (output, alternate) = try makeOutputURLs()
+
+        let outcome = try await engine.compress(input, preset: .balanced, to: output,
+                                                alternateOutput: alternate) { _ in }
+
+        XCTAssertEqual(outcome.shippedVariant, .plain)
+        XCTAssertNil(outcome.runnerUp)
+        XCTAssertEqual(Fixtures.attachedText(in: output), "kept")
+    }
+
     /// The parked version can become the user's file, so a gs output that would not be delivered is
     /// not offered either.
     func testADamagedGsOutputIsNotOfferedBesideTheHybrid() async throws {

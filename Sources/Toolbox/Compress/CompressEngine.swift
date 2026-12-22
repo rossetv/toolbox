@@ -443,7 +443,8 @@ struct CompressEngine {
         // common way a scan reaches Rung 2 with text is this app's own OCR having added it, and
         // silently stripping that would be a regression. Bookmarks: a fresh document cannot hold an
         // outline, so a bookmarked scan takes gs.
-        guard document.outlineRoot == nil else { return nil }
+        // Attached files belong to the document, not to a page, so they decline for the same reason.
+        guard document.outlineRoot == nil, !document.hasAttachedFiles else { return nil }
 
         var pages: [BilevelPDFComposer.Page] = []
         pages.reserveCapacity(document.pageCount)
@@ -564,10 +565,10 @@ struct CompressEngine {
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
         guard let document = PDFDocument.inPageOrder(input), document.pageCount > 0,
               document.pageCount <= Self.maxMRCPages,
-              // The composed output is a fresh document: bookmarks cannot be carried, so a
-              // bookmarked scan must take the gs path or it silently loses its outline — the same
-              // guard, for the same reason, as `bilevelCompress`.
-              document.outlineRoot == nil else { return nil }
+              // The composed output is a fresh document: bookmarks and attached files cannot be
+              // carried, so a scan with either must take the gs path or it silently loses them —
+              // the same guard, for the same reason, as `bilevelCompress`.
+              document.outlineRoot == nil, !document.hasAttachedFiles else { return nil }
 
         // R2 structural sweep first — cheap, and one complex page kills the whole attempt before
         // any rasterising, because the fallback path rasterises and rasterising text is destruction.

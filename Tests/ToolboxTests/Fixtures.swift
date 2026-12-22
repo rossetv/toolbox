@@ -297,6 +297,63 @@ enum Fixtures {
         return url
     }
 
+    /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole.
+    static func attaching(_ contents: String, to source: URL) throws -> URL {
+        var data = try Data(contentsOf: source)
+        func last(_ pattern: String) throws -> Int {
+            let text = String(decoding: data, as: Unicode.ASCII.self)
+            let regex = try NSRegularExpression(pattern: pattern)
+            guard let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+                  let range = Range(match.range(at: 1), in: text), let value = Int(text[range]) else {
+                throw FixtureError.missingResource
+            }
+            return value
+        }
+        let size = try last(#"/Size (\d+)"#), root = try last(#"/Root (\d+) 0 R"#)
+        let pages = try last(#"/Pages (\d+) 0 R"#), previous = try last(#"startxref\s+(\d+)"#)
+        var sections = ""
+        for (number, body) in [
+            (root, "<< /Type /Catalog /Pages \(pages) 0 R /Names << /EmbeddedFiles << /Names "
+                + "[(note.txt) \(size) 0 R] >> >> >>"),
+            (size, "<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F \(size + 1) 0 R >> >>"),
+            (size + 1, "<< /Type /EmbeddedFile /Length \(contents.utf8.count) >>\nstream\n"
+                + "\(contents)\nendstream"),
+        ] {
+            data.append(Data("\n".utf8))
+            sections += String(format: "%d 1\n%010d 00000 n \n", number, data.count)
+            data.append(Data("\(number) 0 obj\n\(body)\nendobj".utf8))
+        }
+        data.append(Data("\n".utf8))
+        let table = data.count
+        data.append(Data(("xref\n\(sections)trailer\n<< /Size \(size + 2) /Root \(root) 0 R "
+            + "/Prev \(previous) >>\nstartxref\n\(table)\n%%EOF\n").utf8))
+        let url = try uniqueURL("attached.pdf")
+        try data.write(to: url)
+        return url
+    }
+
+    /// The contents of the first file attached to the document at `url` as a whole.
+    static func attachedText(in url: URL) -> String? {
+        var names: CGPDFDictionaryRef?, tree: CGPDFDictionaryRef?, entries: CGPDFArrayRef?
+        var spec: CGPDFDictionaryRef?, files: CGPDFDictionaryRef?, stream: CGPDFStreamRef?
+        // Ghostscript puts the entries one level down, under /Kids.
+        func leaf(of tree: CGPDFDictionaryRef) -> CGPDFDictionaryRef {
+            var kids: CGPDFArrayRef?, first: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetArray(tree, "Kids", &kids), let kids,
+                  CGPDFArrayGetDictionary(kids, 0, &first), let first else { return tree }
+            return first
+        }
+        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
+              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &tree), let tree,
+              CGPDFDictionaryGetArray(leaf(of: tree), "Names", &entries), let entries,
+              CGPDFArrayGetDictionary(entries, 1, &spec), let spec,
+              CGPDFDictionaryGetDictionary(spec, "EF", &files), let files,
+              CGPDFDictionaryGetStream(files, "F", &stream), let stream else { return nil }
+        var format = CGPDFDataFormat.raw
+        return CGPDFStreamCopyData(stream, &format).map { String(decoding: $0 as Data, as: UTF8.self) }
+    }
+
     /// A user-password-protected PDF — opens locked (`PDFDocument.isLocked == true`).
     static func encryptedPDF(userPassword: String = "secret") throws -> URL {
         let url = try uniqueURL("encrypted.pdf")
