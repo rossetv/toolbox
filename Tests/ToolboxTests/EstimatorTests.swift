@@ -444,6 +444,39 @@ final class EstimatorTests: XCTestCase {
                        Int((Double(TestSupport.fileSize(input)) * 0.3).rounded()))
     }
 
+    @MainActor
+    func testAnEstimateThatWasCancelledWritesNoMoreFigures() async throws {
+        let gate = ThreadGate(), secondRun = DispatchSemaphore(value: 0), runs = Runs()
+        defer { gate.open() }
+        let model = try queue(engine: ScriptedEngine { _, _ in
+            let run = runs.next()
+            if run == 1 {
+                await withCheckedContinuation { done in
+                    DispatchQueue.global().async { gate.wait(); done.resume() }
+                }
+            } else {
+                if run == 2 { secondRun.signal() }
+                try await Task.sleep(nanoseconds: 3_600_000_000_000)
+            }
+            return .compressed(before: 1000, after: 500)
+        })
+        defer { model.jobs.forEach(model.remove) }
+        model.add([try Fixtures.bornDigitalPDF(pages: 1)])
+        try await waitUntil(timeout: patience) {
+            gate.waiting == 1 && model.jobs.first.map { model.analysis(for: $0) != nil } == true
+        }
+        let job = try XCTUnwrap(model.jobs.first)
+
+        // Nothing suspends from here to the override, so the first figure is on its way to the row,
+        // but not yet on it, when the estimate is cancelled.
+        gate.open()
+        XCTAssertEqual(blockThread(until: secondRun), .success)
+        model.setOverride(RowOverride(rebuildScan: false), for: job.id)
+        try await waitUntil(timeout: patience) { runs.count == 3 }
+
+        XCTAssertEqual(model.analysis(for: job)?.estimates.isEmpty, true)
+    }
+
     // MARK: against the real engine
 
     func testPhotosOnUnevenPagesAreEstimatedCloseToTheRealResult() async throws {
@@ -541,6 +574,17 @@ final class EstimatorTests: XCTestCase {
         private var counts: [Int] = []
         func add(_ count: Int) { lock.withLock { counts.append(count) } }
         func takeAll() -> [Int] { lock.withLock { defer { counts = [] }; return counts } }
+    }
+
+    private final class Runs: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _count = 0
+        var count: Int { lock.withLock { _count } }
+        func next() -> Int { lock.withLock { _count += 1; return _count } }
+    }
+
+    private func blockThread(until semaphore: DispatchSemaphore) -> DispatchTimeoutResult {
+        semaphore.wait(timeout: .now() + patience)
     }
 
     @MainActor

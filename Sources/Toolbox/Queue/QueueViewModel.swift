@@ -2207,6 +2207,8 @@ final class QueueViewModel: ObservableObject {
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
                                                          keepsRebuilt: self.rebuildWithoutAsking,
                                                          first: self.effectivePreset(for: job.id)) {
+                // What was on its way at the cancel describes a file or settings the row has left.
+                guard !Task.isCancelled else { return }
                 latest = analysis
                 // A row being priced again keeps its old figures until there is a new one.
                 if self.analyses[job.id] == nil || !latest.estimates.isEmpty { self.analyses[job.id] = latest }
