@@ -78,27 +78,6 @@ extension PDFDocument {
         fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
     }
 
-    /// How many notes on the pages hold an attached file.
-    var attachmentNoteCount: Int {
-        noteSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
-    }
-
-    /// The name and stored length of every attached file, without unpacking any.
-    var attachedFileList: [String] {
-        (fileSpecifications + noteSpecifications).compactMap { specification -> String? in
-            guard let stream = Self.fileStreams(of: specification).first else { return nil }
-            var name: CGPDFStringRef?
-            if !CGPDFDictionaryGetString(specification, "UF", &name) {
-                CGPDFDictionaryGetString(specification, "F", &name)
-            }
-            var length: CGPDFInteger = 0
-            if let dictionary = CGPDFStreamGetDictionary(stream) {
-                CGPDFDictionaryGetInteger(dictionary, "Length", &length)
-            }
-            return "\(name.flatMap { CGPDFStringCopyTextString($0) as String? } ?? "") \(length)"
-        }.sorted()
-    }
-
     /// False when an attached file is larger than `keepsAttachedFiles` will compare.
     func canCompareAttachedFiles(largest: Int = largestComparedFile) -> Bool {
         attachedFileDigests(largest: largest) != nil
