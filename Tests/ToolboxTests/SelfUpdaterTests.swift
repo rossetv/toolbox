@@ -1177,9 +1177,7 @@ final class SelfUpdaterTests: XCTestCase {
         let relaunches = RelaunchLog()
         let guardian = QuitGuard()
         var reply: Bool?
-        var relaunchedFirst = false
-        // The real reply ends the process, so only a relaunch before it can happen.
-        guardian.finishQuit = { reply = $0; relaunchedFirst = !relaunches.recorded.isEmpty }
+        guardian.finishQuit = { reply = $0 }
         let updater = try makeUpdater(bundle: bundle, relaunches: relaunches, rename: { from, to in
             DispatchQueue.main.sync { MainActor.assumeIsolated { _ = guardian.shouldTerminate() } }
             try SelfUpdater.moveItem(from, to)
@@ -1192,7 +1190,8 @@ final class SelfUpdaterTests: XCTestCase {
 
         XCTAssertEqual(reply, true)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.newVersion)
-        XCTAssertFalse(relaunchedFirst, "the person asked to quit, so nothing opens the app again")
+        XCTAssertEqual(relaunches.recorded, [], "the person asked to quit, so nothing opens the app again")
+        XCTAssertTrue(updater.quitIsWaiting(), "an install still returning must not relaunch after the reply")
     }
 
     /// Not `async`: the question has to be able to run the main loop while it waits for an

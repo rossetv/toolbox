@@ -89,8 +89,10 @@ final class QuitGuard {
             MainActor.assumeIsolated {
                 guard let self, isOver() else { return }
                 timer.invalidate()
-                self.isHandlingQuit = false
-                self.finishQuit(mayQuit())
+                let quits = mayQuit()
+                // Held on a yes: the process is going, and nothing may reopen it on the way out.
+                self.isHandlingQuit = quits
+                self.finishQuit(quits)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
