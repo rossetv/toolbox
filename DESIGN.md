@@ -513,7 +513,10 @@ form fields can’t be filled in any more." A versions
 
 **Footer.** Where the new files are — "Saved as {name}" or "{n} new files in {folder}",
 with a line saying whether that is beside the originals — and the next step, the one
-filled button:
+filled button. The line says "with “-compressed” added to the name", adding ", and a number where
+that name was taken" where any has one. With files added, it says that the files already done stay
+as they are, or, where Start will read some, "Text will also be added to {n} of the {m} files you
+already did."
 
 | Waiting | Next step | Beside it |
 |---|---|---|

@@ -346,6 +346,16 @@ final class SettledListTests: XCTestCase {
                        + "and a number where that name was taken.")
     }
 
+    func testStartIsSaidToAddTextToTheFinishedFilesStillUnread() {
+        let unread = done("a", 3_000, 1_000, .notRead)
+
+        let one = SettledList(files: [unread, ready("c", 3_200, guess: 1_400)])
+        let two = SettledList(files: [unread, done("b", 3_000, 1_000), ready("c", 3_200, guess: 1_400)])
+
+        XCTAssertEqual(one.placeDetail, "Text will also be added to the file you already did.")
+        XCTAssertEqual(two.placeDetail, "Text will also be added to 1 of the 2 files you already did.")
+    }
+
     func testAddedFilesWaitAboveTheFinishedOnes() {
         let list = SettledList(files: five() + [ready("Garden", 6_200, guess: 2_100),
                                                 ready("Fence", 3_200, guess: 1_400)])

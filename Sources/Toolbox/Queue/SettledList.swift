@@ -346,7 +346,12 @@ struct SettledList: Equatable {
         let made = rows.made
         if !rows.ready.isEmpty {
             // "Stay as they are" would be untrue of rows about to be redone.
-            let stays = made.isEmpty || armed > 0 ? nil
+            // Start reads these as well, so they do not stay as they are.
+            let unread = rows.notRead.count
+            let stays = unread > 0
+                ? "Text will also be added to " + (made.count == 1 ? "the file you already did."
+                    : "\(unread) of the \(made.count) files you already did.")
+                : made.isEmpty || armed > 0 ? nil
                 : made.count == 1 ? "The file you already did stays as it is."
                 : "The \(made.count) files you already did stay as they are."
             return (estimate(rows.ready + rows.notStarted), stays ?? readyNote)
