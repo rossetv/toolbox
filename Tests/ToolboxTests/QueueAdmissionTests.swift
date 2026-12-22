@@ -645,6 +645,16 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertTrue(note.contains("no longer available"), note)
     }
 
+    func testAVersionChosenAfterTheOriginalWasReplacedIsMeasuredAgainstItsSizeNow() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        let replacement = try Data(contentsOf: try Fixtures.blankPDF())
+        try replacement.write(to: env.input, options: .atomic)
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        XCTAssertEqual(env.model.displayedSizes(for: job)?.before, replacement.count)
+    }
 
     // MARK: removing and cancelling around work in flight
 

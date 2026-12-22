@@ -3177,6 +3177,9 @@ final class QueueViewModel: ObservableObject {
     /// Make the version parked in `slot` the delivered one. A delivered file the user has changed
     /// stays where it is, and the version is written under a new name.
     private func makeShipped(_ slot: VersionSlot, for job: ToolJob) async throws {
+        let original = job.url
+        // The original may have been replaced since the version was made.
+        let now = try? await offloadBlocking { FileStamp(original) }
         guard let row = versionStore.versions(for: job.id), let shipped = row.shipped,
               let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
         if holdsUsersWork(shipped.url) {
@@ -3193,6 +3196,7 @@ final class QueueViewModel: ObservableObject {
             versionStore.noteDelivered(shipped.url)
             clearNotesSettledBySwitch(job.id)
         }
+        if let now, now != parked.source { versionStore.setOriginalBytes(now.size, for: job.id) }
     }
 
     private static let notSearchablePrefix = "Not searchable — "
