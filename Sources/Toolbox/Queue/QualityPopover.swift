@@ -14,18 +14,26 @@ import SwiftUI
 struct QualityPopover: View {
     @ObservedObject var model: QueueViewModel
 
+    static let width: CGFloat = 330
+
     var body: some View {
-        PopoverChrome(width: 330) {
+        Self.presetList(rows: Self.rows(for: model), selected: model.preset) { model.preset = $0 }
+    }
+
+    /// Takes the rows ready-made, so each file's size is read once per redraw, not once per preset.
+    static func presetList(rows: [RowInput], selected: CompressPreset,
+                           select: @escaping (CompressPreset) -> Void) -> some View {
+        PopoverChrome(width: width) {
             VStack(spacing: 1) {
                 ForEach(CompressPreset.allCases) { preset in
                     RadioRow(
                         title: preset.title,
-                        subtitle: Self.subtitle(for: preset),
-                        isSelected: model.preset == preset,
-                        trailingValue: Self.totalText(rows: rows, candidate: preset),
+                        subtitle: subtitle(for: preset),
+                        isSelected: selected == preset,
+                        trailingValue: totalText(rows: rows, candidate: preset),
                         badge: preset == .balanced ? "RECOMMENDED" : nil,
                         showsUnselectedIndicator: false,
-                        action: { model.preset = preset }
+                        action: { select(preset) }
                     )
                 }
             }
@@ -33,12 +41,13 @@ struct QualityPopover: View {
         }
     }
 
-    /// Every row's own override preset (nil = follows the batch) plus its analysis, decoupled
-    /// from `ToolJob` so the pure total below is directly testable.
-    private var rows: [RowInput] {
-        model.jobs.map { RowInput(overridePreset: model.overrides[$0.id]?.preset,
-                                  estimates: model.analysis(for: $0)?.estimates,
-                                  inputBytes: QueueByteFormat.size(of: $0.url)) }
+    /// Every pending row's own override preset (nil = follows the batch) plus its analysis,
+    /// decoupled from `ToolJob` so the pure total below is directly testable. A finished row is
+    /// not run again, so it has no part in the total.
+    static func rows(for model: QueueViewModel) -> [RowInput] {
+        model.pendingJobs.map { RowInput(overridePreset: model.overrides[$0.id]?.preset,
+                                         estimates: model.analysis(for: $0)?.estimates,
+                                         inputBytes: QueueByteFormat.size(of: $0.url)) }
     }
 
     struct RowInput {
@@ -61,12 +70,15 @@ struct QualityPopover: View {
     }
 
     /// The predicted total, or the files' own size, marked "total", while it cannot be predicted.
+    /// A dash when there is nothing to add up, or a size cannot be read.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
+        guard !rows.isEmpty else { return "—" }
         if let predicted = batchTotal(rows: rows, candidate: candidate) {
             return QueueByteFormat.string(predicted)
         }
-        let before = rows.compactMap(\.inputBytes).reduce(0, +)
-        return "\(QueueByteFormat.string(before)) total"
+        let sizes = rows.compactMap(\.inputBytes)
+        guard sizes.count == rows.count else { return "—" }
+        return "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
     }
 
     /// Copy verbatim from the handoff (screen 04).

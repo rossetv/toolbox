@@ -64,6 +64,23 @@ final class PopoverLogicTests: XCTestCase {
         }
     }
 
+    func testQualityPopoverShowsADashRatherThanATotalThatLeavesAFileOut() {
+        let unread = [QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: 1_000_000),
+                      QualityPopover.RowInput(overridePreset: nil, estimates: nil, inputBytes: nil)]
+        XCTAssertEqual(QualityPopover.totalText(rows: unread, candidate: .balanced), "—")
+        XCTAssertEqual(QualityPopover.totalText(rows: [], candidate: .balanced), "—")
+    }
+
+    func testQualityPopoverTotalsOnlyTheFilesStillToRun() async throws {
+        let env = try HeavyEnv()
+        _ = try await env.runToDone()
+        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 0)
+
+        try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
+
+        XCTAssertEqual(QualityPopover.rows(for: env.model).count, 1)
+    }
+
     // MARK: OCRPopover
 
     /// Vision's `.fast` recognition covers only the six Latin-script curated languages —
