@@ -458,13 +458,11 @@ extension LockedPDF {
             case .absent: return .absent
             case .unparseable: return .unreadable
             case .found(let value):
-                let locks: [Lock]
-                if let reference = PDFSyntax.parseRef(Array(bytes[value])) {
-                    locks = objects(reference, in: data, bytes).map { lock(at: $0, bytes) }
-                } else {
-                    locks = [lock(at: value.lowerBound, bytes)]
+                guard let reference = PDFSyntax.parseRef(Array(bytes[value])) else {
+                    return .found(lock(at: value.lowerBound, bytes) ?? Lock())
                 }
                 // An older version of the object, or bytes that only look like it, may say otherwise.
+                let locks = locks(inObject: reference, of: data, bytes)
                 guard let first = locks.first, locks.allSatisfy({ $0 == first }) else { return .found(Lock()) }
                 return .found(first)
             }
@@ -495,29 +493,39 @@ extension LockedPDF {
         return stream
     }
 
-    /// Where the dictionary of each object with this number starts, in every version of it. The
+    /// The lock in each version of the object with this number, or none when there are too many. The
     /// encryption dictionary may not be packed in an object stream (PDF 32000-1 §7.5.7).
-    private static func objects(_ reference: (num: Int, gen: Int), in data: Data,
-                                _ bytes: UnsafeRawBufferPointer) -> [Int] {
+    private static func locks(inObject reference: (num: Int, gen: Int), of data: Data,
+                              _ bytes: UnsafeRawBufferPointer) -> [Lock] {
         let header = Data("\(reference.num) \(reference.gen) obj".utf8)
-        var found: [Int] = []
+        var locks: [Lock] = []
+        var versions = 0
         var from = 0
         while let match = data.range(of: header, in: from..<data.count) {
             from = match.upperBound
-            if PDFSyntax.isKeyword(bytes, at: match.lowerBound, Array(header)),
-               let start = dictionary(after: match.upperBound, bytes) { found.append(start) }
+            guard PDFSyntax.isKeyword(bytes, at: match.lowerBound, Array(header)) else { continue }
+            versions += 1
+            guard versions <= maxVersions else { return [] }
+            if let lock = lock(at: match.upperBound, bytes) { locks.append(lock) }
         }
-        return found
+        return locks
     }
+
+    /// Bounds on a file that repeats the object, or never ends it: each version is read apart.
+    private static let maxVersions = 16
+    private static let maxDictionaryBytes = 16_384
 
     private static func dictionary(after index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {
         let start = PDFSyntax.skipSpace(bytes, from: index)
         return PDFSyntax.matches(bytes, at: start, [0x3C, 0x3C]) ? start : nil
     }
 
-    /// The lock an encryption dictionary describes (PDF 32000-2 §7.6). What it says in a way not
-    /// understood here stays unknown.
-    private static func lock(at dictionary: Int, _ bytes: UnsafeRawBufferPointer) -> Lock {
+    /// The lock described by the encryption dictionary at `index` (PDF 32000-2 §7.6), or nil when
+    /// there is no dictionary. What it says in a way not understood here stays unknown.
+    private static func lock(at index: Int, _ bytes: UnsafeRawBufferPointer) -> Lock? {
+        let end = min(index + maxDictionaryBytes, bytes.count)
+        let bytes = UnsafeRawBufferPointer(rebasing: bytes[index..<end])
+        guard let dictionary = dictionary(after: 0, bytes) else { return nil }
         guard PDFSyntax.dictName(of: "Filter", in: bytes, dictAt: dictionary) == "Standard" else { return Lock() }
         return Lock(cipher: cipher(at: dictionary, bytes), allowed: limits(at: dictionary, bytes))
     }

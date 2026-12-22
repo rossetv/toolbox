@@ -92,6 +92,17 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
+    /// Read to its end from every repeat, a file of this size would take many minutes.
+    func testAFileThatRepeatsItsLockIsAnsweredAtOnce() throws {
+        let file = try LockedFixtures.pdf()
+        let object = try encryptionObject(of: file)
+        for ending in ["%", "<</A("] {
+            let header = "\(object) 0 obj\(ending)"
+            let hostile = try appending(String(repeating: header, count: 1_000_000 / header.utf8.count), to: file)
+            XCTAssertEqual(LockedPDF.protection(of: hostile), .needsPassword(LockedPDF.Lock()))
+        }
+    }
+
     // MARK: - Opening
 
     func testTellsARightPasswordFromAWrongOne() throws {
