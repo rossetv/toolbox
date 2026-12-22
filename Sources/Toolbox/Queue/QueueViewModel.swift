@@ -93,7 +93,11 @@ final class QueueViewModel: ObservableObject {
     /// Rows a change of quality failed on, each with the quality it was for.
     @Published private(set) var failedChanges: [ToolJob.ID: CompressPreset] = [:]
     /// Versions kept from earlier are being put back, ahead of the run for the other files.
-    private var isPuttingKeptVersionsBack = false
+    /// `cancel()` stops this too.
+    private(set) var isPuttingKeptVersionsBack = false
+    /// Cancelled while they were: no file not yet reached is changed.
+    private var isChangeStopped = false
+    private typealias Change = (id: ToolJob.ID, target: CompressPreset)
 
     // MARK: the scan-rebuild consent queue (spec §7 Scan choice)
 
@@ -1841,8 +1845,8 @@ final class QueueViewModel: ObservableObject {
         let carriesOn = continuesQualityChange
         if !carriesOn { qualityRun = nil }
         // Read while nothing runs: arming is suppressed for the duration of a run (R9).
-        start(armedJobs.map { ($0, effectivePreset(for: $0.id)) }, isQualityChange: carriesOn,
-              engine: engine)
+        makeChanges(armedJobs.map { ($0.id, effectivePreset(for: $0.id)) }, isQualityChange: carriesOn,
+                    engine: engine)
     }
 
     /// Whether Start would only finish a change of quality that was stopped.
@@ -1903,12 +1907,10 @@ final class QueueViewModel: ObservableObject {
                 parked: versionStore.reservePreviousURL(for: job.url, reserving: &reserved),
                 runnerUp: store.reserveURL(for: job.url, reserving: &reserved))
         }
-        heldNames = reserved.subtracting(owned)
+        // Beside those of a version being made again on a file this run leaves alone.
+        let planned = reserved.subtracting(owned)
+        heldNames.formUnion(planned)
         let queuedIDs = runnableIDs
-        for plan in plans {
-            stoppedRedos[plan.id] = nil
-            failedChanges[plan.id] = nil
-        }
         let unread = isQualityChange ? [] : unreadJobs.map(\.id)
         queuedReads.subtract(unread)
         runReadOnly = Set(unread)
@@ -2032,7 +2034,7 @@ final class QueueViewModel: ObservableObject {
                 }
             }
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
-            heldNames = []
+            heldNames.subtract(planned)
             lockedRun = nil
             runIDs = []
             runQueuedIDs = []
@@ -2058,7 +2060,7 @@ final class QueueViewModel: ObservableObject {
     /// from earlier is put back; the others are made again. No other file is touched, and those
     /// left out are not offered again until the batch's quality changes or they get their own.
     func changeQuality(to target: CompressPreset, ids: Set<ToolJob.ID>) async {
-        guard canChangeQuality else {
+        guard canChangeQuality, let engine else {
             publishJobs()
             return
         }
@@ -2078,14 +2080,14 @@ final class QueueViewModel: ObservableObject {
         restingRows = Set(files.map(\.id)).subtracting(changing)
         stoppedRedos = stoppedRedos.filter { !restingRows.contains($0.key) }
         qualityRun = QualityRun(target: target, files: files.filter { changing.contains($0.id) })
-        await makeChange(of: changing, to: target)
+        await makeChanges(changing.map { ($0, target) }, isQualityChange: true, engine: engine)?.value
     }
 
     func canTryChangeAgain(_ id: ToolJob.ID) -> Bool { failedChanges[id] != nil && canChangeQuality }
 
     /// The same change once more for the one file it failed on.
     func tryChangeAgain(_ id: ToolJob.ID) async {
-        guard canTryChangeAgain(id), let target = failedChanges[id] else { return }
+        guard canTryChangeAgain(id), let target = failedChanges[id], let engine else { return }
         let files = qualityFiles(only: [id])
         guard !qualityChange(of: files, to: target, ticked: [id]).changingIDs.isEmpty else {
             publishJobs()
@@ -2096,43 +2098,73 @@ final class QueueViewModel: ObservableObject {
             qualityRun = QualityRun(target: target, files: files)
         }
         restingRows.remove(id)
-        await makeChange(of: [id], to: target)
+        await makeChanges([(id, target)], isQualityChange: true, engine: engine)?.value
     }
 
-    private func makeChange(of ids: [ToolJob.ID], to target: CompressPreset) async {
-        func rows(_ outcome: QualityChange.Outcome) -> [ToolJob.ID] {
-            qualityChange(of: qualityFiles(only: Set(ids)), to: target, ticked: Set(ids)).rows
-                .filter { $0.outcome == outcome }.map(\.id)
+    /// Gives finished files their new quality: versions kept from earlier are put back, then a run
+    /// makes the others again. An ordinary run takes the waiting files and the owed reads as well.
+    ///
+    /// Returns the work of putting versions back, or nil when there are none and the run has begun.
+    @discardableResult
+    private func makeChanges(_ changes: [Change], isQualityChange: Bool,
+                             engine: any Compressing) -> Task<Void, Never>? {
+        let ids = Set(changes.map(\.id))
+        stoppedRedos = stoppedRedos.filter { !ids.contains($0.key) }
+        failedChanges = failedChanges.filter { !ids.contains($0.key) }
+        isChangeStopped = false
+        let listed = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        let kept = changes.filter { change in
+            // Without its delivered file there is nothing to swap with: it is made again.
+            guard let job = listed[change.id], let row = versions(for: job),
+                  isFinishedFileThere(change.id) else { return false }
+            return keptVersion(of: row, original: job.url)?.preset == change.target
         }
-        let kept = rows(.swap)
+        guard !kept.isEmpty else {
+            startChanges(changes, isQualityChange: isQualityChange, engine: engine)
+            return nil
+        }
         // All of them at once, or Start could come between two.
-        for id in kept { _ = beginSwitch(id) }
-        isPuttingKeptVersionsBack = !kept.isEmpty
-        var failed: Set<ToolJob.ID> = []
-        for id in kept {
-            // Without its delivered file there is nothing to swap with: it is made again below.
-            guard let job = jobs.first(where: { $0.id == id }), isFinishedFileThere(id) else {
+        for change in kept { _ = beginSwitch(change.id) }
+        isPuttingKeptVersionsBack = true
+        return Task {
+            var settled: Set<ToolJob.ID> = []
+            for (id, target) in kept {
+                guard !isChangeStopped, let job = jobs.first(where: { $0.id == id }),
+                      isFinishedFileThere(id) else {
+                    endSwitch(id)
+                    continue
+                }
+                settled.insert(id)
+                if await !putInUse(.previous, for: job) { noteFailedChange(id, to: target) }
+            }
+            let rest = changes.filter { !settled.contains($0.id) }
+            // A switch asked for meanwhile on one of these is let finish, as both write its files.
+            while !isChangeStopped, let id = rest.first(where: { switchesInFlight.contains($0.id) })?.id {
+                await waitToSwitch(id)
                 endSwitch(id)
-                continue
             }
-            if await !putInUse(.previous, for: job) {
-                failed.insert(id)
-                noteFailedChange(id, to: target)
-            }
+            isPuttingKeptVersionsBack = false
+            if !isRebuildingVersion { isStopping = false }
+            startChanges(rest, isQualityChange: isQualityChange, engine: engine)
         }
-        // A switch asked for meanwhile is let finish, rather than refuse the files still to be made.
-        while let id = switchesInFlight.first {
-            await waitToSwitch(id)
-            endSwitch(id)
-        }
-        isPuttingKeptVersionsBack = false
-        let remade = Set(rows(.redo)).subtracting(failed)
-        guard !remade.isEmpty, canChangeQuality, let engine else {
+    }
+
+    private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
+        guard !isChangeStopped, !isUpdating() else {
+            for (id, target) in changes { stoppedRedos[id] = target }
             publishJobs()
             return
         }
-        start(queue.jobs.filter { remade.contains($0.id) }.map { ($0, target) }, isQualityChange: true,
-              engine: engine)
+        let listed = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        let redos = changes.compactMap { change -> (job: ToolJob, target: CompressPreset)? in
+            guard let job = listed[change.id], hasQualityToChange(job) else { return nil }
+            return (job, change.target)
+        }
+        guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
+            publishJobs()
+            return
+        }
+        start(redos, isQualityChange: isQualityChange, engine: engine)
     }
 
     private func noteFailedChange(_ id: ToolJob.ID, to target: CompressPreset) {
@@ -2164,7 +2196,8 @@ final class QueueViewModel: ObservableObject {
         // Set FIRST: `queue.cancel()` can let phase 1 return before the next line runs, and the
         // phase-2 guard reads this flag.
         runCancelled = true
-        isStopping = isRunning || isRebuildingVersion
+        isChangeStopped = isPuttingKeptVersionsBack
+        isStopping = isRunning || isRebuildingVersion || isPuttingKeptVersionsBack
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
         readTask?.cancel()
@@ -3583,7 +3616,9 @@ final class QueueViewModel: ObservableObject {
         // exactly as `isOriginalMissing` is and for the same reason — there is no file watcher, so
         // a stored answer would go stale silently — and reached only by a row whose parked preset
         // already matches the target.
-        if row.previous?.preset == target, keptVersion(of: row, original: job.url) != nil {
+        // One that a stopped change did not get to is Start's to put back, so it reads as armed.
+        if row.previous?.preset == target, stoppedRedos[job.id] != target,
+           keptVersion(of: row, original: job.url) != nil {
             return .instantSwitch(target)
         }
         return .armed(target)

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Toolbox
 
@@ -12,6 +13,7 @@ final class QualityRunTests: XCTestCase {
         private var _held: Set<URL> = []
         private var _failing: Set<URL> = []
         private var _useless: Set<CompressPreset> = []
+        private var _scans: Set<URL> = []
         let gate = Gate()
 
         var inputs: [URL] {
@@ -30,6 +32,12 @@ final class QualityRunTests: XCTestCase {
         var useless: Set<CompressPreset> {
             get { lock.withLock { _useless } }
             set { lock.withLock { _useless = newValue } }
+        }
+
+        /// Files that come out two ways.
+        var scans: Set<URL> {
+            get { lock.withLock { _scans } }
+            set { lock.withLock { _scans = newValue } }
         }
 
         static func bytes(_ preset: CompressPreset) -> Int {
@@ -56,6 +64,10 @@ final class QualityRunTests: XCTestCase {
             }
             let bytes = Self.bytes(preset)
             try Data(repeating: 0x48, count: bytes).write(to: output)
+            if scans.contains(input), let alternateOutput {
+                try Data(repeating: 0x50, count: bytes + 100).write(to: alternateOutput)
+                return .compressedHeavy(before: 90_000, after: bytes, runnerUpBytes: bytes + 100)
+            }
             return .compressed(before: 90_000, after: bytes)
         }
     }
@@ -119,6 +131,27 @@ final class QualityRunTests: XCTestCase {
         }
         env.engine.inputs = []
         return files
+    }
+
+    /// Presses Cancel as soon as the first of the kept versions is back in place.
+    private func changeAndCancelAfterTheFirst(_ env: Env) async throws {
+        let model = env.model
+        var held = 0, isCancelled = false
+        let watch = model.$switchesInFlight.sink { switching in
+            if switching.count < held, !isCancelled {
+                isCancelled = true
+                model.cancel()
+            }
+            held = switching.count
+        }
+        await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id)))
+        watch.cancel()
+        XCTAssertTrue(isCancelled, "precondition")
+        try await finish(model)
+    }
+
+    private func standings(_ model: QueueViewModel) -> [QualityRun.Standing?] {
+        model.jobs.map { model.qualityStanding(of: $0.id) }
     }
 
     private func id(_ index: Int, _ model: QueueViewModel) -> ToolJob.ID { model.jobs[index].id }
@@ -281,6 +314,97 @@ final class QualityRunTests: XCTestCase {
         XCTAssertTrue(isQueued(4, model))
     }
 
+    func testCancelWhileKeptVersionsArePutBackLeavesTheRestForStart() async throws {
+        let env = try env(), model = env.model
+        let files = try await changedOnce(3, lost: [2], env)
+
+        try await changeAndCancelAfterTheFirst(env)
+
+        XCTAssertEqual(env.engine.inputs, [], "nothing is made again after a cancel")
+        XCTAssertEqual(try (0...2).map { try delivered($0, model) }, [balanced, smallest, smallest])
+        XCTAssertEqual(standings(model), [.changed, .notReached, .notReached])
+        XCTAssertFalse(model.isStopping)
+        XCTAssertTrue(model.continuesQualityChange)
+        XCTAssertEqual(model.armedCount, 2)
+
+        // The version kept needs no original.
+        try FileManager.default.removeItem(at: files[1])
+        model.compress()
+        try await waitUntil(timeout: 10) { [self] in standings(model) == [.changed, .changed, .changed] }
+        try await finish(model)
+
+        XCTAssertEqual(env.engine.inputs, [files[2]])
+        XCTAssertEqual(try (0...2).map { try delivered($0, model) }, [balanced, balanced, balanced])
+    }
+
+    func testStartPutsBackTheKeptVersionsACancelLeftAlongWithNewFiles() async throws {
+        let env = try env(), model = env.model
+        _ = try await changedOnce(2, env)
+        try await changeAndCancelAfterTheFirst(env)
+        let new = try files(1)
+        model.add(new)
+
+        model.compress()
+        XCTAssertFalse(model.canStart, "a second press must not start another run")
+        try await waitUntil(timeout: 10) { [self] in !model.canStart && !isQueued(2, model) && !model.isRunning }
+
+        XCTAssertEqual(env.engine.inputs, new)
+        XCTAssertEqual(try (0...2).map { try delivered($0, model) }, [balanced, balanced, balanced])
+    }
+
+    func testAQuitWhileKeptVersionsArePutBackIsNotHeldUp() async throws {
+        let env = try env(), model = env.model
+        let files = try await changedOnce(3, lost: [2], env)
+        env.engine.held = [files[2]]
+        let guardian = QuitGuard()
+        var quits = false
+        guardian.watch(model)
+        guardian.comeForward = {}
+        guardian.confirmStop = { _ in true }
+        guardian.finishQuit = { quits = $0 }
+
+        let change = Task { await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id))) }
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+
+        // Well inside the time a quit waits at most.
+        try await waitUntil(timeout: 4) { quits }
+        XCTAssertFalse(model.isRunning)
+        XCTAssertEqual(env.engine.inputs, [])
+        await change.value
+    }
+
+    func testAChangeDoesNotWaitForAVersionBeingMadeAgainOnAnotherFile() async throws {
+        let env = try env(), model = env.model
+        let files = try files(3)
+        env.engine.scans = [files[2]]
+        model.preset = .balanced
+        model.add(files)
+        model.compress()
+        try await finish(model)
+        await model.changeQuality(to: .smallestSize, ids: [id(0, model), id(1, model)])
+        try await finish(model)
+        // The second has to be made again, and so has the other version of the third.
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: model.jobs[1])?.previous?.url))
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: model.jobs[2])?.runnerUp?.url))
+        env.engine.held = [files[2]]
+
+        let change = Task { await model.changeQuality(to: .balanced, ids: [id(0, model), id(1, model)]) }
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+        await model.useVersion(.runnerUp, for: model.jobs[2])
+        XCTAssertTrue(model.isRebuildingVersion, "precondition")
+
+        try await waitUntil(timeout: 10) { [self] in
+            (0...1).allSatisfy { model.qualityStanding(of: id($0, model)) == .changed } && !model.isRunning
+        }
+        XCTAssertTrue(model.isRebuildingVersion)
+        await env.engine.gate.open()
+        await change.value
+        try await waitUntil(timeout: 10) { model.switchesInFlight.isEmpty }
+        XCTAssertEqual(try shipped(2, model).variant, .plain)
+        XCTAssertEqual(try (0...2).map { try delivered($0, model) }, [balanced, balanced, balanced + 100])
+    }
+
     func testAnOrdinaryRunEndsTheChange() async throws {
         let env = try env(), model = env.model
         _ = try await finished(1, env)
@@ -322,7 +446,7 @@ final class QualityRunTests: XCTestCase {
 
     func testAKeptVersionThatCannotBePutBackLeavesBothVersionsAndIsTriedAgain() async throws {
         let env = try env(), model = env.model
-        _ = try await finished(1, env)
+        let files = try await finished(1, env)
         await model.changeQuality(to: .smallestSize, ids: [id(0, model)])
         try await finish(model)
         let kept = try XCTUnwrap(model.versions(for: model.jobs[0])?.previous?.url)
@@ -337,6 +461,8 @@ final class QualityRunTests: XCTestCase {
         XCTAssertNotNil(model.recompressErrors[id(0, model)])
 
         env.engine.inputs = []
+        // The version kept needs no original.
+        try FileManager.default.removeItem(at: files[0])
         await model.tryChangeAgain(id(0, model))
 
         XCTAssertEqual(try delivered(0, model), balanced)
