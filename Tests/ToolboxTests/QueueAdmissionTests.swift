@@ -488,6 +488,49 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertNil(env.model.versions(for: job)?.searchableByCard[.runnerUp])
     }
 
+    // MARK: an original changed under a text-only run
+
+    private func assertFailedWithNothingLeft(_ env: HeavyEnv, file: StaticString = #filePath,
+                                             line: UInt = #line) throws {
+        guard case .failed(let reason) = try XCTUnwrap(env.model.jobs.first).state else {
+            return XCTFail("two documents must not be mixed", file: file, line: line)
+        }
+        XCTAssertTrue(reason.contains("changed"), reason, file: file, line: line)
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [],
+                       file: file, line: line)
+    }
+
+    func testATextOnlyFileReplacedWhileItIsReadFails() async throws {
+        let (env, ocr) = try readingEnv()
+        env.model.compressOn = false
+        let gate = Gate()
+        ocr.gate = gate
+        _ = try await addOne(env)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+
+        try notes.write(to: env.input, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        try assertFailedWithNothingLeft(env)
+    }
+
+    func testATextOnlyFileReplacedWhileItsTextIsBeingAddedFails() async throws {
+        let (_, ocr) = try readingEnv()
+        let env = try HeavyEnv(ocrEngine: EditedDuringAppend(base: ocr, edit: notes))
+        env.model.ocrOn = true
+        env.model.compressOn = false
+        _ = try await addOne(env)
+
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        try assertFailedWithNothingLeft(env)
+        XCTAssertEqual(try Data(contentsOf: env.input), notes)
+    }
+
     func testARowSetBackToTheOriginalIsNotRead() async throws {
         let (env, _, job) = try await deliveredUnread()
         XCTAssertTrue(env.model.canStart)

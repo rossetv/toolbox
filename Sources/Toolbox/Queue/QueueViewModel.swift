@@ -1860,20 +1860,22 @@ final class QueueViewModel: ObservableObject {
     /// when the leg produced no flags to record (a genuine failure on the non-delivering path, or
     /// an OCR-only run that turned out to need no rescue at all).
     ///
-    /// `source` is what the original looked like when the file being added to was made from it: the
-    /// text of a different document must never land on it.
-    private func ocrLeg(recognising original: URL, compressedFrom source: FileStamp?,
+    /// `compressed` is what the original looked like when the file being added to was made from it:
+    /// the text of a different document must never land on it. A leg that delivers adds to the
+    /// original itself, so there it is what the original looks like as the read begins.
+    private func ocrLeg(recognising original: URL, compressedFrom compressed: FileStamp?,
                         ocrEngine: any OCRing, delivers: Bool,
                         shippedSource: URL, shippedDestination: URL, runnerUpFile: URL?,
                         outcome: inout RowOutcome, report: @escaping @Sendable (Double) -> Void,
                         releaseOnFailure: () -> Void) async throws -> [VersionCardKey: Bool]? {
+        let source = delivers ? FileStamp(original) : compressed
         // A missing original is the read's own failure to report.
         func originalHasChanged() -> Bool {
-            guard !delivers, let now = FileStamp(original) else { return false }
+            guard let now = FileStamp(original) else { return false }
             return now != source
         }
         guard !originalHasChanged() else {
-            outcome.ocr = .failed(OriginalChangedError().localizedDescription)
+            outcome.ocr = .failed(OriginalChangedError.message)
             return nil
         }
         let recognised: RecognisedDocument
@@ -1898,8 +1900,10 @@ final class QueueViewModel: ObservableObject {
 
         // Again, since it can be replaced while it is being read.
         guard !originalHasChanged() else {
-            outcome.ocr = .failed(OriginalChangedError().localizedDescription)
-            return nil
+            outcome.ocr = .failed(OriginalChangedError.message)
+            guard delivers else { return nil }
+            releaseOnFailure()
+            throw ChangedWhileReadError()
         }
         outcome.ocr = recognised.outcome
         // The Original reference row, and any parked variant that IS the original, are labelled
@@ -1947,7 +1951,8 @@ final class QueueViewModel: ObservableObject {
 
         do {
             try await appendLayer(recognised, using: ocrEngine,
-                                  reading: shippedSource, writing: shippedDestination)
+                                  reading: shippedSource, writing: shippedDestination,
+                                  unless: { delivers && originalHasChanged() })
             flags[.shipped] = true
             // Re-stat: the engine reported the COMPRESS artefact's size and the append has just
             // grown the file the user actually gets (`RowOutcome.finalBytes`' ownership note).
@@ -1989,14 +1994,21 @@ final class QueueViewModel: ObservableObject {
     /// goes to a temp beside the destination and is landed atomically — replacing the variant when
     /// it is being enriched in place, or arriving as a fresh file when this leg IS the delivery.
     private func appendLayer(_ recognised: RecognisedDocument, using ocrEngine: any OCRing,
-                             reading source: URL, writing destination: URL) async throws {
+                             reading source: URL, writing destination: URL,
+                             unless sourceHasChanged: () -> Bool = { false }) async throws {
         let temp = destination.deletingLastPathComponent()
             .appendingPathComponent(".toolbox-ocr-\(UUID().uuidString).pdf")
         var landed = false
         defer { if !landed { try? FileManager.default.removeItem(at: temp) } }
         // Off the cooperative pool (§6.1): the append writes the whole file and reads it back to
         // validate, and parking a pool thread here would starve every other job in the batch.
-        try await offloadBlocking { try ocrEngine.append(recognised, to: source, output: temp) }
+        do {
+            try await offloadBlocking { try ocrEngine.append(recognised, to: source, output: temp) }
+        } catch {
+            // The change is the reason, not whatever the append made of it.
+            throw sourceHasChanged() ? ChangedWhileReadError() : error
+        }
+        guard !sourceHasChanged() else { throw ChangedWhileReadError() }
         if source == destination {
             // Checked after the append, which is slow enough for the user to have saved over it.
             let isDelivery = versionStore.wasDelivered(destination)
@@ -3391,6 +3403,14 @@ struct DeliveredFileChangedError: LocalizedError {
 struct OriginalChangedError: LocalizedError {
     static let message = "The original has changed since. Add it again to use the new one."
     var errorDescription: String? { Self.message }
+}
+
+/// The original was replaced or edited between being read and having its text added, and the row had
+/// nothing else to deliver.
+struct ChangedWhileReadError: LocalizedError {
+    var errorDescription: String? {
+        "This file changed while it was being read. Add it again to use the new one."
+    }
 }
 
 /// The OCR verb was on for a row but no OCR engine was injected. Only reachable through the test
