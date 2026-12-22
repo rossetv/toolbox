@@ -118,6 +118,7 @@ enum UpdateSmoke {
                 pid: ProcessInfo.processInfo.processIdentifier, bundle: url))
         })
         await updater.update(release: release)
+        await updater.restartToUpdate()
 
         guard case .relaunching = updater.phase else {
             FileHandle.standardError.write(Data("UPDATE-SMOKE FAIL: phase \(updater.phase)\n".utf8))

@@ -162,7 +162,8 @@ struct UpdateBannerView: View {
         case .verifying: return ("Verifying…", 1, nil)
         case .installing: return ("Installing…", 1, nil)
         case .relaunching: return ("Restarting…", 1, nil)
-        case .idle, .blockedByRun, .degradedToReleasePage, .failed: return nil
+        case .idle, .blockedByRun, .readyToRestart, .degradedToReleasePage, .failed,
+             .restoreFailed: return nil
         }
     }
 
@@ -204,7 +205,8 @@ struct UpdateBannerView: View {
         // opens the release page — promising an in-app update it can't deliver would be a lie,
         // and the trailing ellipsis is the macOS convention for "leads somewhere else".
         case .degradedToReleasePage: return "Download…"
-        case .idle, .blockedByRun, .failed: return "Update"
+        case .idle, .blockedByRun, .failed, .restoreFailed: return "Update"
+        case .readyToRestart: return "Restart to update"
         // Unreachable while `activeProgress` maps every active phase to the progress group —
         // exhaustive so a future Phase case breaks the build here instead of silently
         // rendering "Update" mid-update.
@@ -222,8 +224,9 @@ struct UpdateBannerView: View {
         // authority — this only stops the user reaching it.
         guard !isRunning else { return false }
         switch updater.phase {
-        case .blockedByRun, .downloading, .verifying, .installing, .relaunching: return false
-        case .idle, .failed, .degradedToReleasePage: return true
+        case .blockedByRun, .downloading, .verifying, .installing, .relaunching,
+             .restoreFailed: return false
+        case .idle, .readyToRestart, .failed, .degradedToReleasePage: return true
         }
     }
 
@@ -234,13 +237,13 @@ struct UpdateBannerView: View {
     /// a promise to start later, and a failure line outranks it.
     var status: (text: String, isError: Bool)? {
         switch updater.phase {
-        case .idle:
+        case .idle, .readyToRestart:
             return isRunning ? (Self.blockedLine, false) : nil
         case .blockedByRun:
             return (Self.blockedLine, false)
         case .degradedToReleasePage(let reason):
             return (reason, false)
-        case .failed(let message, _):
+        case .failed(let message, _), .restoreFailed(let message, _):
             return (message, true)
         case .downloading, .verifying, .installing, .relaunching:
             return nil
@@ -251,6 +254,10 @@ struct UpdateBannerView: View {
         // Degraded: there is nothing to install here, so the button is the release page.
         if case .degradedToReleasePage = updater.phase {
             NSWorkspace.shared.open(release.pageURL)
+            return
+        }
+        if case .readyToRestart = updater.phase {
+            Task { await updater.restartToUpdate() }
             return
         }
         Task { await updater.update(release: release) }
