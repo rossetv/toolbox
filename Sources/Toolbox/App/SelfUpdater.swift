@@ -188,6 +188,17 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         }
     }
 
+    /// Drops what belongs to the release offered until now, so none of it is installed, or said,
+    /// under the newer one.
+    func releaseChanged() {
+        cancel()
+        switch phase {
+        case .blockedByRun, .degradedToReleasePage, .failed: phase = .idle
+        case .idle, .downloading, .verifying, .readyToRestart, .installing, .restoreFailed,
+             .relaunching: break
+        }
+    }
+
     /// Lifts the refusal of an update once the work that caused it is over.
     func workFinished() {
         if phase == .blockedByRun { phase = .idle }

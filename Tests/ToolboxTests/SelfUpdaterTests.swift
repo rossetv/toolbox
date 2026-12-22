@@ -522,6 +522,20 @@ final class SelfUpdaterTests: XCTestCase {
     }
 
     @MainActor
+    func testANewerReleaseThrowsAwayTheDownloadWaitingToBeInstalled() async throws {
+        let bundle = try makeInstalledApp()
+        let server = try startDMGServer()
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+        let download = try XCTUnwrap(updater.preparedDownload)
+
+        updater.releaseChanged()
+
+        XCTAssertEqual(updater.phase, .idle)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+    }
+
+    @MainActor
     func testChecksumMismatchFailsWithoutSwapping() async throws {
         let bundle = try makeInstalledApp()
         let server = try startDMGServer()

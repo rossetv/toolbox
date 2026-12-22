@@ -105,8 +105,7 @@ struct RootView: View {
         .onChange(of: model.isBusyForUpdate) { _, isBusy in
             if !isBusy { updater.workFinished() }
         }
-        // A download of the earlier release is no use once a newer one turns up.
-        .onChange(of: updateChecker.available) { updater.cancel() }
+        .onChange(of: updateChecker.available) { updater.releaseChanged() }
         // The content hint alone cannot hold the window open at this size — `.frame` constrains
         // the CONTENT, so a window restored smaller simply clips. `applyMinimumSize` below is
         // the binding constraint: it is the only code that assigns `NSWindow.minSize`.
