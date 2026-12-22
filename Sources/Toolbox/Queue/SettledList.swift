@@ -175,13 +175,16 @@ struct SettledList: Equatable {
                 : "\(rows.questions.count) scans have a question for you",
             isStrong: true)
 
+        // The button counts these too, so the line has to say so.
+        let toRead = rows.notStarted.isEmpty || rows.notRead.isEmpty ? nil
+            : "\(rows.notRead.count) still to be read"
         if !rows.notStarted.isEmpty {
             let left = rows.notStarted.count
             var untouched = left == 1 ? "the other file hasn't been touched"
                 : "the other \(left) haven't been touched"
             if lighter == nil { untouched = "T" + untouched.dropFirst() }
             return (.stopped, "Stopped after \(total - left) of \(QueueByteFormat.count(total, "file"))",
-                    lines(lighter.map { "\($0) so far" }, untouched) + [look, question].compactMap { $0 })
+                    lines(lighter.map { "\($0) so far" }, untouched, toRead) + [look, question].compactMap { $0 })
         }
 
         let missed = rows.blocked.count + rows.skipped.count
@@ -244,9 +247,11 @@ struct SettledList: Equatable {
         let headline = rows.finished.isEmpty ? QueueByteFormat.count(rows.files.count, "file")
             : QueueByteFormat.count(rows.ready.count, "new file")
         let bytes = rows.ready.compactMap(\.originalBytes).reduce(0, +)
+        let toRead = rows.notStarted.isEmpty || rows.notRead.isEmpty ? nil
+            : "\(rows.notRead.count) still to be read"
         let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil,
                            rows.stoppedBeforeAnything ? "Stopped. Nothing was changed." : nil,
-                           rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started")
+                           rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started", toRead)
         return (rows.stoppedBeforeAnything ? .stopped : .same, headline, line)
     }
 

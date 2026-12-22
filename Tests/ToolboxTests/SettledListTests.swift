@@ -291,6 +291,17 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(list.nextStep, .start(title: "Start the Other 3"))
     }
 
+    func testTheFilesStillToBeReadAreNamedBesideTheButtonThatCountsThem() {
+        let stopped = SettledList(files: [done("a", 3_000, 1_000, .notRead), row("b", .notStarted)])
+        let added = SettledList(files: [done("a", 3_000, 1_000, .notRead), row("b", .notStarted),
+                                        row("c", .ready)])
+
+        XCTAssertEqual(stopped.nextStep, .start(title: "Start the Other 2"))
+        XCTAssertTrue(texts(stopped).contains("1 still to be read"), "\(texts(stopped))")
+        XCTAssertEqual(added.nextStep, .start(title: "Start 3"))
+        XCTAssertTrue(texts(added).contains("1 still to be read"), "\(texts(added))")
+    }
+
     func testAStoppedRunWithNoSavingStartsTheSentenceProperly() {
         let list = SettledList(files: [row("a", .same), row("b", .notStarted)])
 

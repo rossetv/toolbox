@@ -487,7 +487,8 @@ semibold `text`). "Clear" empties the whole list, on a ready list too; no file i
 A scan's question, or a change the person asked for that failed, turns a green check into
 amber "!". The detail line is made of what applies: "{before} → {after}", "{n} made
 searchable", "{n} already small enough", "{n} has a note", "took {time}"; after a stop, "{saved}
-lighter so far" and "the other {n} haven't been touched". A run stopped with only reading
+lighter so far", "the other {n} haven't been touched" and, where files are still to be
+read, "{n} still to be read" (the ready header with files not started says it too). A run stopped with only reading
 left has the grey pause and "Stopped before the text of {n} files was read". Stopped with
 nothing finished is the ready header again, with "Stopped. Nothing
 was changed."
