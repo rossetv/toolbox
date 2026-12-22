@@ -186,6 +186,8 @@ struct UpdateBannerView: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(Theme.Colors.hairline).frame(height: 0.5)
         }
+        // `ViewThatFits` places the words late: ungrouped, they skip the banner's slide.
+        .geometryGroup()
         .onChange(of: updater.phase) { _, phase in
             if !phase.isActiveUpdate { isCancelling = false }
         }
