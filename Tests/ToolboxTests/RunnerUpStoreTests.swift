@@ -393,6 +393,20 @@ final class RunnerUpStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: delivered), Data("the person's own notes".utf8))
     }
 
+    /// Flushing can take long on a slow disk, so the file is compared after it.
+    func testAnEditSavedWhileTheNewFileIsFlushedIsKept() async throws {
+        let files = try replacement()
+        let delivered = files.delivered
+        let store = RunnerUpStore(rootOverride: files.slot.deletingLastPathComponent()) { step in
+            if step == .flushed { try? Data("the person's own notes".utf8).write(to: delivered) }
+        }
+
+        _ = try? await store.replace(delivered, with: files.temp, expecting: files.stamp,
+                                     parking: files.slot, parkingRequired: false)
+
+        XCTAssertEqual(try Data(contentsOf: delivered), Data("the person's own notes".utf8))
+    }
+
     func testAnEditSavedRightAfterTheRenameIsNotStampedAsOurs() async throws {
         let files = try replacement()
         let delivered = files.delivered
@@ -432,7 +446,8 @@ final class RunnerUpStoreTests: XCTestCase {
         _ = try await store.replace(delivered, with: files.temp, expecting: files.stamp,
                                     parking: files.slot, parkingRequired: true)
 
-        XCTAssertEqual(seen.contents, [Data("old-version".utf8), Data("new-version".utf8)])
+        // Copied, flushed, renamed.
+        XCTAssertEqual(seen.contents, ["old-version", "old-version", "new-version"].map { Data($0.utf8) })
         XCTAssertEqual(try Data(contentsOf: files.slot), Data("old-version".utf8))
     }
 

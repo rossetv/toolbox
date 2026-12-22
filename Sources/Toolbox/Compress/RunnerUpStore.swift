@@ -22,7 +22,7 @@ final class RunnerUpStore {
     }
 
     /// The moments in `replace` a test can act at.
-    enum ReplaceStep { case copied, renamed }
+    enum ReplaceStep { case copied, flushed, renamed }
 
     private nonisolated let afterStep: (@Sendable (ReplaceStep) -> Void)?
 
@@ -155,7 +155,10 @@ final class RunnerUpStore {
                 copyFailure = error
             }
             afterStep?(.copied)
-            // Compared after the copy, so that an edit saved while it ran is seen.
+            Self.flush(temp)
+            afterStep?(.flushed)
+            // Compared after the copy and the flush, which can be slow, so that an edit saved while
+            // they ran is seen.
             guard FileStamp(delivered) == stamp else { throw ReplaceError.changed }
             // Whatever would stop the copy reaching the slot is cleared or found now: after the
             // file is replaced it is too late to refuse.
@@ -165,7 +168,6 @@ final class RunnerUpStore {
                 throw ReplaceError.notParked(
                     diskFull: copyFailure.map(SaveFailure.isOutOfSpace) ?? false)
             }
-            Self.flush(temp)
             let before = FileStamp(temp)
             // Not a move aside and a move in: one rename never leaves the name empty.
             guard rename(temp.path, delivered.path) == 0 else {
