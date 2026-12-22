@@ -1698,7 +1698,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertNotNil(outcome(model, added))
     }
 
-    func testRowsACancelledRunNeverStartedAreLeftOutOfHistory() async throws {
+    func testACancelledRunCountsTheFilesItNeverStartedInItsTotal() async throws {
         let width = SystemInfo.performanceCoreCount
         let env = try HeavyEnv()
         let gate = Gate()
@@ -1713,8 +1713,9 @@ final class QueuePassTests: XCTestCase {
         await gate.open()
         try await waitUntil(timeout: 20) { !model.isRunning }
 
-        XCTAssertEqual(env.history.batches.first?.fileCount, width)
+        XCTAssertEqual(env.history.batches.first?.fileCount, width + 2)
     }
+
 
     func testRowsSayWaitingToReadUntilTheyHaveASlot() async throws {
         try XCTSkipIf(SystemInfo.performanceCoreCount < 3, "needs more rows running than slots")

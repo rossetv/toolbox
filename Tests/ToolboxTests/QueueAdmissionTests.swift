@@ -540,6 +540,7 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertFalse(env.model.canStart)
     }
 
+
     // MARK: removing and cancelling around work in flight
 
     func testARowBeingRebuiltCannotBeRemoved() async throws {

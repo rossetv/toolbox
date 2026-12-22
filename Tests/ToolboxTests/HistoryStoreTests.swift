@@ -368,6 +368,7 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(entry.cancelled)
         XCTAssertEqual(entry.successCount, 1)
         XCTAssertEqual(entry.failureNote, "cancelled, one skipped, 2 not started")
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, width + 3])
     }
 
     func testTheSavingRecordedIsTheDeliveredVersions() async throws {
@@ -451,6 +452,6 @@ final class HistoryStoreTests: XCTestCase {
 
         let entry = try XCTUnwrap(history.batches.first)
         XCTAssertEqual(entry.failureNote, "cancelled, one not started")
-        XCTAssertEqual([entry.successCount, entry.fileCount], [1, 2])
+        XCTAssertEqual([entry.successCount, entry.fileCount], [1, 3])
     }
 }

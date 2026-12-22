@@ -766,7 +766,7 @@ final class QueueViewModel: ObservableObject {
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
     /// own tail clears them.
     ///
-    /// The files counted are every row the run worked on, redone and resumed ones included. The
+    /// The files counted are every row the run took on, redone and resumed ones included. The
     /// SAVING is the freshly queued rows' only: a redone row's `originalBytes - shipped.bytes` is
     /// its lifetime saving, already folded into `lifetimeSavedBytes` by the batch that first
     /// delivered it. A pass with no freshly queued rows is therefore not a new batch and records
@@ -774,7 +774,7 @@ final class QueueViewModel: ObservableObject {
     private func recordBatchHistory(skipped: Int) {
         guard let settings = lockedRun, let batchStart = batchStartTime else { return }
         let jobsByID = Dictionary(uniqueKeysWithValues: queue.jobs.map { ($0.id, $0) })
-        // A row the run was cancelled before reaching is not part of what the batch did.
+        // Counted in the total, and named in the note.
         let neverStarted = Set(runIDs.filter { id in
             guard runQueuedIDs.contains(id) else { return !runRedoStarted.contains(id) }
             guard let job = jobsByID[id], isStillQueued(job) else { return false }
@@ -834,7 +834,7 @@ final class QueueViewModel: ObservableObject {
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
         history.record(HistoryBatch(
             folderName: folderURL.lastPathComponent, folderURL: folderURL,
-            fileCount: runIDs.count - neverStarted.count,
+            fileCount: runIDs.count,
             presetTitle: settings.compressOn ? settings.preset.title : nil,
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
             savedBytes: savedBytes, searchableCount: searchableCount,

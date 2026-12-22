@@ -18,7 +18,8 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// only single answer that matches what "Open folder" would actually reveal).
     let folderName: String
     let folderURL: URL
-    /// Every file the run worked on — freshly queued, redone and resumed rows alike.
+    /// Every file the run took on — freshly queued, redone and resumed rows alike, those a cancel
+    /// left unstarted included.
     let fileCount: Int
     /// nil exactly when the batch's (locked) Compress verb was off — there is no preset to name.
     let presetTitle: String?
@@ -33,7 +34,7 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     let searchableCount: Int
     /// Files dealt with, one with nothing to gain included — the "N" in the handoff's "4 of 5
     /// files in Invoices" (screens 01/11). Less than `fileCount` exactly when a file failed or a
-    /// cancel stopped it part way.
+    /// cancel stopped it.
     let successCount: Int
     /// What did not go to plan, in a short phrase: cancelled, how many failed and why, skipped,
     /// never started. Nil for a clean run.
