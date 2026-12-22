@@ -55,15 +55,11 @@ struct CompareGeometry: Equatable {
     }
 
     /// Takes the centre from what is on show, so that a move starts from there and not from a
-    /// point past an edge.
+    /// point past an edge. A page that fits along a side is centred on it.
     private mutating func holdPlace(_ page: CGSize, in viewport: CGSize) -> CGRect {
         let frame = pageFrame(for: page, in: viewport)
-        if frame.width > viewport.width {
-            centre.x = (viewport.width / 2 - frame.minX) / frame.width
-        }
-        if frame.height > viewport.height {
-            centre.y = (viewport.height / 2 - frame.minY) / frame.height
-        }
+        centre.x = frame.width > viewport.width ? (viewport.width / 2 - frame.minX) / frame.width : 0.5
+        centre.y = frame.height > viewport.height ? (viewport.height / 2 - frame.minY) / frame.height : 0.5
         return frame
     }
 

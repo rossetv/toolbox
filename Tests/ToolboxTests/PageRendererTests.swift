@@ -118,6 +118,17 @@ final class PageRendererTests: XCTestCase {
         XCTAssertEqual(image?.height, 2550)
     }
 
+    func testARewrittenFileBehindALinkIsDrawnAfresh() async throws {
+        let renderer = PageRenderer()
+        let target = try Self.page()
+        let link = target.deletingLastPathComponent().appendingPathComponent("link.pdf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        _ = await renderer.image(page: 0, of: link)
+        _ = try FileManager.default.replaceItemAt(target, withItemAt: Self.page(media: "0 0 612 612"))
+        let image = await renderer.image(page: 0, of: link)
+        XCTAssertEqual(image?.height, 2550)
+    }
+
     func testClosingLetsGoOfTheDocuments() async throws {
         let renderer = PageRenderer()
         for url in [try Self.page(), try Self.page()] {
@@ -159,6 +170,13 @@ final class PageRendererTests: XCTestCase {
         let after = geometry.pageFrame(for: sheet, in: window)
         XCTAssertEqual((250 - after.minY) / after.height, (250 - before.minY) / before.height,
                        accuracy: 0.001)
+    }
+
+    func testTheFirstZoomKeepsTheMiddleOfAPageThatFits() {
+        var geometry = CompareGeometry()
+        let landscape = CGSize(width: 1400, height: 1000), viewport = CGSize(width: 1000, height: 700)
+        geometry.zoom(by: CompareGeometry.zoomStep, page: landscape, in: viewport)
+        XCTAssertEqual(geometry.pageFrame(for: landscape, in: viewport).midY, 350, accuracy: 0.001)
     }
 
     func testADragStopsAtTheEdgesAndComesBackAtOnce() {

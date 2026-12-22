@@ -22,13 +22,8 @@ actor PageRenderer {
                                             qos: .userInitiated)
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    private(set) var documents: [URL: (stamp: Stamp, document: PDFDocument)] = [:]
-
-    /// Tells a file from another put at the same path, as switching versions does.
-    struct Stamp: Equatable {
-        let file, size: Int
-        let modified: Date
-    }
+    /// The stamp tells a file from another put at the same path, as switching versions does.
+    private(set) var documents: [URL: (stamp: FileStamp, document: PDFDocument)] = [:]
 
     /// The pixel size to draw a page shown at `displayed` points, or nil when there is none.
     static func rasterSize(displayed: CGSize) -> CGSize? {
@@ -84,15 +79,10 @@ actor PageRenderer {
 
     private func document(_ url: URL, password: String?) -> PDFDocument? {
         guard !Task.isCancelled else { return nil }
-        // Not `resourceValues`, which a `URL` caches.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        guard let file = attributes?[.systemFileNumber] as? Int,
-              let size = attributes?[.size] as? Int,
-              let modified = attributes?[.modificationDate] as? Date else {
+        guard let stamp = FileStamp(url) else {
             documents[url] = nil
             return nil
         }
-        let stamp = Stamp(file: file, size: size, modified: modified)
         if let kept = documents[url], kept.stamp == stamp { return kept.document }
         documents[url] = nil
         // A linearised file can hand back another page than asked, and then the two sides of a
