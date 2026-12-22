@@ -222,6 +222,125 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(env.model.versions(for: job)?.originalBytes, 5000)
     }
 
+    // MARK: a read cancelled and resumed
+
+    private func readingEnv() throws -> (env: HeavyEnv, ocr: StubOCREngine) {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: [PositionedText(text: "HELLO",
+                                          boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        ocr.growthBytes = 10
+        let env = try HeavyEnv(ocrEngine: ocr)
+        env.model.ocrOn = true
+        return (env, ocr)
+    }
+
+    /// A delivered row whose read was cancelled, so Start offers to read it again.
+    private func deliveredUnread() async throws
+        -> (env: HeavyEnv, ocr: StubOCREngine, job: ToolJob) {
+        let (env, ocr) = try readingEnv()
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        _ = try await addOne(env)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        return (env, ocr, try XCTUnwrap(env.model.jobs.first))
+    }
+
+    func testAResumedReadLeavesAFileEditedWhileItWasBeingRead() async throws {
+        let (env, ocr, job) = try await deliveredUnread()
+        let url = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        let gate = Gate()
+        ocr.gate = gate
+        env.model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 2 }
+
+        try notes.write(to: url, options: .atomic)
+        await gate.open()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertEqual(try Data(contentsOf: url), notes)
+    }
+
+    func testARowSetBackToTheOriginalIsNotRead() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        XCTAssertTrue(env.model.canStart)
+
+        await env.model.useCard(.originalReference, for: job)
+
+        XCTAssertFalse(env.model.canStart)
+    }
+
+    // MARK: removing and cancelling around work in flight
+
+    func testARowBeingRebuiltCannotBeRemoved() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        try FileManager.default.removeItem(
+            at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+        await env.model.useVersion(.runnerUp, for: job)
+
+        env.model.remove(job)
+
+        XCTAssertEqual(env.model.jobs.count, 1)
+        await gate.open()
+        try await waitUntil(timeout: 5) { env.model.switchesInFlight.isEmpty }
+    }
+
+    /// A row that failed gave its names back, and a later file of the same name may hold them.
+    func testCancelKeepsAParkedVersionThatAnotherRowNowOwns() async throws {
+        let (env, ocr) = try readingEnv()
+        let model = env.model
+        env.stub.script = { call, _ in
+            call == 1
+                ? .init(outcome: RowOutcome(originalBytes: 9000, finalBytes: 9000,
+                                            compress: .noGain(bytes: 9000)),
+                        shippedBytes: nil, runnerUpBytes: nil)
+                : .init(outcome: .compressedHeavy(before: 9000, after: 1200, runnerUpBytes: 3400),
+                        shippedBytes: 1200, runnerUpBytes: 3400)
+        }
+        ocr.throwOnRecogniseCall = 1
+        let reading = Gate()
+        ocr.gate = reading
+        let first = try await addOne(env)
+        model.compress()
+        try await waitUntil(timeout: 5) { ocr.recogniseCallCount == 1 }
+        ocr.gate = nil
+
+        // A second file held in the engine keeps the run going.
+        let holding = Gate()
+        env.stub.gate = holding
+        let other = try Fixtures.blankPDF()
+        model.add([other])
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        env.stub.gate = nil
+        await reading.open()
+        try await waitUntil(timeout: 5) {
+            if case .failed = model.jobs.first(where: { $0.id == first })?.state { return true }
+            return false
+        }
+
+        let namesake = try elsewhere(env).appendingPathComponent(env.input.lastPathComponent)
+        try FileManager.default.copyItem(at: env.input, to: namesake)
+        model.add([namesake])
+        let third = try XCTUnwrap(model.jobs.last).id
+        try await waitUntil(timeout: 5) {
+            if case .done = model.jobs.first(where: { $0.id == third })?.state { return true }
+            return false
+        }
+        let job = try XCTUnwrap(model.jobs.first(where: { $0.id == third }))
+        let parked = try XCTUnwrap(model.versions(for: job)?.runnerUp?.url)
+
+        model.cancel()
+        await holding.open()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parked.path))
+    }
+
     // MARK: drag during a run (spec §6.5)
 
     /// SUPERSEDES `ToolQueueTests.testAddWhileRunningIsRefused` and

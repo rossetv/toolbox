@@ -1190,7 +1190,9 @@ final class QueueViewModel: ObservableObject {
         jobs.filter { job in
             guard case .done(let outcome) = job.state, outcome.ocr == .cancelled,
                   effectiveVerbs(for: job.id).ocr,
-                  let row = versions(for: job), row.shipped != nil,
+                  let row = versions(for: job), let shipped = row.shipped,
+                  // Set back to the untouched input, which is never written to.
+                  shipped.variant != .original,
                   row.searchableByCard[.shipped] == nil else { return false }
             if case .armed = recompressState(for: job) { return false }
             return true
@@ -1509,7 +1511,11 @@ final class QueueViewModel: ObservableObject {
             if runCancelled {
                 for job in queue.jobs {
                     if case .done = job.state { continue }
-                    if let url = alternates[job.id] { store.discard(url) }
+                    guard let url = alternates[job.id],
+                          // A row that failed gave the name back; another may own the file now.
+                          !reservedKeys(excluding: [job.id])
+                              .contains(FileNaming.reservationKey(for: url)) else { continue }
+                    store.discard(url)
                 }
             }
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
