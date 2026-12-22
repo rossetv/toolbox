@@ -480,10 +480,9 @@ struct CompressEngine {
     /// Whether nothing about the document as a whole rules out rebuilding it as a black-and-white
     /// scan. A page can still decline once it is rendered.
     static func canRebuildBilevel(_ document: PDFDocument) throws -> Bool {
-        // The rebuild is a fresh document of bitmaps: bookmarks, attached files, annotations and
-        // form fields cannot be carried over.
-        guard (1...maxBilevelPages).contains(document.pageCount), document.outlineRoot == nil,
-              document.attachedFileCount == 0 else { return false }
+        // The rebuild is a fresh document of bitmaps: annotations and form fields cannot be
+        // carried over.
+        guard carriesOver(document, maxPages: maxBilevelPages) else { return false }
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
             return document.page(at: $0)?.annotations.isEmpty == true
@@ -492,9 +491,7 @@ struct CompressEngine {
 
     /// The same question for the MRC hybrid rebuild of a colour scan.
     static func canRebuildMRC(_ document: PDFDocument) throws -> Bool {
-        // A fresh document again, so bookmarks and attached files would be lost.
-        guard (1...maxMRCPages).contains(document.pageCount), document.outlineRoot == nil,
-              document.attachedFileCount == 0 else { return false }
+        guard carriesOver(document, maxPages: maxMRCPages) else { return false }
         // One complex page rules out the whole document before any rasterising, because the
         // fallback path rasterises and rasterising text is destruction.
         return try (0..<document.pageCount).allSatisfy {
@@ -502,6 +499,13 @@ struct CompressEngine {
             guard let page = document.page(at: $0) else { return false }
             return MRCClassifier.structure(of: page) == .simpleSingleImage
         }
+    }
+
+    /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
+    /// as a whole: every page, the bookmarks and the attached files.
+    private static func carriesOver(_ document: PDFDocument, maxPages: Int) -> Bool {
+        hasEveryPage(document, maxPages: maxPages)
+            && document.outlineRoot == nil && document.attachedFileCount == 0
     }
 
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil
@@ -524,9 +528,15 @@ struct CompressEngine {
     /// The document a rebuild reads page by page, or nil when it is too long or PDFKit may not
     /// return all of its pages: the rebuild would lose those, and nothing after it could tell.
     private static func rebuildSource(_ input: URL, maxPages: Int) -> PDFDocument? {
-        guard let document = PDFDocument(url: input), (1...maxPages).contains(document.pageCount),
-              document.hasSoundPageTree else { return nil }
+        guard let document = PDFDocument(url: input),
+              hasEveryPage(document, maxPages: maxPages) else { return nil }
         return PDFDocument.inPageOrder(input)
+    }
+
+    /// Short enough to rebuild, and PDFKit returns all of its pages. Asked before the slow check
+    /// of the page order.
+    private static func hasEveryPage(_ document: PDFDocument, maxPages: Int) -> Bool {
+        (1...maxPages).contains(document.pageCount) && document.hasSoundPageTree
     }
 
     private func bilevelCompress(_ input: URL,

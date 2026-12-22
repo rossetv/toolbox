@@ -402,6 +402,30 @@ final class EstimatorTests: XCTestCase {
         XCTAssertTrue(sampled.takeAll().allSatisfy { $0 > 1 })
     }
 
+    /// The engine rebuilds only a scan it can carry over whole. A one-page sample is what says an
+    /// estimate counts on the rebuild; three pages, or the file itself, say it does not.
+    func testAScanTheEngineWillNotRebuildIsNotEstimatedAsRebuilt() async throws {
+        let plain = try Fixtures.colourTextScanPDF(pages: 2)
+        let attached = try Fixtures.attaching("kept", to: plain)
+        let undercounted = try Fixtures.threePagePDF(from: plain, undercounted: true)
+        let sampled = Sampled()
+        for type in [PDFContentType.scanColour, .scanBilevel] {
+            let estimator = CompressEstimator(
+                analyser: FixedAnalyser(pages: 2, type: type),
+                engine: ScriptedEngine { sample, _ in
+                    sampled.add(PDFDocument(url: sample)?.pageCount ?? 0)
+                    return .compressed(before: 1000, after: 500)
+                }, timer: ManualTimer().timer)
+
+            for (input, pages) in [(plain, 1), (attached, 2), (undercounted, 2)] {
+                _ = await estimator.lastAnalysis(input)
+
+                XCTAssertEqual(sampled.takeAll(), [pages, pages, pages],
+                               "\(type), \(input.lastPathComponent)")
+            }
+        }
+    }
+
     /// A sample of pages leaves the attached files out, so its ratio would promise to shrink them.
     func testALargeFileWithAttachmentsIsNotEstimatedFromItsPages() async throws {
         let estimator = CompressEstimator(analyser: FixedAnalyser(pages: 3), engine: RatioEngine(),
