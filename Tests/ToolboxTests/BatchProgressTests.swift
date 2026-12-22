@@ -145,7 +145,7 @@ final class BatchProgressTests: XCTestCase {
         env.stub.gate = gate
         env.stub.throwOnCall = 1
         env.stub.errorToThrow = CompressError.ghostscriptFailed("gs died")
-        model.add(Array(repeating: env.input, count: 2))
+        model.add(try (0..<2).map { _ in try Fixtures.imagePDF() })
         try await waitUntil(timeout: 10) { model.jobs.count == 2 }
 
         model.compress()
@@ -215,7 +215,7 @@ final class BatchProgressTests: XCTestCase {
                 return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)
             }
         }
-        model.add(Array(repeating: env.input, count: 3))
+        model.add(try (0..<3).map { _ in try Fixtures.imagePDF() })
         try await waitUntil(timeout: 10) { model.jobs.count == 3 }
 
         model.compress()
