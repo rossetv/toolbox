@@ -148,4 +148,15 @@ final class AppWiringTests: XCTestCase {
         XCTAssertTrue(model.isRunning)
         XCTAssertEqual(updater.phase, .idle)
     }
+
+    func testADismissedVersionHidesOnlyItsOffer() {
+        func shows(_ phase: SelfUpdater.Phase) -> Bool {
+            RootView.showsBanner(latest: "2.0", phase: phase, dismissed: "2.0", hiddenForNow: nil)
+        }
+
+        XCTAssertFalse(shows(.idle))
+        XCTAssertTrue(shows(.installing))
+        XCTAssertTrue(shows(.restoreFailed(message: "", savedCopy: URL(fileURLWithPath: "/nowhere"))),
+                      "it says where the person's app went")
+    }
 }

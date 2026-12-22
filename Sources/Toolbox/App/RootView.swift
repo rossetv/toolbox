@@ -65,9 +65,20 @@ struct RootView: View {
     /// The release the banner is showing, or nil while there is none to show.
     private var bannerRelease: UpdateChecker.Release? {
         guard let release = updateChecker.available,
-              !UpdateBannerView.isHidden(release.version, dismissed: dismissedVersion,
-                                         hiddenForNow: updateChecker.hiddenForNow) else { return nil }
+              Self.showsBanner(latest: release.version, phase: updater.phase, dismissed: dismissedVersion,
+                               hiddenForNow: updateChecker.hiddenForNow) else { return nil }
         return release
+    }
+
+    /// Hiding a version hides its offer, never an update under way or a failed one that says where
+    /// the app went: those have no × of their own.
+    static func showsBanner(latest: String, phase: SelfUpdater.Phase, dismissed: String,
+                            hiddenForNow: String?) -> Bool {
+        switch UpdateBannerView.content(for: phase, version: latest, isBusy: false, hasList: false).close {
+        case .cancel, .none: return true
+        case .dismissVersion, .hideForNow:
+            return !UpdateBannerView.isHidden(latest, dismissed: dismissed, hiddenForNow: hiddenForNow)
+        }
     }
 
     private func close(_ release: UpdateChecker.Release, _ close: UpdateBannerView.Close) {
@@ -96,6 +107,8 @@ struct RootView: View {
                         .transition(reduceMotion ? .opacity : .move(edge: .top))
                 }
             }
+            // Full width even while empty, or the banner is cut at both sides as it comes and goes.
+            .frame(maxWidth: .infinity)
             // Clips the slide at the top edge; the fade needs no clip, and one would wipe it.
             .clipShape(Rectangle().inset(by: reduceMotion ? -200 : 0))
             QueueView(model: model, history: model.history, showAbout: $showAbout)
