@@ -110,12 +110,12 @@ struct QueueView: View {
         // The modality a system sheet gave for free, restored by hand: presenting in-window put
         // every control behind the dim back within reach of the keyboard (a `QueueRow` is
         // focusable and answers Return by opening the file) and of VoiceOver, while
-        // `SheetChrome`'s dim only ever stopped the mouse. Applied BEFORE the sheet overlay
+        // the dim only ever stopped the mouse. Applied BEFORE the sheet overlay
         // below, so it covers the screen underneath and never the sheet itself.
         .disabled(activeSheet != nil)
         .accessibilityHidden(activeSheet != nil)
-        // An IN-WINDOW overlay, not `.sheet(...)`: `SheetChrome` draws the whole modal itself — its
-        // own dim, its own card, 52pt below the titlebar (DESIGN.md §9 11) — so a system sheet
+        // An IN-WINDOW overlay, not `.sheet(...)`: the dim below and `SheetChrome`'s card, 52pt
+        // below the titlebar (DESIGN.md §9 11), are the whole modal — so a system sheet
         // wrapped that card in a second window-shaped container, which is what read as a stray
         // frame around About/Recent batches/Change quality. Presenting here also puts every sheet
         // control back inside the main window, so `WindowSetup`'s stray-focus-ring net covers them.
