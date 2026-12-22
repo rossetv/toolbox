@@ -716,11 +716,13 @@ A divergence is recorded here or it does not exist (`CODE_GUIDELINES.md` §8.4).
 - **Compress-failure rescue copy** (spec §6.5) — the handoff has no state for a
   compress-specific engine failure: "Now searchable, but couldn't be made smaller",
   "Already searchable, but couldn't be made smaller", "Couldn't be made smaller, and too
-  faint to read", and, with OCR off, "Couldn't be compressed — … Your file is unchanged."
+  faint to read", and, with OCR off, "Couldn’t compress this PDF safely. Your file is unchanged."
 - **The switch re-run's no-such-version line**: "That version is no longer available —
   kept your {name} version." {name} is what the versions menu calls the version in use
   ("Rebuilt", "Photographs" or "Original"), with its size where another version has the same
-  name. A failed switch says "Switch failed — kept your {name} version. Try again."
+  name. A failed switch says why, such as "The file is locked in Finder, so nothing was changed.",
+  then "You still have your {name} version." Only with no reason to give does it say "Switch failed —
+  kept your {name} version. Try again."
 
 - **A row's way out vanishes for the duration of a run.** "Locate…", "Try Again", Skip and
   Undo are absent while `model.isRunning`, rather than disabled: a button that silently does

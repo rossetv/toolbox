@@ -54,7 +54,8 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("shipped-content".utf8).write(to: shipped)
         try Data("runner-up-content".utf8).write(to: runnerUp)
 
-        try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+        _ = try await store.switchVersions(
+            shipped: shipped, runnerUp: runnerUp, expecting: try XCTUnwrap(FileStamp(shipped)))
 
         XCTAssertEqual(try Data(contentsOf: shipped), Data("runner-up-content".utf8))
         XCTAssertEqual(try Data(contentsOf: runnerUp), Data("shipped-content".utf8))
@@ -72,7 +73,8 @@ final class RunnerUpStoreTests: XCTestCase {
         // No runner-up file written — the promote move must fail.
 
         do {
-            try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+            _ = try await store.switchVersions(
+            shipped: shipped, runnerUp: runnerUp, expecting: try XCTUnwrap(FileStamp(shipped)))
             XCTFail("an absent runner-up must fail the switch")
         } catch {}
         XCTAssertTrue(FileManager.default.fileExists(atPath: shipped.path))
@@ -87,12 +89,15 @@ final class RunnerUpStoreTests: XCTestCase {
         let root = try tempRoot()
         let store = RunnerUpStore(rootOverride: root)
 
-        let shipped = root.appendingPathComponent("shipped.pdf")   // never written
+        let shipped = root.appendingPathComponent("shipped.pdf")
+        try Data("shipped-content".utf8).write(to: shipped)
+        let stamp = try XCTUnwrap(FileStamp(shipped))
+        try FileManager.default.removeItem(at: shipped)
         let runnerUp = root.appendingPathComponent("runner-up.pdf")
         try Data("runner-up-content".utf8).write(to: runnerUp)
 
         do {
-            try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+            _ = try await store.switchVersions(shipped: shipped, runnerUp: runnerUp, expecting: stamp)
             XCTFail("an absent shipped file must fail the switch")
         } catch {}
 
@@ -116,7 +121,8 @@ final class RunnerUpStoreTests: XCTestCase {
         let runnerUp = root.appendingPathComponent("runner-up.pdf")   // never written
 
         do {
-            try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+            _ = try await store.switchVersions(
+            shipped: shipped, runnerUp: runnerUp, expecting: try XCTUnwrap(FileStamp(shipped)))
             XCTFail("an absent runner-up must fail the promote")
         } catch {}
         XCTAssertEqual(try Data(contentsOf: shipped), Data("shipped-content".utf8),
@@ -144,7 +150,8 @@ final class RunnerUpStoreTests: XCTestCase {
         defer { try? Fixtures.denyingNewEntries(false, at: runDir) }
 
         do {
-            try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+            _ = try await store.switchVersions(
+            shipped: shipped, runnerUp: runnerUp, expecting: try XCTUnwrap(FileStamp(shipped)))
             XCTFail("a switch with nowhere to keep the shipped version must be refused")
         } catch {
             XCTAssertEqual(error as? RunnerUpStore.ReplaceError, .notParked(diskFull: false), "\(error)")
@@ -169,7 +176,8 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("shipped-content".utf8).write(to: shipped)
         try Data("runner-up-content".utf8).write(to: runnerUp)
 
-        try await store.switchVersions(shipped: shipped, runnerUp: runnerUp)
+        _ = try await store.switchVersions(
+            shipped: shipped, runnerUp: runnerUp, expecting: try XCTUnwrap(FileStamp(shipped)))
 
         XCTAssertEqual(try Data(contentsOf: runnerUp), Data("shipped-content".utf8))
     }
@@ -218,7 +226,7 @@ final class RunnerUpStoreTests: XCTestCase {
     /// The commit: the previously shipped file ends up in the cache slot `parking` names and the
     /// fresh result takes its place. Every move lands, and neither the temp path nor the
     /// beside-the-shipped-file dot-temp is left behind.
-    func testPromoteParksTheShippedFileAndLandsTheFreshOne() async throws {
+    func testReplacingParksTheShippedFileAndLandsTheFreshOne() async throws {
         let root = try tempRoot()
         let delivery = root.appendingPathComponent("delivery", isDirectory: true)
         try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
@@ -231,7 +239,9 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("old-version".utf8).write(to: shipped)
         try Data("new-version".utf8).write(to: fresh)
 
-        try await store.promote(fresh: fresh, to: shipped, parking: parked)
+        _ = try await store.replace(
+            shipped, with: fresh, expecting: try XCTUnwrap(FileStamp(shipped)),
+            parking: parked, parkingRequired: false)
 
         XCTAssertEqual(try Data(contentsOf: shipped), Data("new-version".utf8))
         XCTAssertEqual(try Data(contentsOf: parked), Data("old-version".utf8),
@@ -245,7 +255,7 @@ final class RunnerUpStoreTests: XCTestCase {
 
     /// Keeping the old version is best-effort for a re-run: if it cannot reach its cache slot the
     /// commit still succeeds, and the user has their new file.
-    func testPromoteSucceedsAndDiscardsWhenTheParkSlotIsUnreachable() async throws {
+    func testReplacingGoesOnWithoutTheOldVersionWhenTheParkSlotIsUnreachable() async throws {
         let root = try tempRoot()
         let delivery = root.appendingPathComponent("delivery", isDirectory: true)
         try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
@@ -260,7 +270,9 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("new-version".utf8).write(to: fresh)
 
         // A throw out of this line is itself the failure the test is looking for.
-        try await store.promote(fresh: fresh, to: shipped, parking: parked)
+        _ = try await store.replace(
+            shipped, with: fresh, expecting: try XCTUnwrap(FileStamp(shipped)),
+            parking: parked, parkingRequired: false)
 
         XCTAssertEqual(try Data(contentsOf: shipped), Data("new-version".utf8),
                        "the promotion is what the user pressed the button for; it stands")
@@ -272,7 +284,7 @@ final class RunnerUpStoreTests: XCTestCase {
 
     /// The old version survives any failure. An absent `fresh` makes the final rename fail, after
     /// the shipped file has already been copied.
-    func testPromoteFailureRestoresTheShippedFile() async throws {
+    func testAFailedReplacementLeavesTheShippedFile() async throws {
         let root = try tempRoot()
         let delivery = root.appendingPathComponent("delivery", isDirectory: true)
         try FileManager.default.createDirectory(at: delivery, withIntermediateDirectories: true)
@@ -284,7 +296,9 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("old-version".utf8).write(to: shipped)
 
         do {
-            try await store.promote(fresh: fresh, to: shipped, parking: parked)
+            _ = try await store.replace(
+            shipped, with: fresh, expecting: try XCTUnwrap(FileStamp(shipped)),
+            parking: parked, parkingRequired: false)
             XCTFail("an absent fresh file must fail the promotion")
         } catch {}
         XCTAssertEqual(try Data(contentsOf: shipped), Data("old-version".utf8),
@@ -481,7 +495,9 @@ final class RunnerUpStoreTests: XCTestCase {
         defer { try? setLocked(false, files.shipped) }
 
         do {
-            try await files.store.switchVersions(shipped: files.shipped, runnerUp: files.runnerUp)
+            _ = try await files.store.switchVersions(
+            shipped: files.shipped, runnerUp: files.runnerUp,
+            expecting: try XCTUnwrap(FileStamp(files.shipped)))
             XCTFail("a locked file must not be replaced")
         } catch {
             XCTAssertEqual(error as? RunnerUpStore.ReplaceError, .locked, "\(error)")
@@ -502,7 +518,9 @@ final class RunnerUpStoreTests: XCTestCase {
             try? setLocked(false, files.shipped)
         }
 
-        try await files.store.switchVersions(shipped: files.shipped, runnerUp: files.runnerUp)
+        _ = try await files.store.switchVersions(
+            shipped: files.shipped, runnerUp: files.runnerUp,
+            expecting: try XCTUnwrap(FileStamp(files.shipped)))
 
         XCTAssertEqual(try Data(contentsOf: files.shipped), Data("runner-up-content".utf8))
         XCTAssertEqual(try Data(contentsOf: files.runnerUp), Data("shipped-content".utf8))

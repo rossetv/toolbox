@@ -448,8 +448,8 @@ final class QueuePassTests: XCTestCase {
         guard case .failed(let message) = try job(model, id).state else {
             return XCTFail("a compress failure with no OCR leg fails the row")
         }
-        XCTAssertEqual(message, "Couldn't be compressed — Ghostscript couldn't process it. "
-                       + "Your file is unchanged.")
+        XCTAssertFalse(message.contains("gs died"), message)
+        XCTAssertTrue(message.contains("Your file is unchanged"), message)
 
         // A problem batch still records — spec §6.9's "history/problem rows remain the frequency
         // signal for systemic gs failures" — with `problem` true and no savings claim, distinct
@@ -1554,12 +1554,9 @@ final class QueuePassTests: XCTestCase {
                       "this run kept no second variant — there is no longer a choice to put")
     }
 
-    /// The armed no-gain row that was rescued by its OCR leg already holds a real file at the
-    /// `-ocr.pdf` name it reserved, so the re-run's landing step meets an OCCUPIED destination —
-    /// R11 pins the re-run to the row's existing result path (spec §6.5). Moving onto it throws,
-    /// which the generic catch would turn into "Recompress failed" while the fresh result is
-    /// discarded.
-    func testReRunOverAnOCROnlyDeliveryReplacesItInPlace() async throws {
+    /// The searchable copy of a file that could not shrink is no compressed version: a smaller file
+    /// made later lands beside it, under a name that says what it is.
+    func testAReRunBesideATextOnlyCopyKeepsThatCopy() async throws {
         let (env, _) = try env(added)
         let model = env.model
         model.preset = .balanced
@@ -1579,14 +1576,18 @@ final class QueuePassTests: XCTestCase {
         XCTAssertNil(model.versions(for: try job(model, id))?.shipped,
                      "sanity: a no-gain row records no shipped version")
 
+        let searchableCopy = try Data(contentsOf: delivered)
+
         model.preset = .smallestSize
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
 
         XCTAssertNil(model.recompressErrors[id], "the re-run landed — there is nothing to report")
+        XCTAssertEqual(try Data(contentsOf: delivered), searchableCopy)
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
-        XCTAssertEqual(row.shipped?.url, delivered, "R11: the row's own existing result path")
-        XCTAssertEqual(TestSupport.fileSize(delivered), row.shipped?.bytes,
+        let shipped = try XCTUnwrap(row.shipped)
+        XCTAssertTrue(shipped.url.lastPathComponent.hasSuffix("-compressed.pdf"), "\(shipped.url)")
+        XCTAssertEqual(TestSupport.fileSize(shipped.url), shipped.bytes,
                        "the file on disk is the one the row describes")
         XCTAssertEqual(row.searchableByCard[.shipped], true,
                        "the re-run re-applied the layer to what it regenerated")

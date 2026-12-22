@@ -271,6 +271,8 @@ final class QueueViewModel: ObservableObject {
 
     /// The phase-2 task group's handle, so an in-flight recompress is cancelled too.
     private var recompressTask: Task<Void, Never>?
+    /// The rebuilds of a version that has gone, so that they stop with everything else.
+    private var rebuildTasks: [ToolJob.ID: Task<Void, Never>] = [:]
     /// Run-scoped cancellation flag, set by `cancel()` and cleared at the START of every run (R9).
     /// Two mechanisms cover the two windows a cancel can land in:
     /// 1. this flag + the guard before phase 2 stops the recompress phase ever STARTING after a
@@ -742,16 +744,11 @@ final class QueueViewModel: ObservableObject {
 
         do {
             try await makeShipped(.runnerUp, for: job)
-        } catch let stranded as RunnerUpStore.SwitchError {
-            // Must precede the generic catch: the delivered file survives under a hidden dot-name
-            // nothing else will look for, so the row says where it is (`useVersion`'s reasoning).
-            reportSwitchFailure(id, stranded.localizedDescription)
-            return
         } catch {
-            // The store's contract: any other throw leaves the shipped file exactly as it was, so
-            // there is nothing to unwind — only to report. An explicit choice never fails silently
-            // (R12), and the version they still have is named so the message is actionable.
-            reportKeptVersion(id)
+            // The delivered file is exactly as it was, so there is nothing to unwind — only to
+            // report. An explicit choice never fails silently (R12), and the version they still
+            // have is named so the message is actionable.
+            reportKeptVersion(id, error)
             return
         }
         publishJobs()
@@ -1277,9 +1274,8 @@ final class QueueViewModel: ObservableObject {
     /// Every filename the queue currently owns, as reservation keys.
     ///
     /// Three sources, all load-bearing: the names held for work in flight, the live ledger, and
-    /// every version a row still holds. The last is R11's rule — a recompress commit makes the
-    /// shipped file transiently absent, and `promote`'s cache-slot step is best-effort, so a row's
-    /// files can be missing from disk while the row still owns their paths. The
+    /// every version a row still holds. The last is R11's rule — a row's files can be missing from
+    /// disk while the row still owns their paths. The
     /// `.originalReference` card is deliberately EXCLUDED: it names the user's own input file,
     /// which no output ever lands on, and seeding it would push unrelated allocations onto a
     /// suffixed name for nothing.
@@ -1719,9 +1715,8 @@ final class QueueViewModel: ObservableObject {
     func pageCount(for job: ToolJob) -> Int? { inspections[job.id]?.pageCount }
 
     func compress() {
-        // Also refused while a switch is in flight: `switchVersions`'s promote is still rewriting
-        // the shipped path an outstanding switch owns, and a fresh run here would hand out cache
-        // reservations for paths that are transiently absent mid-swap (R9).
+        // Also refused while a switch is in flight: it is still rewriting the shipped path it owns,
+        // and a fresh run here would work on the same files (R9).
         guard let engine, canStart else {
             // A file may have gone since the button was drawn: draw it again.
             publishJobs()
@@ -1737,10 +1732,8 @@ final class QueueViewModel: ObservableObject {
         // §6.5), which is what makes drag-during-run safe. What still has to be allocated here is
         // the RECOMPRESS phase's per-attempt artefacts, so this seeds the same key set the ledger
         // was built against: every live reservation, plus every row's existing versions. That
-        // second half is R11's rule — a recompress commit parks then promotes, so the shipped file
-        // is transiently absent, and `promote`'s cache-slot step is best-effort, so a `previous`
-        // (or `runnerUp`) file can be transiently OR permanently absent while its row still owns
-        // that path. Either way an allocation here must be kept off it by the reservation, never
+        // second half is R11's rule — a `previous` (or `runnerUp`) file can be absent while its row
+        // still owns that path, so an allocation here must be kept off it by the reservation, never
         // by the file happening to exist now.
         let owned = reservedKeys()
         var reserved = owned
@@ -1912,6 +1905,7 @@ final class QueueViewModel: ObservableObject {
         isStopping = isRunning
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
+        for task in rebuildTasks.values { task.cancel() }
     }
 
     /// The engine writes the second version best-effort and describes it even when that copy
@@ -1966,6 +1960,9 @@ final class QueueViewModel: ObservableObject {
             guard let output = reservedDelivery(for: job.id) else {
                 throw MissingOutputReservationError()
             }
+            // Hidden until it is whole and has a name: the reserved one may be taken meanwhile.
+            let temp = Self.hidden("pass", beside: output)
+            defer { try? FileManager.default.removeItem(at: temp) }
             let alternate = reservedAlternate(for: job.id)
             // Before the first await, per the concurrency-retrofit lesson: a row launched into a
             // batch that is already cancelling must not start an engine run.
@@ -1984,7 +1981,7 @@ final class QueueViewModel: ObservableObject {
                 // and then produce one (spec §7's per-file settings).
                 let outcome = try await engine.compress(job.url,
                                                         preset: effectivePreset(for: job.id),
-                                                        to: output, alternateOutput: alternate,
+                                                        to: temp, alternateOutput: alternate,
                                                         rebuildScan: overrides[job.id]?.rebuildScan,
                                                         mrcReport: { mrcReport = $0 }) { raw in
                     report(min(1, max(0, raw)) * compressWeight)
@@ -1999,8 +1996,13 @@ final class QueueViewModel: ObservableObject {
                 case .noGain:
                     break       // writes nothing, so there is no output file to point at
                 default:
-                    state.delivered = output
-                    versionStore.noteDelivered(output)
+                    do {
+                        state.delivered = try await land(temp, as: output, of: job.url, for: job.id)
+                    } catch {
+                        // Nothing was delivered for it to be the second version of.
+                        if let alternate { store.discard(alternate) }
+                        throw error
+                    }
                     // Attached whenever the DESCRIPTOR says a second variant was retained, never
                     // keyed on which one won the gate (spec §5's R7 reversal).
                     if state.outcome.runnerUp != nil { state.runnerUpFile = alternate }
@@ -2096,7 +2098,8 @@ final class QueueViewModel: ObservableObject {
         // as no rescue at all would (spec §6.5). `delivers: false` means a compress leg already
         // shipped something, so any OCR failure here degrades gracefully — kept file, honest
         // caveat, no manufactured claim.
-        let flags = try await ocrLeg(recognising: job.url, compressedFrom: pendingSources[job.id],
+        let flags = try await ocrLeg(for: job.id, recognising: job.url,
+                                     compressedFrom: pendingSources[job.id],
                                      ocrEngine: ocrEngine,
                                      delivers: ocrDelivers,
                                      shippedSource: ocrDelivers ? job.url : destination,
@@ -2109,7 +2112,8 @@ final class QueueViewModel: ObservableObject {
                                          releaseAlternate(for: job.id)
                                      })
         guard let flags else { return state.result }
-        if ocrDelivers, flags[.shipped] == true { state.delivered = destination }
+        // The ledger, not `destination`: a name found taken is changed as the file lands.
+        if ocrDelivers, flags[.shipped] == true { state.delivered = reservedDelivery(for: job.id) }
         pendingSearchable[job.id] = flags
         return state.result
     }
@@ -2126,7 +2130,8 @@ final class QueueViewModel: ObservableObject {
     /// `compressed` is what the original looked like when the file being added to was made from it:
     /// the text of a different document must never land on it. A leg that delivers adds to the
     /// original itself, so there it is what the original looks like as the read begins.
-    private func ocrLeg(recognising original: URL, compressedFrom compressed: FileStamp?,
+    private func ocrLeg(for id: ToolJob.ID, recognising original: URL,
+                        compressedFrom compressed: FileStamp?,
                         ocrEngine: any OCRing, delivers: Bool,
                         shippedSource: URL, shippedDestination: URL, runnerUpFile: URL?,
                         outcome: inout RowOutcome, report: @escaping @Sendable (Double) -> Void,
@@ -2213,13 +2218,14 @@ final class QueueViewModel: ObservableObject {
         }
 
         do {
-            try await appendLayer(recognised, using: ocrEngine,
-                                  reading: shippedSource, writing: shippedDestination,
-                                  unless: { delivers && originalHasChanged() })
+            let bytes = try await appendLayer(recognised, using: ocrEngine,
+                                              reading: shippedSource, writing: shippedDestination,
+                                              of: original, for: id,
+                                              unless: { delivers && originalHasChanged() })
             flags[.shipped] = true
-            // Re-stat: the engine reported the COMPRESS artefact's size and the append has just
-            // grown the file the user actually gets (`RowOutcome.finalBytes`' ownership note).
-            if let bytes = fileBytes(shippedDestination) { outcome.finalBytes = bytes }
+            // The engine reported the COMPRESS artefact's size and the append has just grown the
+            // file the user actually gets (`RowOutcome.finalBytes`' ownership note).
+            if let bytes { outcome.finalBytes = bytes }
         } catch {
             if delivers {
                 releaseOnFailure()
@@ -2231,7 +2237,8 @@ final class QueueViewModel: ObservableObject {
                 outcome.ocr = .failed(error.localizedDescription)
             } else {
                 flags[.shipped] = false
-                outcome.ocr = .failed("Toolbox couldn't add the text to this PDF.")
+                outcome.ocr = .failed(Self.words(for: error)
+                                      ?? "Toolbox couldn't add the text to this PDF.")
             }
         }
 
@@ -2240,11 +2247,12 @@ final class QueueViewModel: ObservableObject {
                 flags[.runnerUp] = originalIsSearchable
             } else {
                 do {
-                    try await appendLayer(recognised, using: ocrEngine,
-                                          reading: runnerUpFile, writing: runnerUpFile)
+                    let bytes = try await appendLayer(recognised, using: ocrEngine,
+                                                      reading: runnerUpFile, writing: runnerUpFile,
+                                                      of: original, for: id)
                     flags[.runnerUp] = true
                     // The consent sheet's two cards must be measured at the same moment.
-                    if let bytes = fileBytes(runnerUpFile) { outcome.runnerUp?.bytes = bytes }
+                    if let bytes { outcome.runnerUp?.bytes = bytes }
                 } catch {
                     flags[.runnerUp] = false
                 }
@@ -2256,33 +2264,88 @@ final class QueueViewModel: ObservableObject {
     /// Append one variant's copy of the layer. The engine only ever READS `source`, so the result
     /// goes to a temp beside the destination and is landed atomically — replacing the variant when
     /// it is being enriched in place, or arriving as a fresh file when this leg IS the delivery.
+    /// Returns the size of what was written.
     private func appendLayer(_ recognised: RecognisedDocument, using ocrEngine: any OCRing,
                              reading source: URL, writing destination: URL,
-                             unless sourceHasChanged: () -> Bool = { false }) async throws {
-        let temp = destination.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-ocr-\(UUID().uuidString).pdf")
-        var landed = false
-        defer { if !landed { try? FileManager.default.removeItem(at: temp) } }
+                             of original: URL, for id: ToolJob.ID,
+                             unless sourceHasChanged: () -> Bool = { false }) async throws -> Int? {
+        let fm = FileManager.default
+        let temp = Self.hidden("ocr", beside: destination)
+        // Unlocked first: a copy of a locked file is locked too, and would stay behind.
+        defer {
+            fm.unlockCopy(at: temp)
+            try? fm.removeItem(at: temp)
+        }
         // Off the cooperative pool (§6.1): the append writes the whole file and reads it back to
         // validate, and parking a pool thread here would starve every other job in the batch.
         do {
             try await offloadBlocking { try ocrEngine.append(recognised, to: source, output: temp) }
         } catch {
             // The change is the reason, not whatever the append made of it.
-            throw sourceHasChanged() ? ChangedWhileReadError() : error
+            throw sourceHasChanged() ? ChangedWhileReadError() : saveFailure(error, saving: destination)
         }
         guard !sourceHasChanged() else { throw ChangedWhileReadError() }
-        if source == destination {
-            // Checked after the append, which is slow enough for the user to have saved over it.
-            let isDelivery = versionStore.wasDelivered(destination)
-            if isDelivery, !versionStore.isAsDelivered(destination) { throw DeliveredFileChangedError() }
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temp)
-            if isDelivery { versionStore.noteDelivered(destination) }
+        let bytes = fileBytes(temp)
+        if source != destination {
+            _ = try await land(temp, as: destination, suffix: "ocr", of: original, for: id)
+        } else if versionStore.wasDelivered(destination) {
+            guard let stamp = versionStore.deliveredStamp(destination) else {
+                throw DeliveredFileChangedError()
+            }
+            // The same file without its text is no version to offer.
+            var keys = reservedKeys()
+            let slot = store.reserveURL(for: destination, suffix: "before-text", reserving: &keys)
+            defer { store.discard(slot) }
+            do {
+                let written = try await store.replace(destination, with: temp, expecting: stamp,
+                                                      parking: slot, parkingRequired: false)
+                versionStore.noteDelivered(destination, as: written.stamp)
+            } catch RunnerUpStore.ReplaceError.changed {
+                throw DeliveredFileChangedError()
+            }
         } else {
-            try FileManager.default.moveItem(at: temp, to: destination)
-            versionStore.noteDelivered(destination)
+            _ = try fm.replaceItemAt(destination, withItemAt: temp)
         }
-        landed = true
+        return bytes
+    }
+
+    private static func hidden(_ purpose: String, beside url: URL) -> URL {
+        url.deletingLastPathComponent()
+            .appendingPathComponent(".toolbox-\(purpose)-\(UUID().uuidString).pdf")
+    }
+
+    /// Gives a finished hidden file `name`, or the next free one when another file has taken it.
+    private func land(_ temp: URL, as name: URL, suffix: String = "compressed",
+                      of original: URL, for id: ToolJob.ID) async throws -> URL {
+        let landed = try await store.land(temp, as: name) {
+            nameBeside(name, suffix: suffix, of: original, for: id)
+        }
+        reservations[id, default: Reservation()].delivered = landed.url
+        versionStore.noteDelivered(landed.url, as: landed.stamp)
+        return landed.url
+    }
+
+    /// A failed write in words that name the folder, where they say more than the error does.
+    private func saveFailure(_ error: Error, saving destination: URL) -> Error {
+        let failure = error as? SaveFailure ?? SaveFailure(error, saving: destination)
+        guard store.holds(destination) else { return failure.reason == .other ? error : failure }
+        return failure.reason == .diskFull ? SaveFailure.startupDiskFull : error
+    }
+
+    /// Why a file could not be saved, for a row that keeps what it had. Nil for an error with
+    /// nothing to say to a person.
+    private static func words(for error: Error) -> String? {
+        switch error {
+        case RunnerUpStore.ReplaceError.changed:
+            // One that is still there takes a new name instead.
+            return "The compressed file is no longer where it was saved, so nothing was changed."
+        case let refusal as RunnerUpStore.ReplaceError:
+            return refusal.localizedDescription
+        case let failure as SaveFailure where failure.reason != .other:
+            return failure.summary
+        default:
+            return nil
+        }
     }
 
     /// Give back the `-compressed` name and take `<name>-ocr.pdf` instead — the ledger's ONE mid-run
@@ -2538,7 +2601,7 @@ final class QueueViewModel: ObservableObject {
         // delivers on its own — `delivers: false` takes the shared function's graceful-degradation
         // path throughout (`runOCRLeg`'s own rule), and there is nothing to release on failure.
         do {
-            return try await ocrLeg(recognising: original, compressedFrom: source,
+            return try await ocrLeg(for: id, recognising: original, compressedFrom: source,
                                     ocrEngine: ocrEngine,
                                     delivers: false,
                                     shippedSource: winner, shippedDestination: winner,
@@ -2639,29 +2702,21 @@ final class QueueViewModel: ObservableObject {
             recompressProgress[plan.id] = nil
             publishJobs()
             return
-        } catch let stranded as RunnerUpStore.SwitchError {
-            // MUST precede the generic catch. `shippedStranded` is the one failure where the
-            // shipped file is NOT kept — it survives under a hidden dot-name nothing else looks
-            // for — so "kept your X version" would be a flat lie about the user's own file.
-            // Surface the store's message (it carries the park path) and drop the row's version
-            // record, exactly as the switch path does: `reportSwitchFailure` sets
-            // `switchFailures[id]`, and `versions(for:)` returns nil while that is set, so the row
-            // stops advertising a delivered file it can no longer back (the stale-label bug class above).
-            discardArtefacts(of: plan)
-            reportSwitchFailure(plan.id, stranded.localizedDescription)
         } catch {
             discardArtefacts(of: plan)
             runRedoFailed.insert(plan.id)
             // An explicit button press NEVER fails silently (R12), and the version they kept is
             // named so the message is actionable. Every error reaching here left the shipped file
-            // exactly as it was — `promote`'s contract guarantees it for every throw except
-            // `shippedStranded`, which the arm above already took. A no-gain row has no shipped
-            // file at all (`ingestCompletedJobs`'s `.noGain` arm records `shipped: nil`), so it must
-            // not be told it "kept" a version it never received.
+            // exactly as it was. A no-gain row has no shipped file at all (`ingestCompletedJobs`'s
+            // `.noGain` arm records `shipped: nil`), so it must not be told it "kept" a version it
+            // never received.
+            let why = Self.words(for: error)
             if let kept = versionStore.versions(for: plan.id)?.shipped?.preset {
-                noteKept(plan.id, "Recompress failed — kept your \(kept.title) version")
+                noteKept(plan.id, why.map { "\($0) You still have your \(kept.title) version." }
+                    ?? "Recompress failed — kept your \(kept.title) version")
             } else {
-                recompressErrors[plan.id] = "Recompress failed — this file is unchanged"
+                recompressErrors[plan.id] = why.map { "\($0) This file is unchanged." }
+                    ?? "Recompress failed — this file is unchanged"
             }
         }
         recompressProgress[plan.id] = nil
@@ -2669,21 +2724,17 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
-    /// R12/R13: land one recompress outcome. The version the user has is parked BEFORE the fresh
-    /// result is promoted, so it survives every failure path; a no-gain commits nothing and clears
-    /// nothing.
+    /// R12/R13: land one recompress outcome. The version the user has is copied to its cache slot
+    /// before the fresh result takes its name, so it survives every failure path; a no-gain commits
+    /// nothing and clears nothing.
     ///
-    /// `async` because the file transfers below must not run on the main actor — see `promote` —
-    /// while every state mutation here stays on it, in runs uninterrupted between the awaits. Two
-    /// things can now interleave at those awaits and neither changes an outcome: another row's
-    /// commit, which touches only its own id and its own pre-reserved paths; and `cancel()`, which
-    /// only flags and cancels: its discard sweep runs after every phase and covers the batch's
-    /// runner-up names, never the separate reservation a plan carries. R9's cancel semantics are unchanged
-    /// too: the swap runs on a GCD queue bridged with a checked continuation, which does not inherit
-    /// cancellation, so one already begun runs to completion rather than tearing at a `Task`
-    /// cancellation — that guarantee does not extend to a crash or quit mid-swap, which can still
-    /// strand the shipped file at `performSwap`'s dot-temp, the same accepted residual the engine's
-    /// own `destTemp` carries.
+    /// `async` because the file transfers below must not run on the main actor, while every state
+    /// mutation here stays on it, in runs uninterrupted between the awaits. Two things can now
+    /// interleave at those awaits and neither changes an outcome: another row's commit, which
+    /// touches only its own id and its own pre-reserved paths; and `cancel()`, which only flags and
+    /// cancels: its discard sweep runs after every phase and covers the batch's runner-up names,
+    /// never the separate reservation a plan carries. R9's cancel semantics are unchanged too: a
+    /// replacement already begun runs to completion.
     ///
     /// `searchable` is what THIS re-run's OCR leg observed, per card. Every card it regenerated is
     /// relabelled from it, and a card the map has no entry for loses its claim rather than keeping
@@ -2738,66 +2789,47 @@ final class QueueViewModel: ObservableObject {
         }
         // The row's file now: a version chosen since the plan was made can have moved it.
         let current = row.shipped?.url ?? plan.output
-        var destination = current
-        if holdsUsersWork(destination),
-           let job = queue.jobs.first(where: { $0.id == plan.id }) {
-            destination = nameBeside(current, for: job)
-        }
-        if let previouslyShipped = row.shipped, previouslyShipped.url == destination,
-           fm.fileExists(atPath: destination.path) {
-            try await store.promote(fresh: plan.temp, to: previouslyShipped.url,
-                                    parking: plan.parked)
-            versionStore.noteDelivered(previouslyShipped.url)
-            // `promote` reaches the cache slot on a best-effort third step (see its doc): a
-            // successful return does NOT guarantee a file exists at `plan.parked`. Recording the
-            // slot regardless is correct and deliberate — a `previous` slot whose file has gone is
-            // an already-designed-for state, handled by `useVersion`'s "That version is no longer
-            // available — recompress at <preset> to get it back" path. Nothing below may assume
-            // the parked file is on disk.
-            // Replacing the previous slot discards the file the old occupant held (R14) — the cache
-            // never accumulates superseded versions.
-            versionStore.setSlot(.previous,
-                                 to: FileVersion(url: plan.parked, bytes: previouslyShipped.bytes,
-                                                 preset: previouslyShipped.preset,
-                                                 variant: previouslyShipped.variant,
-                                                 source: previouslyShipped.source),
-                                 for: plan.id)
-            versionStore.setShipped(FileVersion(url: previouslyShipped.url, bytes: shippedBytes,
-                                                preset: plan.target, variant: variant,
-                                                source: source),
-                                    for: plan.id)
-            // The demoted file's claim travels into the slot with it — CARRIED, never recomputed:
-            // its bytes have not changed, and this re-run read nothing about them. An absent claim
-            // carries across as absent, which also clears whatever the slot's last occupant left.
-            versionStore.setSearchable(row.searchableByCard[.shipped], card: .previous, for: plan.id)
-        } else {
-            // Either the row shipped nothing (no version to park), or it shipped a version whose
-            // file was deleted/moved outside the app — `promote`'s first step (`moveItem(at:
-            // shipped, to: temp)`) would throw NSFileNoSuchFileError on that file, so there is
-            // nothing to park either way. `plan.output` is the row's existing result path when one
-            // exists (R11), so the fresh result simply lands there — the recompress succeeded and
-            // there is no lie to tell (R12).
-            //
-            // The destination can already be OCCUPIED even with no shipped version recorded: a
-            // no-gain row whose OCR leg delivered holds a real file at the `-ocr.pdf` name it
-            // reserved (spec §6.5's noGain sibling), and R11 pins this re-run to that same path —
-            // so the fresh result REPLACES it. `moveItem` throws onto an existing destination, and
-            // that throw is what turned this row's re-run into "Recompress failed" while its
-            // compressed result was discarded.
-            // Inline on the main actor, deliberately unlike `promote`: `plan.temp` is allocated in
-            // `plan.output`'s own directory, so both calls below are same-volume metadata
-            // operations, not the payload I/O `promote`'s off-actor hop exists for.
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: plan.temp)
-            } else {
-                try fm.moveItem(at: plan.temp, to: destination)
+        var delivered: URL?
+        if let old = row.shipped, versionStore.isAsDelivered(current),
+           let stamp = versionStore.deliveredStamp(current) {
+            do {
+                let written = try await store.replace(current, with: plan.temp, expecting: stamp,
+                                                      parking: plan.parked, parkingRequired: false)
+                versionStore.noteDelivered(current, as: written.stamp)
+                delivered = current
+                // With no room for the old version, the one kept before it is still there to offer.
+                if written.parked {
+                    // Replacing the previous slot discards the file the old occupant held (R14) —
+                    // the cache never accumulates superseded versions.
+                    versionStore.setSlot(.previous,
+                                         to: FileVersion(url: plan.parked, bytes: old.bytes,
+                                                         preset: old.preset, variant: old.variant,
+                                                         source: old.source),
+                                         for: plan.id)
+                    // The demoted file's claim travels into the slot with it — CARRIED, never
+                    // recomputed: its bytes have not changed, and this re-run read nothing about
+                    // them. An absent claim carries across as absent, which also clears whatever
+                    // the slot's last occupant left.
+                    versionStore.setSearchable(row.searchableByCard[.shipped], card: .previous,
+                                               for: plan.id)
+                }
+            } catch RunnerUpStore.ReplaceError.changed {
+                // Saved into or moved since: it takes a name below.
             }
-            versionStore.noteDelivered(destination)
-            versionStore.setShipped(FileVersion(url: destination, bytes: shippedBytes,
-                                                preset: plan.target, variant: variant,
-                                                source: source),
-                                    for: plan.id)
         }
+        if delivered == nil {
+            // A file still under the row's name is the user's own or the copy that only had
+            // text added, and stays. That copy's name is no name for a
+            // compressed file even once it has gone.
+            let isTaken = fm.fileExists(atPath: current.path)
+                || row.shipped == nil && versionStore.wasDelivered(current)
+            let name = isTaken ? nameBeside(current, of: plan.url, for: plan.id) : current
+            delivered = try await land(plan.temp, as: name, of: plan.url, for: plan.id)
+        }
+        let destination = delivered ?? current
+        versionStore.setShipped(FileVersion(url: destination, bytes: shippedBytes,
+                                            preset: plan.target, variant: variant, source: source),
+                                for: plan.id)
         forgetRefusedRead(plan.id)
         versionStore.setOriginalBytes(outcome.originalBytes, for: plan.id)
         versionStore.setSlot(.runnerUp, to: runnerUp, for: plan.id)
@@ -2819,7 +2851,9 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSearchable(original, card: .originalReference, for: plan.id)
         }
         if let report { rerunReports[plan.id] = report }
-        if destination != current { noteMoved(plan.id, from: current, to: destination) }
+        if row.shipped != nil, destination != current {
+            noteMoved(plan.id, from: current, to: destination)
+        }
         noteReading(outcome.ocr, for: plan.id)
     }
 
@@ -3035,8 +3069,7 @@ final class QueueViewModel: ObservableObject {
         if futileAttempts.contains(futileKey(job.id, at: target)) { return .futile(target) }
         if row.rowPreset == target { return .none }
         // The parked FILE, never the record alone. A slot is routinely recorded with nothing behind
-        // it — `RunnerUpStore.promote`'s cache-slot step is best-effort, and its doc tells callers
-        // not to assume a file is there — so offering `.instantSwitch` off the record advertises a
+        // it, as the cache can be emptied from outside, so offering `.instantSwitch` off the record advertises a
         // switch the row cannot honour. The Change quality sheet then presses it for every in-scope
         // row (`ChangeQualitySheet.confirm`), turning that advertisement into a failure note on a
         // row the user never selected. Falling through to `.armed` is the honest answer: the
@@ -3214,10 +3247,7 @@ final class QueueViewModel: ObservableObject {
     /// target). The original is COPIED — never moved, never appended to, never parked: it stays
     /// exactly where the user keeps it (spec §6.4).
     ///
-    /// The copy is landed through `RunnerUpStore.promote`, the recompress commit's own primitive,
-    /// rather than a bespoke park-then-copy: promote parks the shipped file FIRST and restores it on
-    /// every failure, whereas the naive order lets `setSlot`'s discard delete the displaced previous
-    /// version before the copy is even attempted.
+    /// With no room to keep the version it takes away, the switch is refused and nothing changes.
     private func useOriginalReference(for job: ToolJob) async {
         guard !isRunning, !isUpdating() else { return }
         // Checked and set in this synchronous prefix, before the first await — a second tap must
@@ -3233,38 +3263,47 @@ final class QueueViewModel: ObservableObject {
         switchesInFlight.insert(job.id)
         defer { endSwitch(job.id) }
 
-        let temp = shipped.url.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-original-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: temp) }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: shipped.url.path) else {
+            reportKeptVersion(job.id, RunnerUpStore.ReplaceError.changed)
+            return
+        }
+        let temp = Self.hidden("original", beside: shipped.url)
+        defer { try? fm.removeItem(at: temp) }
         do {
-            try FileManager.default.copyItem(at: originalURL, to: temp)
+            try await offloadBlocking {
+                defer { FileManager.default.unlockCopy(at: temp) }
+                try FileManager.default.copyItem(at: originalURL, to: temp)
+            }
         } catch {
             // Nothing has moved; record nothing. An explicit button press never fails silently
             // (R12), and the version they still have is named so the message is actionable.
-            reportKeptVersion(job.id)
+            reportKeptVersion(job.id, SaveFailure(error, saving: shipped.url))
             return
         }
 
         // The input may have been replaced since it was added: what was copied is its size now.
         let originalBytes = fileBytes(temp) ?? row.originalBytes
 
-        if holdsUsersWork(shipped.url) {
-            let free = nameBeside(shipped.url, for: job)
+        func landBeside() async {
             do {
-                try FileManager.default.moveItem(at: temp, to: free)
+                let free = try await land(temp, as: nameBeside(shipped.url, of: job.url, for: job.id),
+                                          of: job.url, for: job.id)
+                versionStore.setOriginalBytes(originalBytes, for: job.id)
+                versionStore.setShipped(FileVersion(url: free, bytes: originalBytes, preset: row.rowPreset,
+                                                    variant: .original),
+                                        for: job.id)
+                versionStore.setSearchable(row.searchableByCard[.originalReference],
+                                           card: .shipped, for: job.id)
+                noteMoved(job.id, from: shipped.url, to: free)
+                publishJobs()
             } catch {
-                reportKeptVersion(job.id)
-                return
+                reportKeptVersion(job.id, error)
             }
-            versionStore.noteDelivered(free)
-            versionStore.setOriginalBytes(originalBytes, for: job.id)
-            versionStore.setShipped(FileVersion(url: free, bytes: originalBytes,
-                                                preset: row.rowPreset, variant: .original),
-                                    for: job.id)
-            versionStore.setSearchable(row.searchableByCard[.originalReference],
-                                       card: .shipped, for: job.id)
-            noteMoved(job.id, from: shipped.url, to: free)
-            publishJobs()
+        }
+        guard versionStore.isAsDelivered(shipped.url),
+              let stamp = versionStore.deliveredStamp(shipped.url) else {
+            await landBeside()
             return
         }
 
@@ -3284,23 +3323,20 @@ final class QueueViewModel: ObservableObject {
         let parkedName = FileNaming.reservationKey(for: parked)
         heldNames.insert(parkedName)
         defer { heldNames.remove(parkedName) }
+        let written: (stamp: FileStamp?, parked: Bool)
         do {
-            try await store.promote(fresh: temp, to: shipped.url, parking: parked)
-        } catch let stranded as RunnerUpStore.SwitchError {
-            // MUST precede the generic catch: the shipped file survives under a hidden dot-name
-            // nothing else looks for, so the row states where the file is rather than reporting a
-            // switch that quietly cost the user their version.
-            reportSwitchFailure(job.id, stranded.localizedDescription)
+            written = try await store.replace(shipped.url, with: temp, expecting: stamp,
+                                              parking: parked, parkingRequired: true)
+        } catch RunnerUpStore.ReplaceError.changed where fm.fileExists(atPath: shipped.url.path) {
+            await landBeside()
             return
         } catch {
-            // The store's contract: any other throw leaves the shipped file exactly as it was, so
-            // there is nothing to unwind and nothing to record.
-            reportKeptVersion(job.id)
+            // Refused with the shipped file exactly as it was: nothing to unwind or to record.
+            reportKeptVersion(job.id, error)
             return
         }
+        versionStore.noteDelivered(shipped.url, as: written.stamp)
 
-        // `promote` reaches the cache slot on a best-effort third step, so a file may not exist at
-        // `parked` — an already-designed-for state (`useVersion`'s "no longer available" path).
         // Replacing the slot discards whatever the old occupant held (R14) — which is why the slot
         // above is chosen to be an empty one wherever the row has one.
         versionStore.setSlot(slot,
@@ -3308,7 +3344,6 @@ final class QueueViewModel: ObservableObject {
                                              preset: shipped.preset, variant: shipped.variant,
                                              source: shipped.source),
                              for: job.id)
-        versionStore.noteDelivered(shipped.url)
         versionStore.setOriginalBytes(originalBytes, for: job.id)
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: originalBytes,
                                             preset: row.rowPreset, variant: .original),
@@ -3340,8 +3375,7 @@ final class QueueViewModel: ObservableObject {
     func useVersion(_ slot: VersionSlot, for job: ToolJob) async -> Bool {
         // R9's sixth mutating control: a row can still read `.doneHeavy` between `compress()`
         // starting and phase 2 reaching it, so without this guard a switch here could start a
-        // second engine run against the same path phase 2's commit is about to drive through
-        // `promote` — unserialised, last write wins.
+        // second engine run for the same file phase 2's commit is about to replace.
         guard !isRunning, !isUpdating() else { return false }
         // Re-entrancy guard: a second tap (either slot, or the popover's "Use this") before the
         // first switch lands would otherwise interleave two swaps on the same paths off-main-actor.
@@ -3364,10 +3398,8 @@ final class QueueViewModel: ObservableObject {
             }
         }
 
-        // Everything below assumes the delivered file is still where this row says it is. If the
-        // user deleted or moved it outside the app (there is no file watcher), the re-run tail
-        // would quietly re-create it — and, worse, leave the regenerated pair mismatched, so a
-        // later switch would ship one version under the other's label and byte count.
+        // Everything below assumes the delivered file is still where this row says it is. The user
+        // may have deleted or moved it outside the app (there is no file watcher).
         guard FileManager.default.fileExists(atPath: shipped.url.path) else {
             reportSwitchFailure(job.id, "The compressed file is no longer where it was saved, "
                                       + "so there is no version to switch to.")
@@ -3379,23 +3411,14 @@ final class QueueViewModel: ObservableObject {
                 try await makeShipped(slot, for: job)
                 publishJobs()   // no state moved, but the row's badge/capsule read from the store
                 return true
-            } catch let stranded as RunnerUpStore.SwitchError {
-                // The shipped file is parked under a hidden name and nothing else will look for
-                // it — re-running would write a new file over the top and bury it for good.
-                reportSwitchFailure(job.id, stranded.localizedDescription)
-                return false
             } catch {
-                // The switch did not happen and the shipped file is unchanged (store contract: any
-                // other throw restores it). Everything below exists for ONE cause — the parked file
-                // raced away — so take it only on evidence. The swap's first step renames the
-                // SHIPPED file inside the output folder and never touches the parked one, so a
-                // read-only output folder, an immutable flag or an unmounted share throws here with
-                // the parked file perfectly intact. Assuming it vanished would drop the version
-                // record (whose discard DELETES the file) or burn a re-run over a live runner-up —
-                // destroying the one thing D3/R14 promise to keep, over a failure the user can
-                // simply retry.
+                // The switch did not happen and the shipped file is unchanged. Everything below
+                // exists for ONE cause — the parked file raced away — so take it only on evidence.
+                // A read-only output folder, a locked file or an unmounted share throws here with
+                // the parked file perfectly intact. Assuming it vanished would burn a re-run over a
+                // live runner-up, over a failure the user can simply retry.
                 if FileManager.default.fileExists(atPath: parked.url.path) {
-                    reportKeptVersion(job.id)
+                    reportKeptVersion(job.id, error)
                     return false
                 }
             }
@@ -3430,33 +3453,22 @@ final class QueueViewModel: ObservableObject {
         // anything yet — the re-run finishes later, off this call's stack — so this reports `false`
         // too. There is no single dictionary a caller can poll for the eventual answer: the
         // re-run's own tail surfaces its outcome through `publishJobs` alone — a landed switch
-        // clears `recompressErrors`, `regenerateForSwitch`'s engine-throw arm writes neither
-        // dictionary and leaves the row exactly as it was, and a vanished-runner-up arm writes
-        // `switchFailures` instead. A caller needing the eventual result must not infer "landed"
-        // from either dictionary being nil.
-        handedOffToRerun = rerunForSwitch(job, wanting: parked.variant)
+        // clears `recompressErrors`, a stopped one writes nothing, and every other failure leaves a
+        // note. A caller needing the eventual result must not infer "landed" from there being none.
+        handedOffToRerun = rerunForSwitch(job, wanting: parked)
         return false
     }
 
     // MARK: the delivered file
 
-    /// Whether writing over `url` would destroy something this app did not put there.
-    private func holdsUsersWork(_ url: URL) -> Bool {
-        FileManager.default.fileExists(atPath: url.path) && !versionStore.isAsDelivered(url)
-    }
-
-    /// The next free name beside a file the user has changed, which the row takes from here on.
-    private func nameBeside(_ url: URL, for job: ToolJob) -> URL {
+    /// The next free name beside a file that stays, which the row takes from here on.
+    private func nameBeside(_ url: URL, suffix: String = "compressed", of original: URL,
+                            for id: ToolJob.ID) -> URL {
         var keys = reservedKeys()
-        let free = FileNaming.output(for: job.url, suffix: "compressed",
+        let free = FileNaming.output(for: original, suffix: suffix,
                                      folder: url.deletingLastPathComponent(), reserving: &keys)
-        reservations[job.id, default: Reservation()].delivered = free
+        reservations[id, default: Reservation()].delivered = free
         return free
-    }
-
-    private static func keptNote(_ kept: URL, _ new: URL) -> String {
-        "The new version is \(new.lastPathComponent). "
-            + "You changed \(kept.lastPathComponent), so it was left as it is."
     }
 
     /// Whether a row's note reports something that did not happen. Saying only where the new file
@@ -3473,25 +3485,45 @@ final class QueueViewModel: ObservableObject {
         let now = try? await offloadBlocking { FileStamp(original) }
         guard let row = versionStore.versions(for: job.id), let shipped = row.shipped,
               let parked = slot == .runnerUp ? row.runnerUp : row.previous else { return }
-        if holdsUsersWork(shipped.url) {
-            let free = nameBeside(shipped.url, for: job)
-            try await offloadBlocking { try FileManager.default.copyItem(at: parked.url, to: free) }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: shipped.url.path) else { throw RunnerUpStore.ReplaceError.changed }
+        var isSwitched = false
+        if versionStore.isAsDelivered(shipped.url), let stamp = versionStore.deliveredStamp(shipped.url) {
+            do {
+                let written = try await store.switchVersions(shipped: shipped.url, runnerUp: parked.url,
+                                                             expecting: stamp)
+                versionStore.noteDelivered(shipped.url, as: written.stamp)
+                // `swapShipped` also permutes the searchability flags, which describe the bytes.
+                versionStore.swapShipped(with: slot, for: job.id)
+                clearNotesSettledBySwitch(job.id)
+                isSwitched = true
+            } catch RunnerUpStore.ReplaceError.changed where fm.fileExists(atPath: shipped.url.path) {
+                // Saved into since it was looked at above.
+            }
+        }
+        if !isSwitched {
+            let temp = Self.hidden("switch", beside: shipped.url)
+            defer { try? fm.removeItem(at: temp) }
+            do {
+                try await offloadBlocking {
+                    defer { FileManager.default.unlockCopy(at: temp) }
+                    try FileManager.default.copyItem(at: parked.url, to: temp)
+                }
+            } catch {
+                throw SaveFailure(error, saving: shipped.url)
+            }
+            let free = try await land(temp, as: nameBeside(shipped.url, of: original, for: job.id),
+                                      of: original, for: job.id)
             versionStore.ship(slot, at: free, for: job.id)
-            versionStore.noteDelivered(free)
             clearNotesSettledBySwitch(job.id)
             noteMoved(job.id, from: shipped.url, to: free)
-        } else {
-            try await store.switchVersions(shipped: shipped.url, runnerUp: parked.url)
-            // `swapShipped` also permutes the searchability flags, which describe the bytes.
-            versionStore.swapShipped(with: slot, for: job.id)
-            versionStore.noteDelivered(shipped.url)
-            clearNotesSettledBySwitch(job.id)
         }
         if let now, now != parked.source { versionStore.setOriginalBytes(now.size, for: job.id) }
     }
 
     private func noteMoved(_ id: ToolJob.ID, from kept: URL, to new: URL) {
-        let note = Self.keptNote(kept, new)
+        let why = "You changed \(kept.lastPathComponent), so it was left as it is."
+        let note = "The new version is \(new.lastPathComponent). \(why)"
         movedNotes[id] = note
         recompressErrors[id] = note
     }
@@ -3534,40 +3566,27 @@ final class QueueViewModel: ObservableObject {
             : VersionsPopoverContent.name(of: shipped.variant)
     }
 
-    /// The one message for a switch attempt that failed with the shipped file left exactly as it
-    /// was (the store's contract on any throw besides `RunnerUpStore.SwitchError`) — five sites
-    /// used to hand-repeat this two-line concatenation and, in three of them, the `publishJobs()`
-    /// that must follow it.
-    private func reportKeptVersion(_ id: ToolJob.ID) {
-        noteKept(id, "Switch failed — kept your \(keptName(id)) version. Try again.")
+    /// The one message for a switch attempt that failed with the shipped file left exactly as it was.
+    private func reportKeptVersion(_ id: ToolJob.ID, _ error: Error) {
+        noteKept(id, Self.words(for: error).map { "\($0) You still have your \(keptName(id)) version." }
+            ?? "Switch failed — kept your \(keptName(id)) version. Try again.")
         publishJobs()
     }
 
     /// R10 tail: reached only when the runner-up is genuinely gone — either absent before the swap
     /// was attempted, or confirmed absent by `useVersion`'s re-check after `switchVersions` threw.
-    /// Re-run this one job directly through the engine (not the batch queue) to regenerate both
-    /// versions, then apply the switch the user asked for. Returns whether it took over the row —
+    /// Re-run this one job directly through the engine (not the batch queue) to make that version
+    /// again, then apply the switch the user asked for. Returns whether it took over the row —
     /// `useVersion` already holds `switchesInFlight` membership for the row (its re-entrancy
     /// guard), so `false` tells the caller it must be the one to clear it.
-    private func rerunForSwitch(_ job: ToolJob, wanting kind: EngineVariant) -> Bool {
-        // The STORE, never `job.resultURL`/`job.alternateURL`: the queue's record is the first
-        // run's and a recompress supersedes it without touching the queue. This tail is only ever
-        // reached for a vanished RUNNER-UP (`useVersion` guards `slot == .runnerUp` before
-        // calling), so the record still holds both URLs even though the runner-up file is gone —
-        // and the runner-up slot is reused in place, so nothing new is reserved here.
-        guard let engine,
-              let row = versionStore.versions(for: job.id),
-              let shipped = row.shipped?.url,
-              let runnerUp = row.runnerUp?.url else {
-            return false
-        }
-        let chosen = row.rowPreset
+    private func rerunForSwitch(_ job: ToolJob, wanting wanted: FileVersion) -> Bool {
+        guard let engine else { return false }
         rerunProgress[job.id] = 0
         publishJobs()
 
-        Task {
-            await regenerateForSwitch(job, engine: engine, shipped: shipped,
-                                      runnerUp: runnerUp, preset: chosen, wanting: kind)
+        rebuildTasks[job.id] = Task {
+            await regenerateForSwitch(job, engine: engine, wanting: wanted)
+            rebuildTasks[job.id] = nil
             rerunProgress[job.id] = nil
             endSwitch(job.id)
             publishJobs()
@@ -3575,20 +3594,21 @@ final class QueueViewModel: ObservableObject {
         return true
     }
 
-    /// The re-run itself: regenerate the row's pair through the engine, re-apply the layer to both
-    /// (spec §6.4), record what came back, then apply the switch that was asked for.
+    /// The re-run itself: make the row's pair again in the cache, put the version that was asked for
+    /// in its slot, then switch to it like any other. The delivered file is not touched before that
+    /// switch, which keeps it, so a re-run that is stopped or fails costs nothing.
     ///
     /// Split out of `rerunForSwitch` so each failure arm can return straight into ONE tail: the
     /// bookkeeping that ends a re-run — the row's guard membership and its progress overlay — has
     /// to run on every path, including the arms that report and stop.
     private func regenerateForSwitch(_ job: ToolJob, engine: any Compressing,
-                                     shipped: URL, runnerUp: URL, preset: CompressPreset,
-                                     wanting kind: EngineVariant) async {
+                                     wanting wanted: FileVersion) async {
         let id = job.id
-        // The one message for "the version you asked for is not there and cannot be made again":
-        // the re-run itself succeeded or left the row untouched, so this rides BESIDE the row's
-        // result rather than replacing it. An explicit button press never fails silently (R12).
-        // Asked when it is noted: what is in use by then.
+        let slot = wanted.url
+        let fm = FileManager.default
+        // The one message for "the version you asked for is not there and cannot be made again": it
+        // rides BESIDE the row's result rather than replacing it. An explicit button press never
+        // fails silently (R12). Asked when it is noted: what is in use by then.
         func unavailable() -> String {
             "That version is no longer available — kept your \(keptName(id)) version."
         }
@@ -3599,23 +3619,22 @@ final class QueueViewModel: ObservableObject {
                 self.publishJobs()
             }
         }
-        // The engine's delivery contract never overwrites an existing destination (it `moveItem`s
-        // the winner into place), and `shipped` still holds the pre-rerun file at this point —
-        // targeting it directly throws `NSFileWriteFileExistsError`, which the catch below would
-        // silently swallow into a no-op switch. So the primary output goes to a fresh,
-        // guaranteed-absent temp file instead, landed into `shipped` afterwards.
-        let freshShipped = shipped.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-rerun-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: freshShipped) }
-        // The runner-up was confirmed absent before this tail was entered, but that check and this
-        // re-run are not one atomic step — anything (a sync client, the user) may have put a file
-        // back at that path in between. The engine writes the runner-up with a best-effort
-        // `copyItem`, which throws (and is swallowed) onto an occupied destination, so a surviving
-        // file would stay STALE beside a freshly regenerated winner and the next switch would hand
-        // the user one version under the other's label. Clear the slot so the pair matches.
-        try? FileManager.default.removeItem(at: runnerUp)
+        let source = wanted.source ?? FileStamp(job.url)
+
+        var keys = reservedKeys()
+        let winner = store.reserveURL(for: job.url, suffix: "rebuild", reserving: &keys)
+        let winnerName = FileNaming.reservationKey(for: winner)
+        heldNames.insert(winnerName)
+        // The engine writes its second version best-effort, never over a file that has come back
+        // here meanwhile, which would then pass for the one made now.
+        store.discard(slot)
+        var isReady = false
+        defer {
+            store.discard(winner)
+            if !isReady { store.discard(slot) }
+            heldNames.remove(winnerName)
+        }
         var capturedReport: MRCDocumentReport?
-        let source = FileStamp(job.url)
         // The compress leg's slice of the row's ring, exactly as the batch and quality-re-run paths
         // divide it — a row re-running here shows a label and an ETA for the leg actually in
         // flight, not the one its last batch left behind.
@@ -3625,135 +3644,105 @@ final class QueueViewModel: ObservableObject {
         do {
             // The ROW's rebuild decision, never a hard-coded nil: a row the user excluded from the
             // rebuild must not be rebuilt by a switch it never asked to re-run (spec §7).
-            outcome = try await engine.compress(job.url, preset: preset, to: freshShipped,
-                                                alternateOutput: runnerUp,
+            outcome = try await engine.compress(job.url, preset: wanted.preset, to: winner,
+                                                alternateOutput: slot,
                                                 rebuildScan: overrides[id]?.rebuildScan,
                                                 mrcReport: { capturedReport = $0 },
                                                 progress: { raw in
                 report(min(1, max(0, raw)) * compressWeight)
             })
         } catch {
-            // Re-run failed; leave the row's prior state untouched (its shipped file survives).
-            // The slot still names the file this method deleted, which is what it named on the way
+            // Stopped, which needs no note. The slot names a file that is gone, as it did on the way
             // in — the row keeps offering a switch the user can retry.
-            return
-        }
-        // Unlike a first pass, a second version whose copy was not written keeps its slot: the row
-        // was offering it already, and the next switch can rebuild it again.
-        //
-        // The re-run has to reproduce a PAIR — a second version is the entire reason it ran. A
-        // no-gain verdict, or a regeneration that retained nothing, leaves nothing to switch to,
-        // and the slot must stop advertising the file deleted above. That the pair came back at
-        // all is an engine-determinism assumption the type cannot make for us; WHICH variant won
-        // is the descriptor's answer alone (spec §5's R7 reversal), never "the hybrid must have".
-        guard case .compressed = outcome.compress, let retained = outcome.runnerUp else {
-            versionStore.setSlot(.runnerUp, to: nil, for: id)
-            noteKept(id, unavailable())
-            return
-        }
-        let searchable = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
-                                           winner: freshShipped,
-                                           runnerUp: runnerUp, outcome: &outcome, report: report)
-        // A file the user has changed stays; the rebuilt one then goes under a new name.
-        let landing = holdsUsersWork(shipped) ? nameBeside(shipped, for: job) : shipped
-        do {
-            // Land the regenerated winner atomically into the real shipped slot — it was never
-            // routed through `shipped` directly (see above) — and only AFTER the append, so the
-            // file the user holds is never a half-finished version of itself.
-            if landing == shipped {
-                _ = try FileManager.default.replaceItemAt(shipped, withItemAt: freshShipped)
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            if let failure = saveFailure(error, saving: slot) as? SaveFailure, failure == .startupDiskFull {
+                reportKeptVersion(id, failure)
             } else {
-                try FileManager.default.moveItem(at: freshShipped, to: landing)
+                noteKept(id, unavailable())
             }
-        } catch {
-            // Landing failed; `shipped` is untouched (`replaceItemAt`'s atomic guarantee) so the
-            // store's record stays exactly as it was. The engine already wrote the runner-up
-            // straight to its slot — orphaned now that there is nothing to switch to, so discard
-            // the file and drop the record naming it.
-            try? FileManager.default.removeItem(at: runnerUp)
+            return
+        }
+        guard !Task.isCancelled else { return }
+
+        // Which of the two came back as the kind that was asked for is the descriptor's answer
+        // alone (spec §5's R7 reversal), never "the hybrid must have".
+        let made: URL
+        if case .compressed = outcome.compress, (outcome.shippedVariant ?? .plain) == wanted.variant {
+            made = winner
+        } else if case .compressed = outcome.compress, let retained = outcome.runnerUp,
+                  retained.kind == wanted.variant {
+            made = slot
+            outcome.finalBytes = retained.bytes
+        } else {
+            // The engine no longer makes it (an opt-out since, say), so the slot must stop
+            // advertising it.
             versionStore.setSlot(.runnerUp, to: nil, for: id)
             noteKept(id, unavailable())
             return
         }
-        versionStore.noteDelivered(landing)
-        versionStore.setOriginalBytes(outcome.originalBytes, for: id)
-        if landing != shipped { noteMoved(id, from: shipped, to: landing) }
-        // The regenerated pair, described from the DESCRIPTOR on both sides: which variant won is
-        // `shippedVariant`'s answer, what was parked is the runner-up kind's. The re-run reproduces
-        // the row's pair without redefining it, but the BYTES are this run's own — the OCR append
-        // has just grown both files. The runner-up keeps its URL, so re-recording the slot
-        // discards nothing (`VersionStore`'s documented exception).
-        let shippedVariant = outcome.shippedVariant ?? .plain
-        versionStore.setShipped(FileVersion(url: landing, bytes: outcome.finalBytes,
-                                            preset: preset, variant: shippedVariant,
-                                            source: source), for: id)
-        versionStore.setSlot(.runnerUp,
-                             to: FileVersion(url: runnerUp, bytes: retained.bytes,
-                                             preset: preset, variant: retained.kind,
-                                             source: source),
-                             for: id)
-        // Each regenerated file is labelled from its own append; a file this run read nothing about
-        // makes no claim at all (spec §6.4, `rerunOCRLeg`'s note).
-        versionStore.setSearchable(searchable[.shipped], card: .shipped, for: id)
-        versionStore.setSearchable(searchable[.runnerUp], card: .runnerUp, for: id)
-        if let original = searchable[.originalReference] {
-            versionStore.setSearchable(original, card: .originalReference, for: id)
+        // A copy that was not written keeps its slot: the next switch can make it again.
+        guard fm.fileExists(atPath: made.path) else {
+            reportKeptVersion(id, CocoaError(.fileNoSuchFile))
+            return
         }
-        clearNotesSettledBySwitch(id)
+        outcome.runnerUp = nil
+
+        // The untouched original is never added to, and reads as it did before.
+        var searchable = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
+        if wanted.variant != .original {
+            let read = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
+                                         winner: made, runnerUp: nil, outcome: &outcome, report: report)
+            searchable = read[.shipped]
+            if let original = read[.originalReference] {
+                versionStore.setSearchable(original, card: .originalReference, for: id)
+            }
+        }
+        // A read that was stopped returns like any other, and its version has no text.
+        guard !Task.isCancelled, outcome.ocr != .cancelled else { return }
+        if made == winner {
+            store.discard(slot)
+            do {
+                try fm.moveItem(at: winner, to: slot)
+            } catch {
+                noteKept(id, unavailable())
+                return
+            }
+        }
+        isReady = true
+        // The same URL, so re-recording the slot discards nothing (`VersionStore`'s documented
+        // exception).
+        versionStore.setSlot(.runnerUp,
+                             to: FileVersion(url: slot, bytes: outcome.finalBytes, preset: wanted.preset,
+                                             variant: wanted.variant, source: source),
+                             for: id)
+        versionStore.setSearchable(searchable, card: .runnerUp, for: id)
+        // No consent sheet is queued here, deliberately: the user has just named the variant they
+        // want, so there is no choice left to put to them (spec §7).
+        do {
+            try await makeShipped(.runnerUp, for: job)
+        } catch {
+            reportKeptVersion(id, error)
+            return
+        }
         // With text off nothing was read, and a rebuilt version is as unread as the one it replaces.
         if let reading = outcome.ocr { noteReading(reading, for: id) }
         rerunReports[id] = capturedReport
-
-        // The switch, mapped onto what actually came back rather than onto what the row used to
-        // hold. No consent sheet is queued here, deliberately: the user has just named the variant
-        // they want, so there is no choice left to put to them (spec §7's question is which of the
-        // two to keep).
-        if shippedVariant == kind { return }   // the winner IS the version they asked for
-        guard retained.kind == kind else {
-            // A regenerated pair that holds neither: the engine's classification moved under the
-            // row (an opt-out, a different preset path), so the requested version genuinely cannot
-            // be produced any more. The pair on disk is canonical and stays.
-            noteKept(id, unavailable())
-            return
-        }
-        do {
-            try await store.switchVersions(shipped: landing, runnerUp: runnerUp)
-            versionStore.swapShipped(with: .runnerUp, for: id)
-            versionStore.noteDelivered(landing)
-            clearNotesSettledBySwitch(id)
-        } catch let stranded as RunnerUpStore.SwitchError {
-            // The regenerated winner is parked under a hidden name that nothing else looks for —
-            // the row must name it, not report a switch that silently cost the user their file.
-            reportSwitchFailure(id, stranded.localizedDescription)
-        } catch {
-            // The switch did not happen and `shipped` is unchanged (store contract: any other
-            // throw restores it), so the store's record stays canonical rather than describing a
-            // switch that never took effect — and says so (R12). The caller's own tail
-            // (`rerunForSwitch`'s `Task`) publishes again regardless, so the extra publish here is
-            // harmless, not load-bearing.
-            reportKeptVersion(id)
-        }
     }
 }
 
 /// A compress-specific failure (`ghostscriptFailed`/`validationFailed`) on a row whose OCR verb is
-/// OFF: there is no second leg to rescue it with, so the row fails (spec §6.5). The handoff has no
-/// string for this state — a recorded copy divergence owned by the queue.
+/// OFF: there is no second leg to rescue it with, so the row fails (spec §6.5).
 struct CompressLegFailure: LocalizedError {
     let cause: CompressError
 
     var errorDescription: String? {
-        let why: String
-        if case .validationFailed = cause {
-            why = "the smaller copy didn't check out"
-        } else {
-            why = "Ghostscript couldn't process it"
-        }
-        return "Couldn't be compressed — \(why). Your file is unchanged."
+        // Ghostscript's own diagnosis means nothing to a person, unlike a summary written for one.
+        if case .ghostscriptFailed(_, let summary?) = cause { return summary }
+        return CompressError.validationFailed.errorDescription
     }
 }
 
-/// Every recognised run would be destroyed by `PDFWriter`'s WinAnsi text layer, and this row had
+/// Most of the text would be lost in `PDFWriter`'s WinAnsi text layer, and this row had
 /// nothing but that layer to deliver. Skipping the append is the honest answer everywhere (spec
 /// §6.4's label rule); with no compress artefact to fall back on there is simply nothing to hand
 /// over, so the row fails saying why.

@@ -120,7 +120,7 @@ struct FileStamp: Equatable {
 }
 
 /// The display authority for every row's versions (R14), and the only path that discards a parked
-/// file — with one documented exception: `QueueViewModel.rerunForSwitch` clears and
+/// file — with one documented exception: `QueueViewModel.regenerateForSwitch` clears and
 /// regenerates the runner-up FILE directly at its existing URL, leaving the row's `FileVersion`
 /// record — and the URL it names — standing across that window. It re-records the slot afterwards
 /// through `setSlot`, with the same URL and the regenerated file's own bytes; because the URL is
@@ -141,15 +141,18 @@ final class VersionStore {
 
     func versions(for id: ToolJob.ID) -> RowVersions? { rows[id] }
 
-    /// Call after every write to a delivered file.
-    func noteDelivered(_ url: URL) { delivered.updateValue(FileStamp(url), forKey: url) }
+    /// Call after every write to a delivered file, with the stamp taken as it was written. A later
+    /// one could be of the user's own save.
+    func noteDelivered(_ url: URL, as stamp: FileStamp?) { delivered.updateValue(stamp, forKey: url) }
+
+    func deliveredStamp(_ url: URL) -> FileStamp? { delivered[url] ?? nil }
 
     func wasDelivered(_ url: URL) -> Bool { delivered.index(forKey: url) != nil }
 
     /// False for anything that cannot be shown to be what was written, a missing file included:
     /// such a file may hold the user's own work.
     func isAsDelivered(_ url: URL) -> Bool {
-        guard let noted = delivered[url] ?? nil else { return false }
+        guard let noted = deliveredStamp(url) else { return false }
         return FileStamp(url) == noted
     }
 

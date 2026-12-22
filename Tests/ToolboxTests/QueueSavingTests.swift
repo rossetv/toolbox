@@ -1,0 +1,486 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import XCTest
+@testable import Toolbox
+
+/// What the queue does to the files people have: edits, taken names, locks and full disks, all made
+/// for real in a temporary folder.
+@MainActor
+final class QueueSavingTests: XCTestCase {
+
+    // MARK: a queue on a folder of its own
+
+    /// Acts once, at one step of putting a file in place.
+    private final class Moment: @unchecked Sendable {
+        private let lock = NSLock()
+        private var armed: (step: RunnerUpStore.ReplaceStep, act: () -> Void)?
+
+        func at(_ step: RunnerUpStore.ReplaceStep, _ act: @escaping () -> Void) {
+            lock.withLock { armed = (step, act) }
+        }
+
+        func reached(_ step: RunnerUpStore.ReplaceStep) {
+            let act: (() -> Void)? = lock.withLock {
+                guard let armed, armed.step == step else { return nil }
+                self.armed = nil
+                return armed.act
+            }
+            act?()
+        }
+    }
+
+    @MainActor
+    private struct Desk {
+        let model: QueueViewModel
+        let engine: StubCompressEngine
+        let reader: StubOCREngine
+        let moment: Moment
+        let input: URL
+        let out: URL
+        let cache: URL
+
+        var job: ToolJob { model.jobs[0] }
+        var row: RowVersions? { model.versions(for: job) }
+        var note: String { model.recompressErrors[job.id] ?? "" }
+
+        func shipped() throws -> FileVersion { try XCTUnwrap(row?.shipped) }
+
+        func run() async throws {
+            model.compress()
+            try await settle()
+        }
+
+        func settle() async throws {
+            try await waitUntil(timeout: 10) { !model.isRunning && model.switchesInFlight.isEmpty }
+        }
+
+        func change(to preset: CompressPreset) async throws {
+            model.preset = preset
+            try await run()
+        }
+
+        func names(in folder: URL) throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        }
+    }
+
+    private let notes = Data("my own notes".utf8)
+
+    private func folder(_ name: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("queue-saving-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        TemporaryFolders.shared.removeAfterTheTest(url.deletingLastPathComponent())
+        return url
+    }
+
+    private func desk(text: Bool = false, runs: [String] = ["HELLO"], cache: URL? = nil) throws -> Desk {
+        let out = try folder("out")
+        let root = out.deletingLastPathComponent()
+        let input = root.appendingPathComponent("report.pdf")
+        try FileManager.default.copyItem(at: try Fixtures.blankPDF(), to: input)
+        let engine = StubCompressEngine(outcome: .compressedHeavy(before: 9_000, after: 1_200, runnerUpBytes: 3_400),
+                                        shippedBytes: 1_200, runnerUpBytes: 3_400)
+        let box = CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04)
+        let reader = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: runs.map { PositionedText(text: $0, boundingBox: box) }],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        reader.growthBytes = 10
+        let moment = Moment()
+        let cache = cache ?? root.appendingPathComponent("cache", isDirectory: true)
+        let model = QueueViewModel(
+            engine: engine, ocrEngine: reader, estimator: CompressEstimator(engine: RatioEngine()),
+            store: RunnerUpStore(rootOverride: cache) { moment.reached($0) },
+            history: HistoryStore(directory: root.appendingPathComponent("history", isDirectory: true)))
+        model.outputFolder = out
+        model.ocrOn = text
+        model.add([input])
+        return Desk(model: model, engine: engine, reader: reader, moment: moment,
+                    input: input, out: out, cache: cache)
+    }
+
+    private func finished(text: Bool = false) async throws -> Desk {
+        let desk = try desk(text: text)
+        try await desk.run()
+        return desk
+    }
+
+    private func setLocked(_ locked: Bool, _ url: URL) {
+        try? FileManager.default.setAttributes([.immutable: locked], ofItemAtPath: url.path)
+    }
+
+    /// The file the row named before holds `content` still, and the row has gone on under a new name.
+    private func assertLeftBehind(_ desk: Desk, _ old: URL, _ content: Data,
+                                  file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try Data(contentsOf: old), content, file: file, line: line)
+        let now = try desk.shipped()
+        XCTAssertNotEqual(now.url, old, file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: now.url).count, now.bytes, file: file, line: line)
+    }
+
+    // MARK: an edit saved while a file is put in place
+
+    func testAnEditSavedAsTheFirstResultArrivesIsNotOurs() async throws {
+        let desk = try desk()
+        let url = try XCTUnwrap(desk.model.reservedDelivery(for: desk.job.id))
+        let notes = notes
+        desk.moment.at(.renamed) { try? notes.write(to: url) }
+        try await desk.run()
+
+        try await desk.change(to: .smallestSize)
+
+        try assertLeftBehind(desk, url, notes)
+    }
+
+    func testAnEditSavedAsAQualityChangeArrivesIsNotOurs() async throws {
+        let desk = try await finished()
+        let url = try desk.shipped().url
+        let notes = notes
+        desk.moment.at(.renamed) { try? notes.write(to: url) }
+        try await desk.change(to: .smallestSize)
+
+        try await desk.change(to: .maximumQuality)
+
+        try assertLeftBehind(desk, url, notes)
+    }
+
+    func testAnEditSavedWhileTheOldVersionIsKeptStaysAndTheNewOneGoesBesideIt() async throws {
+        let desk = try await finished()
+        let url = try desk.shipped().url
+        let notes = notes
+        desk.moment.at(.copied) { try? notes.write(to: url) }
+
+        try await desk.change(to: .smallestSize)
+
+        try assertLeftBehind(desk, url, notes)
+        XCTAssertFalse(desk.model.noteIsFailure(desk.job.id), desk.note)
+    }
+
+    func testAnEditSavedDuringASwitchStaysAndTheVersionGoesBesideIt() async throws {
+        for card in [VersionCardKey.runnerUp, .originalReference] {
+            let desk = try await finished()
+            let url = try desk.shipped().url
+            let notes = notes
+            desk.moment.at(.copied) { try? notes.write(to: url) }
+
+            await desk.model.useCard(card, for: desk.job)
+
+            try assertLeftBehind(desk, url, notes)
+            XCTAssertFalse(try desk.names(in: desk.out).contains { $0.hasPrefix(".toolbox-") })
+        }
+    }
+
+    func testAnEditSavedAsASwitchArrivesIsNotOurs() async throws {
+        for card in [VersionCardKey.runnerUp, .originalReference] {
+            let desk = try await finished()
+            let url = try desk.shipped().url
+            let notes = notes
+            desk.moment.at(.renamed) { try? notes.write(to: url) }
+            await desk.model.useCard(card, for: desk.job)
+
+            await desk.model.useVersion(card == .runnerUp ? .runnerUp : .previous, for: desk.job)
+
+            try assertLeftBehind(desk, url, notes)
+        }
+    }
+
+    func testAnEditSavedAsTheTextArrivesIsNotOurs() async throws {
+        let desk = try desk(text: true)
+        let url = try XCTUnwrap(desk.model.reservedDelivery(for: desk.job.id))
+        let notes = notes
+        // The first file placed is the compressed one: the copy step comes only with the text.
+        desk.moment.at(.copied) { desk.moment.at(.renamed) { try? notes.write(to: url) } }
+        try await desk.run()
+
+        try await desk.change(to: .smallestSize)
+
+        try assertLeftBehind(desk, url, notes)
+    }
+
+    // MARK: a name taken meanwhile
+
+    private func holdThenTake(_ desk: Desk, reading: Bool) async throws -> URL {
+        let gate = Gate()
+        if reading { desk.reader.gate = gate } else { desk.engine.gate = gate }
+        let url = try XCTUnwrap(desk.model.reservedDelivery(for: desk.job.id))
+        desk.model.compress()
+        try await waitUntil(timeout: 10) {
+            (reading ? desk.reader.recogniseCallCount : desk.engine.callCount) == 1
+        }
+        // A stub that writes to the name itself has it already.
+        try? FileManager.default.removeItem(at: url)
+        try notes.write(to: url)
+        await gate.open()
+        try await desk.settle()
+        return url
+    }
+
+    func testANameTakenWhileCompressingGivesTheNextFreeOne() async throws {
+        let desk = try desk()
+
+        let taken = try await holdThenTake(desk, reading: false)
+
+        try assertLeftBehind(desk, taken, notes)
+        XCTAssertEqual(try desk.shipped().url.lastPathComponent, "report-compressed-1.pdf")
+        XCTAssertEqual(try desk.names(in: desk.out), ["report-compressed-1.pdf", "report-compressed.pdf"])
+    }
+
+    func testANameTakenWhileReadingGivesTheNextFreeOne() async throws {
+        let desk = try desk(text: true)
+        desk.model.compressOn = false
+
+        let taken = try await holdThenTake(desk, reading: true)
+
+        XCTAssertEqual(try Data(contentsOf: taken), notes)
+        let delivered = try XCTUnwrap(desk.model.deliveredURL(for: desk.job))
+        XCTAssertEqual(delivered.lastPathComponent, "report-ocr-1.pdf")
+        XCTAssertGreaterThan(TestSupport.fileSize(delivered), TestSupport.fileSize(desk.input))
+        XCTAssertEqual(try desk.names(in: desk.out), ["report-ocr-1.pdf", "report-ocr.pdf"])
+    }
+
+    // MARK: why a file could not be saved
+
+    func testAResultThatCannotBeSavedSaysWhyAndLeavesNothing() async throws {
+        let desk = try desk()
+        let gate = Gate()
+        desk.engine.gate = gate
+        desk.model.compress()
+        try await waitUntil(timeout: 10) { desk.engine.callCount == 1 }
+        try Fixtures.denyingNewEntries(true, at: desk.out)
+        await gate.open()
+        try await desk.settle()
+        try Fixtures.denyingNewEntries(false, at: desk.out)
+
+        guard case .failed(let why) = desk.job.state else { return XCTFail("\(desk.job.state)") }
+        XCTAssertTrue(why.contains("no permission"), why)
+        XCTAssertEqual(try desk.names(in: desk.out), [])
+        XCTAssertEqual(try desk.names(in: desk.cache), [], "nor a second version of nothing")
+    }
+
+    func testTextThatCannotBeSavedSaysWhy() async throws {
+        let desk = try desk(text: true)
+        let gate = Gate()
+        desk.reader.gate = gate
+        desk.model.compress()
+        try await waitUntil(timeout: 10) { desk.reader.recogniseCallCount == 1 }
+        try Fixtures.denyingNewEntries(true, at: desk.out)
+        defer { try? Fixtures.denyingNewEntries(false, at: desk.out) }
+        await gate.open()
+        try await desk.settle()
+
+        guard case .done(let outcome) = desk.job.state, case .failed(let why) = outcome.ocr else {
+            return XCTFail("\(desk.job.state)")
+        }
+        XCTAssertTrue(why.contains("no permission"), why)
+        XCTAssertEqual(TestSupport.fileSize(try desk.shipped().url), 1_200)
+    }
+
+    func testAQualityChangeThatCannotBeSavedSaysWhy() async throws {
+        let desk = try await finished()
+        desk.engine.throwOnCall = 2
+        desk.engine.errorToThrow = SaveFailure(CocoaError(.fileWriteOutOfSpace), saving: try desk.shipped().url)
+
+        try await desk.change(to: .smallestSize)
+
+        XCTAssertTrue(desk.note.contains("Not enough space on “out”"), desk.note)
+        XCTAssertTrue(desk.note.contains("Balanced"), desk.note)
+    }
+
+    func testALockedFileIsLeftAndTheRowSaysItIsLocked() async throws {
+        let desk = try await finished()
+        let url = try desk.shipped().url
+        let before = try Data(contentsOf: url)
+        setLocked(true, url)
+        defer { setLocked(false, url) }
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        XCTAssertTrue(desk.note.contains("locked in Finder"), desk.note)
+        await desk.model.useCard(.originalReference, for: desk.job)
+        XCTAssertTrue(desk.note.contains("locked in Finder"), desk.note)
+        try await desk.change(to: .smallestSize)
+        XCTAssertTrue(desk.note.contains("locked in Finder"), desk.note)
+
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        XCTAssertTrue(FileManager.default.isLocked(url))
+        XCTAssertEqual(try desk.shipped().bytes, before.count)
+        XCTAssertEqual(try desk.names(in: desk.out), [url.lastPathComponent])
+    }
+
+    func testAnEngineFailureWithWordsForAPersonShowsThem() async throws {
+        let desk = try desk()
+        desk.engine.throwOnCall = 1
+        desk.engine.errorToThrow = CompressError.ghostscriptFailed("exit 1", summary: "This took too long.")
+
+        try await desk.run()
+
+        guard case .failed(let why) = desk.job.state else { return XCTFail("\(desk.job.state)") }
+        XCTAssertEqual(why, "This took too long.")
+    }
+
+    // MARK: no room for the version taken away
+
+    /// A disk of its own, small enough to fill.
+    private func smallDisk() throws -> (mount: URL, eject: () -> Void) {
+        let image = try folder("disk").appendingPathComponent("small.dmg")
+        let mount = image.deletingLastPathComponent().appendingPathComponent("mount", isDirectory: true)
+        func hdiutil(_ arguments: [String]) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            process.arguments = arguments + ["-quiet"]
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
+        }
+        try hdiutil(["create", "-size", "4m", "-fs", "HFS+", "-volname", "small", image.path])
+        try hdiutil(["attach", image.path, "-nobrowse", "-mountpoint", mount.path])
+        return (mount, { try? hdiutil(["detach", mount.path, "-force"]) })
+    }
+
+    private func fill(_ disk: URL) throws {
+        let file = disk.appendingPathComponent("filler")
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        for size in [65_536, 512] {
+            while (try? handle.write(contentsOf: Data(count: size))) != nil { try handle.synchronize() }
+        }
+    }
+
+    func testASwitchToTheOriginalWithNoRoomForTheOldVersionChangesNothing() async throws {
+        let disk = try smallDisk()
+        defer { disk.eject() }
+        let desk = try desk(cache: disk.mount.appendingPathComponent("cache", isDirectory: true))
+        try await desk.run()
+        let before = try desk.shipped()
+        let content = try Data(contentsOf: before.url)
+        try fill(disk.mount)
+
+        await desk.model.useCard(.originalReference, for: desk.job)
+
+        XCTAssertEqual(try desk.shipped(), before)
+        XCTAssertEqual(try Data(contentsOf: before.url), content)
+        XCTAssertTrue(desk.note.contains("startup disk is full"), desk.note)
+        XCTAssertEqual(try desk.names(in: desk.out), [before.url.lastPathComponent])
+    }
+
+    /// The version kept before is all there is left to go back to.
+    func testAQualityChangeWithNoRoomForTheOldVersionStillOffersTheOneBefore() async throws {
+        let disk = try smallDisk()
+        defer { disk.eject() }
+        let desk = try desk(cache: disk.mount.appendingPathComponent("cache", isDirectory: true))
+        desk.engine.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
+        }
+        try await desk.run()
+        try await desk.change(to: .smallestSize)
+        let kept = try XCTUnwrap(desk.row?.previous)
+        try fill(disk.mount)
+
+        try await desk.change(to: .maximumQuality)
+
+        XCTAssertEqual(try desk.shipped().preset, .maximumQuality)
+        XCTAssertEqual(desk.row?.previous, kept)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.url.path))
+    }
+
+    // MARK: making a version again
+
+    /// A finished row whose second version has gone, being made again and held in the engine or,
+    /// with `reading`, in the read that follows.
+    private func rebuilding(reading: Bool = false) async throws -> (desk: Desk, gate: Gate) {
+        let desk = try await finished(text: reading)
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+        let gate = Gate()
+        if reading { desk.reader.gate = gate } else { desk.engine.gate = gate }
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await waitUntil(timeout: 10) {
+            reading ? desk.reader.recogniseCallCount == 2 : desk.engine.callCount == 2
+        }
+        return (desk, gate)
+    }
+
+    func testCancellingARebuildLeavesTheFileAndNothingElse() async throws {
+        for reading in [false, true] {
+            let (desk, gate) = try await rebuilding(reading: reading)
+            let before = try desk.shipped()
+            let content = try Data(contentsOf: before.url)
+
+            desk.model.cancel()
+            await gate.open()
+            try await desk.settle()
+
+            XCTAssertEqual(try desk.shipped(), before)
+            XCTAssertEqual(try Data(contentsOf: before.url), content)
+            XCTAssertEqual(try desk.names(in: desk.out), [before.url.lastPathComponent])
+            XCTAssertEqual(try desk.names(in: desk.cache), [])
+            XCTAssertEqual(desk.row?.searchableByCard[.shipped], reading ? true : nil)
+        }
+    }
+
+    func testARebuildKeepsTheVersionItTakesAway() async throws {
+        let (desk, gate) = try await rebuilding()
+        let content = try Data(contentsOf: try desk.shipped().url)
+        XCTAssertEqual(try desk.names(in: desk.out).count, 1, "made in the cache, not in their folder")
+
+        await gate.open()
+        try await desk.settle()
+
+        XCTAssertEqual(try desk.shipped().bytes, 3_400)
+        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(desk.row?.runnerUp?.url)), content)
+    }
+
+    func testARebuiltVersionWithoutItsTextSaysWhyAndKeepsTheSearchableOne() async throws {
+        let desk = try await finished(text: true)
+        XCTAssertEqual(desk.row?.searchableByCard[.shipped], true)
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+        desk.reader.appendShouldThrow = true
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(try desk.shipped().bytes, 3_400)
+        XCTAssertEqual(desk.row?.searchableByCard[.runnerUp], true)
+        guard case .done(let outcome) = desk.job.state, case .failed = outcome.ocr else {
+            return XCTFail("the row must say why the version in use has no text")
+        }
+    }
+
+    /// The slot's own quality, not that of the version in use.
+    func testAVersionIsMadeAgainAtTheQualityItHad() async throws {
+        let desk = try await finished()
+        try await desk.change(to: .smallestSize)
+        await desk.model.useVersion(.previous, for: desk.job)
+        XCTAssertEqual(try desk.shipped().preset, .balanced)
+        try FileManager.default.removeItem(at: try XCTUnwrap(desk.row?.runnerUp?.url))
+
+        await desk.model.useVersion(.runnerUp, for: desk.job)
+        try await desk.settle()
+
+        XCTAssertEqual(desk.engine.presets.last, .smallestSize)
+        XCTAssertEqual(try desk.shipped().preset, .smallestSize)
+    }
+
+    // MARK: a locked original
+
+    func testTheCopyOfALockedOriginalIsNotLocked() async throws {
+        let desk = try desk()
+        try await desk.run()
+        // Locking changes no fact the stamp holds, so the original still counts as the same.
+        setLocked(true, desk.input)
+        defer { setLocked(false, desk.input) }
+
+        await desk.model.useCard(.originalReference, for: desk.job)
+
+        let shipped = try desk.shipped()
+        XCTAssertEqual(shipped.variant, .original)
+        XCTAssertFalse(FileManager.default.isLocked(shipped.url))
+        XCTAssertEqual(try desk.names(in: desk.out), [shipped.url.lastPathComponent])
+    }
+}

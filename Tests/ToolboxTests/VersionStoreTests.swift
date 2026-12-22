@@ -351,7 +351,7 @@ final class VersionStoreTests: XCTestCase {
         let url = try file(root, "out.pdf", bytes: 100)
         XCTAssertFalse(store.isAsDelivered(url), "nothing is known about a file never noted")
 
-        store.noteDelivered(url)
+        store.noteDelivered(url, as: FileStamp(url))
         XCTAssertTrue(store.isAsDelivered(url))
 
         try Data(repeating: 0x42, count: 100).write(to: url, options: .atomic)

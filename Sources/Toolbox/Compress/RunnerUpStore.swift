@@ -85,19 +85,6 @@ final class RunnerUpStore {
         }
     }
 
-    /// Never thrown, as one rename cannot strand a file; kept for the callers that name it.
-    enum SwitchError: Error, LocalizedError {
-        case shippedStranded(parked: URL)
-
-        var errorDescription: String? {
-            switch self {
-            case .shippedStranded(let parked):
-                return "The switch failed and the compressed file could not be put back. "
-                     + "It is safe at \(parked.path)."
-            }
-        }
-    }
-
     /// Gives a finished file, hidden beside its destination, a free name there. A name found
     /// taken is never written over: `nextName` supplies the next one to try.
     ///
@@ -227,23 +214,8 @@ final class RunnerUpStore {
                                  parking: runnerUp, parkingRequired: true)
     }
 
-    /// The switch for a caller that holds no stamp: an edit made from here on is still seen.
-    func switchVersions(shipped: URL, runnerUp: URL) async throws {
-        _ = try await switchVersions(shipped: shipped, runnerUp: runnerUp,
-                                     expecting: try presentStamp(shipped))
-    }
-
-    /// The recompress commit: puts `fresh` in the shipped file's place and keeps the old version
-    /// in `parked`. That copy is best-effort, so a file may not exist at `parked` afterwards.
-    func promote(fresh: URL, to shipped: URL, parking parked: URL) async throws {
-        _ = try await replace(shipped, with: fresh, expecting: try presentStamp(shipped),
-                              parking: parked, parkingRequired: false)
-    }
-
-    private func presentStamp(_ url: URL) throws -> FileStamp {
-        guard let stamp = FileStamp(url) else { throw ReplaceError.changed }
-        return stamp
-    }
+    /// Whether `url` is in the cache, a folder that means nothing to a person.
+    func holds(_ url: URL) -> Bool { url.deletingLastPathComponent().path == root.path }
 
     func discard(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
