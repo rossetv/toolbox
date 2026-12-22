@@ -62,6 +62,8 @@ struct LockedPDF {
         case unusablePassword
         /// The result would open with more than this password, which the source does not.
         case passwordTooLong
+        /// Its lock, or the limits that come with it, could be mistaken for others.
+        case uncertainProtection
         case cannotLock
 
         var errorDescription: String? {
@@ -80,6 +82,9 @@ struct LockedPDF {
             case .passwordTooLong:
                 return "Toolbox can't lock the new file with a password this long. "
                     + "This file hasn't been changed."
+            case .uncertainProtection:
+                return "Toolbox can't read this file's protection safely. This file hasn't been changed. "
+                    + "A new copy from whoever made it may work."
             case .cannotLock:
                 return "Toolbox couldn't lock the new file, so it wasn't saved. "
                     + "Your original hasn't been changed."
@@ -115,7 +120,7 @@ struct LockedPDF {
             return
         }
         limits = lock.limits
-        if let password, password.utf8.count >= Self.maxPasswordBytes {
+        if let password, limits != nil, password.utf8.count >= Self.maxPasswordBytes {
             switch lock.cipher {
             case .rc4, .aes(bits: 128): break
             default: throw Failure.passwordTooLong
@@ -150,7 +155,7 @@ struct LockedPDF {
     /// The result opens with the password this was opened with, and gives the same rights: the
     /// owner's when it was the owner's here. Otherwise nobody knows the owner password.
     func script() throws -> Data {
-        guard let limits else { throw Failure.cannotLock }
+        guard let limits else { throw document.isEncrypted ? Failure.uncertainProtection : .cannotLock }
         // In hexadecimal no character has to be escaped.
         func string(_ bytes: some Sequence<UInt8>) -> String {
             "<" + bytes.map { String(format: "%02x", $0) }.joined() + ">"

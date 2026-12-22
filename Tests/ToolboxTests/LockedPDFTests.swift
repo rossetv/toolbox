@@ -190,7 +190,7 @@ final class LockedPDFTests: XCTestCase {
         ]
         for (what, file) in files {
             XCTAssertThrowsError(try LockedPDF(opening: file, password: password).script(), what) {
-                XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock, "\(what): \($0)")
+                XCTAssertEqual($0 as? LockedPDF.Failure, .uncertainProtection, "\(what): \($0)")
             }
         }
     }
@@ -342,6 +342,16 @@ final class LockedPDFTests: XCTestCase {
         XCTAssertFalse(LockedPDF.grants(try opened(noCopying), moreThan: try opened(noCopying, .aes(bits: 256))))
     }
 
+    /// It is not the password that is wrong with it.
+    func testALongPasswordIsNotBlamedForALockThatCannotBeRead() throws {
+        let long = String(repeating: "madeup-", count: 6)
+        let whole = try LockedFixtures.pdf(.aes(bits: 256), user: long)
+        let file = try appending("%\(encryptionObject(of: whole)) 0 obj << /Filter /Standard /V 5 /R 6 /P -4 >>", to: whole)
+        XCTAssertThrowsError(try LockedPDF(opening: file, password: long).script()) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .uncertainProtection)
+        }
+    }
+
     /// PDFKit opens each of them, and says it has no limits.
     func testLimitsThatCannotBeReadAreNotDropped() throws {
         for user in ["", password] {
@@ -358,7 +368,7 @@ final class LockedPDFTests: XCTestCase {
             for (damage, file) in files {
                 let source = try LockedPDF(opening: file, password: user.isEmpty ? nil : user)
                 XCTAssertThrowsError(try source.script(), damage) {
-                    XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock, damage)
+                    XCTAssertEqual($0 as? LockedPDF.Failure, .uncertainProtection, damage)
                 }
             }
         }
