@@ -620,12 +620,14 @@ struct CompressEngine {
 
             // Preserve an OCR text layer if the page carries one. A page with extractable text that
             // cannot be faithfully re-embedded declines the whole document to gs (which keeps it):
-            // a rotated page (text placement on the baked-in-rotation raster is deferred), a layer
-            // outside WinAnsi (`extractTextLayer` returns nil), or one that yields no runs at all.
+            // a rotated page (text placement on the baked-in-rotation raster is deferred), or a
+            // layer `ScanTextLayer` cannot carry over. PDFKit leaves out what the crop box hides, so
+            // the box is widened first: the hidden pixels are kept, and so are their words.
+            page.setBounds(box, for: .cropBox)
             let ocrText: [PositionedText]
             if page.string?.isEmpty == false {
                 guard ((page.rotation % 360) + 360) % 360 == 0,
-                      let runs = Self.extractTextLayer(from: page, mediaBox: box) else { return nil }
+                      let runs = ScanTextLayer.runs(on: page, mediaBox: box) else { return nil }
                 ocrText = runs
                 textPageIndices.append(index)
             } else {
@@ -672,35 +674,13 @@ struct CompressEngine {
         if !textPageIndices.isEmpty {
             guard let rebuilt = PDFDocument(url: staged) else { return nil }
             for index in textPageIndices {
-                guard let page = rebuilt.page(at: index),
-                      !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard let page = rebuilt.page(at: index) else { return nil }
+                page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+                guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 else { return nil }
             }
         }
         return data.count
-    }
-
-    /// Extract a page's text as normalised per-line runs for re-embedding on the Rung-2 rebuild, or
-    /// `nil` to decline the whole document. Returns `nil` when a run cannot be faithfully re-emitted
-    /// through the WinAnsi text layer (`PDFWriter.winAnsiWouldLose`) or when the page yields no runs
-    /// despite carrying text — both preserve the user's content by falling back to gs. Boxes are
-    /// normalised to the page's **displayed** space; the caller guarantees rotation 0, so displayed
-    /// space is the media box and this simple origin/size normalisation is exact.
-    private static func extractTextLayer(from page: PDFPage, mediaBox: CGRect) -> [PositionedText]? {
-        guard mediaBox.width > 0, mediaBox.height > 0,
-              let selection = page.selection(for: mediaBox) else { return nil }
-        var runs: [PositionedText] = []
-        for line in selection.selectionsByLine() {
-            guard let text = line.string, !text.isEmpty else { continue }
-            if PDFWriter.winAnsiWouldLose(text) { return nil }
-            let b = line.bounds(for: page)
-            let norm = CGRect(x: (b.minX - mediaBox.minX) / mediaBox.width,
-                              y: (b.minY - mediaBox.minY) / mediaBox.height,
-                              width: b.width / mediaBox.width,
-                              height: b.height / mediaBox.height)
-            runs.append(PositionedText(text: text, boundingBox: norm))
-        }
-        return runs.isEmpty ? nil : runs
     }
 
     /// Rung 3: per-page MRC with own-render JPEG fallback (spec §5). Returns the composed hybrid's

@@ -128,10 +128,13 @@ enum BilevelPDFComposer {
             guard let contentBytes = content.data(using: .isoLatin1) else {
                 throw Failure.textNotLatin1                 // unreachable: all scalars ≤ 0xFF
             }
+            // A layer placed word by word can be as large as the page's picture, so it is packed.
+            let packed = page.text.isEmpty ? nil : Self.zlib(contentBytes)
+            let body = packed ?? contentBytes
             beginObject(contentObject)
-            append("<< /Length \(contentBytes.count) >>\nstream\n")
-            out.append(contentBytes)
-            append("endstream\nendobj\n")
+            append("<< /Length \(body.count)\(packed == nil ? "" : " /Filter /FlateDecode") >>\nstream\n")
+            out.append(body)
+            append("\nendstream\nendobj\n")
 
             beginObject(imageObject)
             append("""
@@ -168,6 +171,19 @@ enum BilevelPDFComposer {
         guard let crop else { return "" }
         let corners = [crop.minX, crop.minY, crop.maxX, crop.maxY].map(number).joined(separator: " ")
         return " /CropBox [\(corners)]"
+    }
+
+    /// `data` as `/FlateDecode` reads it: Apple gives bare DEFLATE, which zlib wraps in a two-byte
+    /// header and a checksum.
+    private static func zlib(_ data: Data) -> Data? {
+        guard let deflated = try? (data as NSData).compressed(using: .zlib) else { return nil }
+        var a: UInt32 = 1, b: UInt32 = 0
+        for byte in data {
+            a = (a + UInt32(byte)) % 65521
+            b = (b + a) % 65521
+        }
+        let checksum = [b >> 8, b & 0xFF, a >> 8, a & 0xFF].map { UInt8($0) }
+        return Data([0x78, 0x9C]) + (deflated as Data) + Data(checksum)
     }
 
     /// A single 20-byte classic-xref entry for an in-use object. `%ld` (not `%d`) is required:

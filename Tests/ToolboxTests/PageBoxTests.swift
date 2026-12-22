@@ -112,4 +112,108 @@ final class PageBoxTests: XCTestCase {
                            "colour \(colour)")
         }
     }
+
+    // MARK: - Invisible words
+
+    /// The page's words, each with its box as the reader sees it, measured from the page's corner.
+    /// Ghostscript turns a page upright, so the page's own space may differ from its source's.
+    private func words(_ page: PDFPage) -> [(text: String, box: CGRect)] {
+        let text = (page.string ?? "") as NSString
+        let media = page.bounds(for: .mediaBox)
+        let upright = CGRect(origin: .zero, size: PDFWriter.displayedSize(mediaBox: media, rotation: page.rotation))
+        func turned(_ x: CGFloat, _ y: CGFloat) -> CGRect {
+            CGRect(origin: PDFWriter.userPoint(displayed: CGPoint(x: x - media.minX, y: y - media.minY),
+                                               mediaBox: upright, rotation: -page.rotation), size: .zero)
+        }
+        var found: [(text: String, box: CGRect)] = []
+        for match in try! NSRegularExpression(pattern: "\\S+")
+            .matches(in: text as String, range: NSRange(location: 0, length: text.length)) {
+            let box = page.selection(for: match.range)?.bounds(for: page) ?? .null
+            found.append((text.substring(with: match.range), turned(box.minX, box.minY).union(turned(box.maxX, box.maxY))))
+        }
+        return found
+    }
+
+    /// Compresses again and again, each time harder so that the result is smaller than its source.
+    private func assertWordsStay(in input: URL, count: Int, rebuilt: Bool, _ name: String = "") async throws {
+        let before = try words(onlyPage(input))
+        XCTAssertEqual(before.count, count, "\(name): the made-up page must hold its words")
+        var current = input, passes = 0
+        for preset in [CompressPreset.maximumQuality, .balanced, .smallestSize] {
+            let (outcome, output) = try await compress(current, preset, ghostscript: !rebuilt)
+            guard case .compressed = outcome.compress else { continue }
+            passes += 1
+            current = output
+            if rebuilt {
+                XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)), name)
+            }
+            let after = try words(onlyPage(output))
+            XCTAssertEqual(after.map(\.text), before.map(\.text), "\(name), pass \(passes)")
+            for (old, new) in zip(before, after) {
+                let off = max(abs(old.box.minX - new.box.minX), abs(old.box.maxX - new.box.maxX),
+                              abs(old.box.minY - new.box.minY), abs(old.box.maxY - new.box.maxY))
+                XCTAssertLessThan(off, 0.75, "\(name), pass \(passes): \(old.text) \(old.box) is now \(new.box)")
+            }
+        }
+        XCTAssertGreaterThanOrEqual(passes, rebuilt ? 2 : 1, name)
+    }
+
+    private func recognising(_ input: URL, rotation: Int = 0) throws -> URL {
+        let lines = [("RIVER STONE BRIDGE", 0.7), ("little hill, ill fit (12.50)", 0.6), ("Wam", 0.5)]
+        let layer = lines.map { text, y in
+            PositionedText(text: text, boundingBox: CGRect(x: 0.1, y: y, width: 0.5, height: 0.03))
+        }
+        let output = input.deletingLastPathComponent().appendingPathComponent("read-\(UUID().uuidString).pdf")
+        try OCREngine().append(RecognisedDocument(pageText: [0: layer], geometry: [:], pagesRecognised: 1,
+                                                  pagesSkipped: 0, pageCount: 1), to: input, output: output)
+        return output
+    }
+
+    private static func invisible(_ text: String, size: Double, stretch: Double = 100, at x: Double, _ y: Double,
+                                  turned: Bool = false) -> String {
+        "BT 3 Tr /F0 \(size) Tf \(stretch) Tz \(turned ? "0 1 -1 0" : "1 0 0 1") \(x) \(y) Tm (\(text)) Tj ET\n"
+    }
+
+    func testRecognisedWordsStayPutHoweverOftenAScanIsCompressed() async throws {
+        try await assertWordsStay(in: recognising(scan()), count: 9, rebuilt: true)
+    }
+
+    func testRecognisedWordsStayPutOnATurnedPage() async throws {
+        for rotation in [90, 180, 270] {
+            try await assertWordsStay(in: recognising(scan(rotation: rotation)), count: 9, rebuilt: false,
+                                      "rotation \(rotation)")
+        }
+    }
+
+    func testRecognisedWordsStayPutOnAColourScan() async throws {
+        try await assertWordsStay(in: recognising(scan(colour: true)), count: 9, rebuilt: false)
+    }
+
+    /// Other scanning software places every word by itself, in its own font.
+    func testWordsPlacedByOtherSoftwareStayPut() async throws {
+        let overlay = Self.invisible("RIVER", size: 11, stretch: 130, at: 90, 600)
+            + Self.invisible("ill", size: 11, stretch: 70, at: 180, 600)
+            + Self.invisible("mighty", size: 11, at: 200, 600)
+            + Self.invisible("Wide", size: 9, at: 400, 600)
+            + Self.invisible("second line of it", size: 14, at: 90, 560)
+        for font in ["Times-Roman", "Courier"] {
+            try await assertWordsStay(in: scan(overlay: overlay, font: font), count: 8, rebuilt: true, font)
+        }
+    }
+
+    func testSidewaysWordsOnAnUprightPageStayPut() async throws {
+        let overlay = Self.invisible("RIVER STONE", size: 20, at: 300, 300, turned: true)
+        try await assertWordsStay(in: scan(overlay: overlay), count: 2, rebuilt: false)
+    }
+
+    func testWordsUnderTheCropAreKeptAsTheirPixelsAre() async throws {
+        let overlay = Self.invisible("hidden words", size: 12, at: 90, 700)
+            + Self.invisible("shown words", size: 12, at: 150, 400)
+        let input = try scan(overlay: overlay, extra: cropBox(CGRect(x: 60, y: 190, width: 400, height: 400)))
+        let (_, output) = try await compress(input, .balanced, ghostscript: false)
+        XCTAssertEqual(try words(onlyPage(output)).map(\.text), ["shown", "words"])
+        let page = try onlyPage(output)
+        page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+        XCTAssertEqual(words(page).map(\.text), ["hidden", "words", "shown", "words"])
+    }
 }
