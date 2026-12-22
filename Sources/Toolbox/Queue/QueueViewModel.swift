@@ -2827,9 +2827,14 @@ final class QueueViewModel: ObservableObject {
     /// a version without the text says so, after a switch too.
     private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID) {
         guard reading != .cancelled, var outcome = latestOutcome(for: id) else { return }
-        // Nil is a file made without text: an earlier failure says nothing about it, while a read
-        // still owed stays owed.
-        if reading == nil { guard case .failed = outcome.ocr else { return } }
+        // Nil is a file made without text: what an earlier read found says nothing about it, while
+        // a read still owed stays owed.
+        if reading == nil {
+            switch outcome.ocr {
+            case .failed, .tooFaint: break
+            default: return
+            }
+        }
         let wasUnread = outcome.ocr == .cancelled
         outcome.ocr = reading
         readOutcomes[id] = outcome
@@ -3689,7 +3694,8 @@ final class QueueViewModel: ObservableObject {
             versionStore.setSearchable(original, card: .originalReference, for: id)
         }
         clearNotesSettledBySwitch(id)
-        noteReading(outcome.ocr, for: id)
+        // With text off nothing was read, and a rebuilt version is as unread as the one it replaces.
+        if let reading = outcome.ocr { noteReading(reading, for: id) }
         rerunReports[id] = capturedReport
 
         // The switch, mapped onto what actually came back rather than onto what the row used to

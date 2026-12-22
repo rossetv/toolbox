@@ -1211,6 +1211,36 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(meta.contains("couldn't"), meta)
     }
 
+    func testARedoWithoutTextForgetsThatTheFileWasTooFaintToRead() async throws {
+        let ocr = StubOCREngine(document: tooFaint)
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+
+        model.ocrOn = false
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+    }
+
+    func testASwitchThatRebuildsWithTextOffKeepsWhyTheTextIsMissing() async throws {
+        let ocr = StubOCREngine(document: added)
+        ocr.appendShouldThrow = true
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        model.ocrOn = false
+        let calls = env.stub.callCount
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: try job(model, id))?.runnerUp?.url))
+
+        await model.useVersion(.runnerUp, for: try job(model, id))
+        try await waitUntil(timeout: 15) { env.stub.callCount > calls && model.switchesInFlight.isEmpty }
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+        let meta = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(meta.contains("couldn't"), meta)
+    }
+
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
     /// searchability flags with the bytes, because it goes through `swapShipped` rather than
     /// exchanging the two descriptions by hand. The runner-up's append fails here precisely so the
