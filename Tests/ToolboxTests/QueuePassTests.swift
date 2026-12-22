@@ -1778,7 +1778,7 @@ final class QueuePassTests: XCTestCase {
         }
     }
 
-    func testACancelledResumeRecordsOnlyTheReadsThatStarted() async throws {
+    func testACancelledResumeRecordsOnlyTheFilesItCompressed() async throws {
         let ocr = ResumedReads(base: StubOCREngine(document: added))
         let env = try HeavyEnv(ocrEngine: ocr)
         let model = env.model
@@ -1799,10 +1799,8 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 20) { !model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.fileCount, 6)
-        XCTAssertEqual(recorded.successCount, 1)
-        XCTAssertTrue(recorded.failureNote?.contains("3 not started") == true,
-                      recorded.failureNote ?? "no note")
+        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
+        XCTAssertEqual(recorded.failureNote, "cancelled")
     }
 
     /// A file delivered but not read, its read cancelled.
@@ -1855,7 +1853,9 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 2)
+        // The file read again belongs to the entry that compressed it.
+        XCTAssertEqual([recorded.successCount, recorded.fileCount], [1, 1])
+        XCTAssertEqual(recorded.savedBytes, env.history.lifetimeSavedBytes - (env.history.batches.last?.savedBytes ?? 0))
         XCTAssertFalse(recorded.partial)
     }
 
@@ -1869,7 +1869,7 @@ final class QueuePassTests: XCTestCase {
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let recorded = try XCTUnwrap(env.history.batches.first)
-        XCTAssertEqual(recorded.successCount, 2)
+        XCTAssertEqual(recorded.successCount, 1)
         XCTAssertTrue(recorded.partial)
         XCTAssertFalse(recorded.problem)
     }

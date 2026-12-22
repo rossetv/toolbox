@@ -339,7 +339,7 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
-    func testAQualityChangeWithFilesAddedRecordsOnlyWhatNoEarlierEntryHolds() async throws {
+    func testAQualityChangeWithFilesAddedRecordsTheWholeSaving() async throws {
         let env = try HeavyEnv()
         compresses(env) { $0 == 1 ? 3_000 : 1_000 }
         env.model.preset = .balanced
@@ -350,7 +350,7 @@ final class HistoryStoreTests: XCTestCase {
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
-        XCTAssertEqual(env.history.batches.map(\.savedBytes), [10_000, 6_000])
+        XCTAssertEqual(env.history.batches.map(\.savedBytes), [16_000, 6_000], "each says what its run did")
         XCTAssertEqual(env.history.lifetimeSavedBytes, 16_000, "the first file's saving counted once")
     }
 
@@ -395,11 +395,77 @@ final class HistoryStoreTests: XCTestCase {
         env.model.preset = .smallestSize
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
-        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 4_000, "the file as it is now")
 
         await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
 
-        XCTAssertEqual(env.history.batches.map(\.savedBytes), [0, 8_000])
+        XCTAssertEqual(env.history.batches.map(\.savedBytes), [8_000, 8_000])
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+    }
+
+    /// A scan whose two versions the script sizes by call. The second call is a file with nothing
+    /// to gain.
+    private func twoVersions(_ env: HeavyEnv, _ sizes: [Int: (plain: Int, rebuilt: Int)]) {
+        env.stub.script = { call, _ in
+            guard let size = sizes[call] else {
+                return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)
+            }
+            return .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: size.plain,
+                                             compress: .compressed(before: 9_000, after: size.plain),
+                                             shippedVariant: .plain,
+                                             runnerUp: RetainedVariant(kind: .mrc, bytes: size.rebuilt,
+                                                                       searchable: false)),
+                         shippedBytes: size.plain, runnerUpBytes: size.rebuilt)
+        }
+    }
+
+    /// Redoes the first file alone, then takes its rebuilt version.
+    private func redoFirstAlone(_ env: HeavyEnv) async throws {
+        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
+        env.model.preset = .maximumQuality
+        try await run(env.model)
+    }
+
+    func testTheTotalHoldsOneSavingThroughRedosAndAnswers() async throws {
+        let env = try HeavyEnv()
+        twoVersions(env, [1: (3_000, 4_000), 3: (1_000, 4_000), 4: (4_000, 1_000)])
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        let id = env.model.jobs[0].id
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+
+        await env.model.resolveConsent(id, keepRebuilt: true)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
+
+        try await redoFirstAlone(env)
+        await env.model.resolveConsent(id, keepRebuilt: true)
+
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+    }
+
+    func testAnAnswerTakingBackMoreThanTheLastRunAddedLeavesTheTotalTrue() async throws {
+        let env = try HeavyEnv()
+        twoVersions(env, [1: (3_000, 8_000), 3: (1_000, 8_000), 5: (1_000, 8_000)])
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        let id = env.model.jobs[0].id
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
+        await env.model.resolveConsent(id, keepRebuilt: true)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 1_000)
+
+        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
+        env.model.preset = .maximumQuality
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
     }
 

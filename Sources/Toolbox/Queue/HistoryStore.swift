@@ -202,20 +202,25 @@ final class HistoryStore: ObservableObject {
     /// Record a completed (or cancelled-but-banked) batch: prepend (newest-first), trim to the
     /// retention cap, and fold its saving into the lifetime counter — which never shrinks here,
     /// even past the cap, because the counter is a running total, not a sum over `batches`.
-    func record(_ batch: HistoryBatch) {
+    /// `lifetimeChange` is for a caller that keeps the total itself, with `moveTotal(by:)`.
+    func record(_ batch: HistoryBatch, lifetimeChange: Int? = nil) {
         batches.insert(batch, at: 0)
         if batches.count > Self.retentionLimit {
             batches.removeLast(batches.count - Self.retentionLimit)
         }
-        lifetimeSavedBytes += batch.savedBytes
+        lifetimeSavedBytes += lifetimeChange ?? batch.savedBytes
         persist()
     }
 
-    /// Puts a corrected entry in place of the one with its id. The lifetime total moves by the
-    /// difference in their savings.
+    func moveTotal(by change: Int) {
+        guard change != 0 else { return }
+        lifetimeSavedBytes = max(0, lifetimeSavedBytes + change)
+        persist()
+    }
+
+    /// Puts a corrected entry in place of the one with its id. The lifetime total is not touched.
     func amend(_ batch: HistoryBatch) {
         guard let index = batches.firstIndex(where: { $0.id == batch.id }) else { return }
-        lifetimeSavedBytes = max(0, lifetimeSavedBytes + batch.savedBytes - batches[index].savedBytes)
         batches[index] = batch
         persist()
     }

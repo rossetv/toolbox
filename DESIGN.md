@@ -572,7 +572,9 @@ nothing is working on it.
 TODAY/YESTERDAY; rows: a status square, "{n} files in {folder}" (`bodyStrong`), "{time} ·
 {preset} · one made searchable" (`caption`), a right-aligned savings figure
 (`bodyStrong`, success — "no change" in grey for an OCR-only batch) via `BatchCard`'s
-`trailingValue`. Row click opens the folder. Footer: "Kept on this Mac. Clearing it
+`trailingValue`. A row's figure and file count are of the files that run compressed, redone
+ones with their whole saving; the total counts each file's saving once, as it is now. Row
+click opens the folder. Footer: "Kept on this Mac. Clearing it
 doesn't delete any files." + a "Clear list" link + a `PrimaryButton` "Done".
 **Update banner** (`UpdateBannerChrome`, under the titlebar): a download-circle icon, "A
 newer version {version} is available" with a `LinkButton` "See what changed" (→ the

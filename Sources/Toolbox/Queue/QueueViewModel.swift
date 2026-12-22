@@ -310,6 +310,8 @@ final class QueueViewModel: ObservableObject {
     private var runRedoDegraded: Set<ToolJob.ID> = []
     /// Scan questions answered during the run, which the run may or may not record.
     private var runAnswered: Set<ToolJob.ID> = []
+    /// Rows the run only reads, having been compressed before it.
+    private var runReadOnly: Set<ToolJob.ID> = []
     /// The waiting rows this run leaves out, until one is dropped again.
     private var runSkipped: Set<ToolJob.ID> = []
     /// Rows holding a reading slot, rows whose read is over, and what the finished reads took.
@@ -716,7 +718,12 @@ final class QueueViewModel: ObservableObject {
         await waitToSwitch(id)
         await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
         // A run still on records what was chosen, or corrects the earlier entry when it ends.
-        if runIDs.contains(id) { runAnswered.insert(id) } else { correctHistory(for: id) }
+        if runIDs.contains(id) {
+            runAnswered.insert(id)
+        } else {
+            settleTotal([id])
+            correctHistory(for: id)
+        }
     }
 
     /// Make `kind` the delivered file, when the row is not already shipping it. The caller holds
@@ -801,18 +808,35 @@ final class QueueViewModel: ObservableObject {
         var searchable: Bool
         var partial: Bool
         var unread: Bool
-        /// The most of this file's saving that entries, and so the lifetime total, hold.
-        var credited = 0
     }
     private(set) var counted: [ToolJob.ID: Counted] = [:]
     /// Entries with files left unfinished, which finishing a read cannot complete.
     private var cutShortEntries: Set<UUID> = []
+    /// What the lifetime total holds for each file. Kept apart from the entries, which say what
+    /// their runs did.
+    private var totalHolds: [ToolJob.ID: Int] = [:]
 
-    private func count(_ job: ToolJob, _ outcome: RowOutcome, in entry: UUID) -> Counted {
-        // Nothing for a saving too small to mention, or for a file that grew with its text.
-        let saved = displayedSizes(for: job).flatMap {
+    /// Nothing for a saving too small to mention, or for a file that grew with its text.
+    private func savedBytes(by job: ToolJob) -> Int {
+        displayedSizes(for: job).flatMap {
             SettledList.saving(before: $0.before, after: $0.after) == nil ? nil : $0.before - $0.after
         } ?? 0
+    }
+
+    /// Moves the lifetime total to what each of these files saves now, so that each counts once.
+    private func settleTotal(_ ids: Set<ToolJob.ID>) {
+        var change = 0
+        for job in queue.jobs where ids.contains(job.id) && switchFailures[job.id] == nil {
+            guard case .done = job.state else { continue }
+            let saved = savedBytes(by: job)
+            change += saved - totalHolds[job.id, default: 0]
+            totalHolds[job.id] = saved
+        }
+        history.moveTotal(by: change)
+    }
+
+    private func count(_ job: ToolJob, _ outcome: RowOutcome, in entry: UUID) -> Counted {
+        let saved = savedBytes(by: job)
         let searchable: Bool
         if let row = versionStore.versions(for: job.id) {
             searchable = Self.madeSearchable(row)
@@ -831,11 +855,9 @@ final class QueueViewModel: ObservableObject {
         guard let old = counted[id], var batch = history.batches.first(where: { $0.id == old.entry }),
               let job = queue.jobs.first(where: { $0.id == id }),
               let outcome = latestOutcome(for: id) else { return }
-        var new = count(job, outcome, in: old.entry)
-        // The total follows a correction, but never takes the same saving twice.
-        new.credited = old.credited > old.saved ? max(old.credited, new.saved) : new.saved
+        let new = count(job, outcome, in: old.entry)
         counted[id] = new
-        batch.savedBytes = max(0, batch.savedBytes + new.credited - old.credited)
+        batch.savedBytes = max(0, batch.savedBytes + new.saved - old.saved)
         batch.searchableCount += (new.searchable ? 1 : 0) - (old.searchable ? 1 : 0)
         let rows = counted.values.filter { $0.entry == batch.id }
         batch.partial = rows.contains(where: \.partial)
@@ -851,8 +873,8 @@ final class QueueViewModel: ObservableObject {
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
     /// own tail clears them.
     ///
-    /// The files are those of every row the run took on, redone and resumed ones included. The
-    /// saving is only what no earlier entry holds, so each file's is in one entry. A pass with no
+    /// The files and the saving are those of every row the run compressed, redone ones with their
+    /// whole saving. A file only read again belongs to the entry that compressed it. A pass with no
     /// freshly queued rows is not a new batch and records nothing.
     /// Returns the rows the new entry counts: none when it records nothing.
     private func recordBatchHistory(skipped: Int) -> Set<ToolJob.ID> {
@@ -867,7 +889,6 @@ final class QueueViewModel: ObservableObject {
         guard !runQueuedIDs.isSubset(of: neverStarted) else { return [] }
         let entry = UUID()
         var rows: [ToolJob.ID: Counted] = [:]
-        var gain = 0
         var searchableCount = 0
         var successCount = 0
         var failures: [FailureCause] = []
@@ -886,14 +907,15 @@ final class QueueViewModel: ObservableObject {
                 failures.append(failureCause(of: job))
                 continue
             }
+            if runReadOnly.contains(id) {
+                if runRedoDegraded.contains(id) { partial = true }
+                continue
+            }
             // Nothing to gain is still a file dealt with.
             successCount += 1
             var row = count(job, latestOutcome(for: id) ?? outcome, in: entry)
             let isNew = runQueuedIDs.contains(id)
             if !isNew { row.partial = runRedoDegraded.contains(id) }
-            let credited = counted[id]?.credited
-            gain += isNew ? row.saved : max(0, row.saved - (credited ?? row.saved))
-            row.credited = max(row.saved, credited ?? 0)
             rows[id] = row
             if row.searchable { searchableCount += 1 }
             if row.partial { partial = true }
@@ -908,23 +930,27 @@ final class QueueViewModel: ObservableObject {
         // `FileNaming.output` resolves a nil folder — beside the first file's own input.
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
         counted.merge(rows) { _, new in new }
+        // One that could not be read is still named, as a failure.
+        let onlyRead = runReadOnly.subtracting(runRedoFailed)
+        let fileCount = runIDs.filter { !onlyRead.contains($0) }.count
         // A file stopped part way is as unfinished as one never started.
-        if successCount + failures.count < runIDs.count { cutShortEntries.insert(entry) }
+        if successCount + failures.count < fileCount { cutShortEntries.insert(entry) }
         // What the list calls not started is every new file left waiting, under way or not. Only
-        // with none of those is it the redos and reads that never began.
+        // with none of those is it the redos that never began.
         let left = runQueuedIDs.filter { id in
             !runSkipped.contains(id) && jobsByID[id].map(isStillQueued) == true
         }.count
         history.record(HistoryBatch(
             id: entry, folderName: folderURL.lastPathComponent, folderURL: folderURL,
-            fileCount: runIDs.count,
+            fileCount: fileCount,
             presetTitle: settings.compressOn ? settings.preset.title : nil,
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
-            savedBytes: gain, searchableCount: searchableCount,
+            savedBytes: rows.values.reduce(0) { $0 + $1.saved }, searchableCount: searchableCount,
             successCount: successCount,
             failureNote: batchNote(failures: failures, skipped: skipped,
-                                   notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
+                                   notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).subtracting(runReadOnly).count),
+            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled),
+                       lifetimeChange: 0)
         return Set(rows.keys)
     }
 
@@ -1751,6 +1777,7 @@ final class QueueViewModel: ObservableObject {
         let queuedIDs = runnableIDs
         let unread = unreadJobs.map(\.id)
         queuedReads.subtract(unread)
+        runReadOnly = Set(unread)
         // The batch's runner-up names, snapshotted from the ledger for a cancel's discard sweep.
         let alternates = Dictionary(uniqueKeysWithValues: queuedIDs.compactMap { id in
             reservations[id]?.alternate.map { (id, $0) }
@@ -1847,6 +1874,7 @@ final class QueueViewModel: ObservableObject {
             // completion or was cut short by `cancel()`.
             let recorded = recordBatchHistory(skipped: runSkipped.count)
             for id in runAnswered.subtracting(recorded) { correctHistory(for: id) }
+            settleTotal(runCompleted.union(runAnswered))
             // A cancel before the read phase leaves its rows still waiting.
             if runCancelled {
                 for id in unread { recompressProgress[id] = nil }
@@ -2897,6 +2925,7 @@ final class QueueViewModel: ObservableObject {
         let liveEntries = Set(counted.filter { liveIDs.contains($0.key) }.map(\.value.entry))
         counted = counted.filter { liveEntries.contains($0.value.entry) }
         cutShortEntries.formIntersection(liveEntries)
+        totalHolds = totalHolds.filter { liveIDs.contains($0.key) }
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
