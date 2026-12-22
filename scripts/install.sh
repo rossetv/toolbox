@@ -31,6 +31,7 @@ toolbox_is_running() {
 quit_toolbox() {
     toolbox_is_running || return 0
     echo "Asking Toolbox to quit…"
+    echo "macOS may ask to let Terminal control Toolbox; allow it, or quit Toolbox yourself."
     # In the background: the request does not return while the app is showing a question.
     osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 &
     local deadline=$((SECONDS + QUIT_WAIT_SECONDS))
