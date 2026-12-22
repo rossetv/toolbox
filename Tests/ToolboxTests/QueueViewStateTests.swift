@@ -674,7 +674,7 @@ final class QueueViewStateTests: XCTestCase {
         // skipped row is excluded from arming, so it alone would never make `isRunning` true).
         let jobID = try await env.addRow()
         env.model.setSkipped(true, for: jobID)
-        _ = try await env.addRow()
+        _ = try await env.addRow(try Fixtures.imagePDF())
 
         env.model.compress()
         try await waitUntil(timeout: 15) { env.stub.callCount == 1 }
