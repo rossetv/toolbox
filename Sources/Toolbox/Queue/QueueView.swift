@@ -57,6 +57,7 @@ struct QueueView: View {
     /// Counts the lists that have been emptied, so files added while the last list's exit is still
     /// running get a new queue screen instead of reviving the old one with its leaving rows.
     @State private var listsEmptied = 0
+    @State private var isListAtTop = true
 
     var screenState: QueueScreenState {
         Self.screenState(jobs: model.jobs, isRunning: model.isRunning, inspections: model.inspections,
@@ -94,7 +95,10 @@ struct QueueView: View {
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
         // way from ready to working.
         // Nothing animates on the way to empty; the empty screen's transition carries its own fade.
-        .animation(screenState == .empty ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+        // Nor over a scrolled list after a run: a header gliding taller would leave a blank strip
+        // under it.
+        .animation(screenState == .empty || (!isListAtTop && screenState != .working)
+                   ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
                    value: screenState)
         .onChange(of: screenState == .empty) { _, isEmpty in
             if isEmpty { listsEmptied += 1 }
@@ -217,7 +221,7 @@ struct QueueView: View {
             .background(Theme.Colors.surface)
             .zIndex(1)
             Divider().zIndex(1)
-            QueueRowsView(model: model, state: screenState)
+            QueueRowsView(model: model, state: screenState, onAtTop: { isListAtTop = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
             Divider()

@@ -42,11 +42,11 @@ struct QueueHeaderView: View {
     var body: some View {
         room
             .overlay(alignment: .topLeading) {
-                content
+                ZStack(alignment: .topLeading) { content }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // Swapped in one frame, so old and new words never show through each other.
-                    .id(look)
-                    .transition(.identity)
+                    // Swapped in one frame: an identity transition alone leaves the animation
+                    // running inside, and old words show through new ones.
+                    .animation(nil, value: state)
             }
             .padding(.horizontal, Theme.Spacing.large)
             .padding(.top, 20)

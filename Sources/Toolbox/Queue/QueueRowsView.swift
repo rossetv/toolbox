@@ -282,6 +282,8 @@ struct QueueRowsView: View {
     let state: QueueScreenState
     /// Answers a finished scan's question. Without it a row does not ask.
     var onChoose: ((ToolJob.ID) -> Void)? = nil
+    /// Told as the list leaves or reaches its top.
+    var onAtTop: (Bool) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var perFileJobID: ToolJob.ID?
@@ -338,6 +340,7 @@ struct QueueRowsView: View {
                 .padding(.bottom, Theme.Spacing.medium)
                 .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
                     edge.isAtTop = $0
+                    onAtTop($0)
                 }
             }
             .overlay(alignment: .top) {
