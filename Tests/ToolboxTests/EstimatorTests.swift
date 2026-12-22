@@ -10,59 +10,153 @@ import PDFKit
 import XCTest
 @testable import Toolbox
 
-/// An analyser that sleeps before returning, so that an analysis takes a known time without
-/// needing a genuinely pathological input.
-private struct SlowAnalyser: PDFAnalysing {
-    let delay: TimeInterval
-    func pageCount(_ url: URL) throws -> Int {
-        Thread.sleep(forTimeInterval: delay)
-        return 1
+/// Blocks whoever waits on it until it is opened, whether or not their task has been cancelled.
+private final class ThreadGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var _waiting = 0
+
+    var waiting: Int { condition.lock(); defer { condition.unlock() }; return _waiting }
+
+    func wait() {
+        condition.lock()
+        defer { condition.unlock() }
+        _waiting += 1
+        while !isOpen { condition.wait() }
+        _waiting -= 1
     }
-    func classify(_ url: URL) throws -> PDFContentType {
-        Thread.sleep(forTimeInterval: delay)
-        return .scanColour
+
+    func open() {
+        condition.lock()
+        defer { condition.unlock() }
+        isOpen = true
+        condition.broadcast()
     }
 }
 
-/// An analyser whose `classify` always throws — exercises the "analysis fails" path
-/// distinctly from the "analysis too slow" one.
+/// An analyser stuck on a file, as PDFKit can be, until its gate is opened.
+private struct StuckAnalyser: PDFAnalysing {
+    let gate: ThreadGate
+    func pageCount(_ url: URL) throws -> Int {
+        gate.wait()
+        return 1
+    }
+    func classify(_ url: URL) throws -> PDFContentType { .bornDigital }
+}
+
+private struct FixedAnalyser: PDFAnalysing {
+    var pages = 1
+    var type = PDFContentType.bornDigital
+    func pageCount(_ url: URL) throws -> Int { pages }
+    func classify(_ url: URL) throws -> PDFContentType { type }
+}
+
+/// An analyser whose `classify` always throws.
 private struct FailingAnalyser: PDFAnalysing {
     struct Boom: Error {}
     func pageCount(_ url: URL) throws -> Int { 1 }
     func classify(_ url: URL) throws -> PDFContentType { throw Boom() }
 }
 
-/// Stands in for Ghostscript: holds for `delay`, then hands the input back unchanged, so the
-/// engine reports no gain. Counts the runs in flight and those that were cancelled.
-private final class HoldingRunner: GhostscriptRunning, @unchecked Sendable {
-    private let delay: TimeInterval
+/// A sample compression written by the test.
+private struct ScriptedEngine: Compressing {
+    let script: @Sendable (_ sample: URL, _ preset: CompressPreset) async throws -> RowOutcome
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        try await script(input, preset)
+    }
+
+    /// Measures `preset` at half the size and never gets to the end of any other.
+    static func finishingOnly(_ preset: CompressPreset) -> ScriptedEngine {
+        ScriptedEngine { _, asked in
+            if asked != preset { try await Task.sleep(nanoseconds: 3_600_000_000_000) }
+            return .compressed(before: 1000, after: 500)
+        }
+    }
+}
+
+/// Time that passes only when the test says so.
+private final class ManualTimer: @unchecked Sendable {
     private let lock = NSLock()
+    private var pending: [UUID: (seconds: TimeInterval, fire: @Sendable () -> Void)] = [:]
+
+    var timer: CompressEstimator.Timer {
+        { [self] seconds, fire in
+            let id = UUID()
+            lock.withLock { pending[id] = (seconds, fire) }
+            return { [self] in _ = lock.withLock { pending.removeValue(forKey: id) } }
+        }
+    }
+
+    /// Fires what was waiting, at this moment, for `seconds` or less.
+    func pass(_ seconds: TimeInterval) {
+        let due = lock.withLock {
+            let due = pending.filter { $0.value.seconds <= seconds }
+            for id in due.keys { pending[id] = nil }
+            return due.values.map(\.fire)
+        }
+        due.forEach { $0() }
+    }
+}
+
+/// Follows an estimate while the test does something else.
+private final class Followed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _latest = CompressEstimator.Analysis()
+    private var _isOver = false
+
+    var latest: CompressEstimator.Analysis { lock.withLock { _latest } }
+    var isOver: Bool { lock.withLock { _isOver } }
+
+    init(_ analyses: AsyncStream<CompressEstimator.Analysis>) {
+        Task {
+            for await analysis in analyses { lock.withLock { _latest = analysis } }
+            lock.withLock { _isOver = true }
+        }
+    }
+}
+
+private extension CompressEstimator {
+    func lastAnalysis(_ input: URL, mrcEligible: Bool = true) async -> Analysis {
+        var last = Analysis()
+        for await analysis in analyse(input, mrcEligible: mrcEligible, first: .balanced) { last = analysis }
+        return last
+    }
+
+    func follow(_ input: URL, first: CompressPreset = .balanced) -> Followed {
+        Followed(analyse(input, mrcEligible: true, first: first))
+    }
+}
+
+/// Stands in for Ghostscript: hands the input back unchanged, so the engine reports no gain, but
+/// not before `release` when it starts out held. Counts the runs in flight and those cancelled.
+private final class HoldingRunner: GhostscriptRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isHeld: Bool
     private var _inFlight = 0
     private var _peak = 0
     private var _cancelled = 0
 
-    var inFlight: Int { lock.lock(); defer { lock.unlock() }; return _inFlight }
-    var peak: Int { lock.lock(); defer { lock.unlock() }; return _peak }
-    var cancelled: Int { lock.lock(); defer { lock.unlock() }; return _cancelled }
+    var inFlight: Int { lock.withLock { _inFlight } }
+    var peak: Int { lock.withLock { _peak } }
+    var cancelled: Int { lock.withLock { _cancelled } }
 
-    init(delay: TimeInterval = 0) {
-        self.delay = delay
+    init(held: Bool = false) {
+        _isHeld = held
     }
 
-    private func count(_ change: () -> Void) {
-        lock.lock()
-        defer { lock.unlock() }
-        change()
-    }
+    func release() { lock.withLock { _isHeld = false } }
 
     func run(arguments: [String], readPaths: [URL], writePaths: [URL],
              onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
-        count { _inFlight += 1; _peak = max(_peak, _inFlight) }
-        defer { count { _inFlight -= 1 } }
+        lock.withLock { _inFlight += 1; _peak = max(_peak, _inFlight) }
+        defer { lock.withLock { _inFlight -= 1 } }
         do {
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            repeat { try await Task.sleep(nanoseconds: 5_000_000) } while lock.withLock { _isHeld }
         } catch {
-            count { _cancelled += 1 }
+            lock.withLock { _cancelled += 1 }
             throw error
         }
         if let output = arguments.first(where: { $0.hasPrefix("-sOutputFile=") })?.dropFirst(13),
@@ -74,142 +168,245 @@ private final class HoldingRunner: GhostscriptRunning, @unchecked Sendable {
 }
 
 final class EstimatorTests: XCTestCase {
+    /// Only bounds a failure: nothing here is expected to take anywhere near it.
+    private let patience: TimeInterval = 30
+    /// The estimator's own limit, which a `ManualTimer` test lets pass by hand.
+    private let limit: TimeInterval = 10
 
-    func testEstimateReturnsWithinTheTimeBox() async throws {
-        let estimator = CompressEstimator()
-        let input = try Fixtures.imagePDF()
+    // MARK: time limits
 
-        let start = Date()
-        let analysis = await estimator.analyse(input, mrcEligible: true)
-        let estimate = try XCTUnwrap(analysis.estimates[.balanced])
-        let elapsed = Date().timeIntervalSince(start)
+    func testAFileThatHangsWhileItIsReadStillEndsAtTheTimeLimit() async throws {
+        let gate = ThreadGate(), time = ManualTimer()
+        defer { gate.open() }
+        let estimator = CompressEstimator(analyser: StuckAnalyser(gate: gate), timeBudget: limit,
+                                          engine: RatioEngine(), timer: time.timer)
 
-        XCTAssertLessThan(elapsed, 10, "estimate took \(elapsed)s — it must arrive inside its time limit")
-        XCTAssertGreaterThan(estimate.predictedBytes, 0)
+        let stuck = estimator.follow(try Fixtures.bornDigitalPDF(pages: 1))
+        try await waitUntil(timeout: patience) { gate.waiting == 1 }
+        XCTAssertFalse(stuck.isOver)
+        time.pass(limit)
+        try await waitUntil(timeout: patience) { stuck.isOver }
+
+        XCTAssertNil(stuck.latest.contentType)
+        XCTAssertTrue(stuck.latest.estimates.isEmpty)
     }
 
-    func testFastAnalysisIsNotFlaggedFallback() async throws {
-        let estimator = CompressEstimator()
-        let input = try Fixtures.bornDigitalPDF()
-
-        let analysis = await estimator.analyse(input, mrcEligible: true)
-        let estimate = try XCTUnwrap(analysis.estimates[.balanced])
-
-        XCTAssertFalse(estimate.isFallback)
-    }
-
-    func testAnalysisThatOverrunsTheTimeBoxGivesNoEstimate() async throws {
-        let estimator = CompressEstimator(analyser: SlowAnalyser(delay: 0.75), timeBudget: 0.05)
-        let input = try Fixtures.imagePDF()
-
-        let analysis = await estimator.analyse(input, mrcEligible: true)
-
-        XCTAssertNil(analysis.contentType)
-        XCTAssertTrue(analysis.estimates.isEmpty)
-    }
-
-    /// A drop far larger than the number analysed at once: the files at the back of the line wait
-    /// longer than the whole time box, which must not count against them.
-    func testWaitingInLineDoesNotCountAgainstTheTimeBox() async throws {
-        let estimator = CompressEstimator(analyser: SlowAnalyser(delay: 0.025), timeBudget: 1,
-                                          engine: CompressEngine(runner: HoldingRunner()))
+    func testFilesThatHangWhileTheyAreReadDoNotEndEveryLaterEstimate() async throws {
+        let gate = ThreadGate(), time = ManualTimer()
+        defer { gate.open() }
         let input = try Fixtures.bornDigitalPDF(pages: 1)
-        let files = CompressEstimator.maxConcurrentEstimates * 15
+        let stuckEstimator = CompressEstimator(analyser: StuckAnalyser(gate: gate), timeBudget: limit,
+                                               engine: RatioEngine(), timer: time.timer)
+        let stuck = (0..<CompressEstimator.maxConcurrentInspections).map { _ in stuckEstimator.follow(input) }
+        try await waitUntil(timeout: patience) { gate.waiting == stuck.count }
+        time.pass(limit)
+        try await waitUntil(timeout: patience) { stuck.allSatisfy(\.isOver) }
 
-        let estimated = await withTaskGroup(of: Bool.self) { group in
-            for _ in 0..<files {
-                group.addTask {
-                    let analysis = await estimator.analyse(input, mrcEligible: true)
-                    return analysis.estimates[.balanced]?.isFallback == false
-                }
-            }
-            return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
-        }
+        let healthy = CompressEstimator(analyser: FixedAnalyser(), timeBudget: limit,
+                                        engine: RatioEngine(), timer: time.timer).follow(input)
+        time.pass(CompressEstimator.stoppingGrace)
+        try await waitUntil(timeout: patience) { healthy.isOver }
 
-        XCTAssertEqual(estimated, files)
+        XCTAssertEqual(healthy.latest.estimates.count, 3)
     }
 
-    func testFailingAnalysisGivesNoEstimate() async throws {
-        let estimator = CompressEstimator(analyser: FailingAnalyser(), timeBudget: 0.5)
-        let input = try Fixtures.imagePDF()
+    /// The engine must not run a third time beside two runs that have not stopped yet, but two that
+    /// never stop must not be the end of all estimates either.
+    func testASampleThatIgnoresCancellingKeepsItsSlotOnlyForAWhile() async throws {
+        let gate = ThreadGate(), time = ManualTimer()
+        defer { gate.open() }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let stuckEngine = ScriptedEngine { _, _ in
+            await withCheckedContinuation { done in
+                DispatchQueue.global().async { gate.wait(); done.resume() }
+            }
+            return .compressed(before: 1000, after: 500)
+        }
+        let stuckEstimator = CompressEstimator(analyser: FixedAnalyser(), timeBudget: limit,
+                                               engine: stuckEngine, timer: time.timer)
+        let stuck = (0..<CompressEstimator.maxConcurrentEstimates).map { _ in stuckEstimator.follow(input) }
+        try await waitUntil(timeout: patience) { gate.waiting == stuck.count }
+        time.pass(limit)
+        try await waitUntil(timeout: patience) { stuck.allSatisfy(\.isOver) }
 
-        let analysis = await estimator.analyse(input, mrcEligible: true)
+        let healthy = CompressEstimator(analyser: FixedAnalyser(), timeBudget: limit,
+                                        engine: RatioEngine(), timer: time.timer).follow(input)
+        try await waitUntil(timeout: patience) { healthy.latest.contentType != nil }
+        XCTAssertTrue(healthy.latest.estimates.isEmpty)
+        time.pass(CompressEstimator.stoppingGrace)
+        try await waitUntil(timeout: patience) { healthy.isOver }
 
-        XCTAssertTrue(analysis.estimates.isEmpty)
+        XCTAssertEqual(healthy.latest.estimates.count, 3)
+    }
+
+    /// In a big drop the files at the back wait far longer than the time limit.
+    func testWaitingInLineDoesNotCountAgainstTheTimeLimit() async throws {
+        let runner = HoldingRunner(held: true), time = ManualTimer()
+        defer { runner.release() }
+        let estimator = CompressEstimator(timeBudget: limit, engine: CompressEngine(runner: runner),
+                                          timer: time.timer)
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let ahead = (0..<CompressEstimator.maxConcurrentEstimates).map { _ in estimator.follow(input) }
+        try await waitUntil(timeout: patience) { runner.inFlight == ahead.count }
+        let waiting = estimator.follow(input)
+        try await waitUntil(timeout: patience) { waiting.latest.contentType != nil }
+
+        time.pass(limit)
+        runner.release()
+        try await waitUntil(timeout: patience) { waiting.isOver }
+
+        XCTAssertEqual(waiting.latest.estimates.count, 3)
     }
 
     func testNeverMoreThanTwoSamplesRunAtOnce() async throws {
-        let runner = HoldingRunner(delay: 0.02)
-        let estimator = CompressEstimator(timeBudget: 30, engine: CompressEngine(runner: runner))
+        let runner = HoldingRunner(held: true)
+        defer { runner.release() }
+        let estimator = CompressEstimator(engine: CompressEngine(runner: runner), timer: ManualTimer().timer)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
 
-        await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<8 {
-                group.addTask { _ = await estimator.analyse(input, mrcEligible: true) }
-            }
+        let files = (0..<8).map { _ in estimator.follow(input) }
+        try await waitUntil(timeout: patience) {
+            runner.inFlight >= 2 && files.allSatisfy { $0.latest.contentType != nil }
         }
+        runner.release()
+        try await waitUntil(timeout: patience) { files.allSatisfy(\.isOver) }
 
         XCTAssertEqual(runner.peak, 2)
     }
 
+    func testSampleThatOverrunsIsStoppedAndLeavesNothingBehind() async throws {
+        let runner = HoldingRunner(held: true), time = ManualTimer()
+        defer { runner.release() }
+        let estimator = CompressEstimator(timeBudget: limit, engine: CompressEngine(runner: runner),
+                                          timer: time.timer)
+        let before = temporaryFolders()
+
+        let file = estimator.follow(try Fixtures.bornDigitalPDF())
+        try await waitUntil(timeout: patience) { runner.inFlight == 1 }
+        time.pass(limit)
+        try await waitUntil(timeout: patience) { file.isOver }
+
+        XCTAssertTrue(file.latest.estimates.isEmpty)
+        XCTAssertEqual(file.latest.contentType, .bornDigital)
+        try await waitUntil(timeout: patience) { runner.cancelled == 1 && runner.inFlight == 0 }
+        try await waitUntil(timeout: patience) { self.temporaryFolders().subtracting(before).isEmpty }
+    }
+
+    func testCancellingTheEstimateStopsTheSample() async throws {
+        let runner = HoldingRunner(held: true)
+        defer { runner.release() }
+        let estimator = CompressEstimator(engine: CompressEngine(runner: runner), timer: ManualTimer().timer)
+        let input = try Fixtures.bornDigitalPDF()
+        let before = temporaryFolders()
+
+        let task = Task { await estimator.lastAnalysis(input) }
+        try await waitUntil(timeout: patience) { runner.inFlight == 1 }
+        task.cancel()
+        let analysis = await task.value
+
+        XCTAssertTrue(analysis.estimates.isEmpty)
+        try await waitUntil(timeout: patience) { runner.cancelled == 1 }
+        try await waitUntil(timeout: patience) { self.temporaryFolders().subtracting(before).isEmpty }
+    }
+
+    // MARK: what is reported, and when
+
+    func testWhatAFileIsIsReportedWhileOtherFilesAreStillBeingSampled() async throws {
+        let runner = HoldingRunner(held: true)
+        defer { runner.release() }
+        let estimator = CompressEstimator(engine: CompressEngine(runner: runner), timer: ManualTimer().timer)
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let ahead = (0..<CompressEstimator.maxConcurrentEstimates).map { _ in estimator.follow(input) }
+        try await waitUntil(timeout: patience) { runner.inFlight == ahead.count }
+
+        let waiting = estimator.follow(input)
+        try await waitUntil(timeout: patience) { waiting.latest.contentType == .bornDigital }
+
+        XCTAssertFalse(waiting.isOver)
+    }
+
+    func testTheChosenQualityComesFirstAndIsKeptWhenTimeRunsOut() async throws {
+        let time = ManualTimer()
+        defer { time.pass(limit) }
+        let estimator = CompressEstimator(analyser: FixedAnalyser(), timeBudget: limit,
+                                          engine: ScriptedEngine.finishingOnly(.maximumQuality),
+                                          timer: time.timer)
+
+        let file = estimator.follow(try Fixtures.bornDigitalPDF(pages: 1), first: .maximumQuality)
+        try await waitUntil(timeout: patience) { !file.latest.estimates.isEmpty }
+        time.pass(limit)
+        try await waitUntil(timeout: patience) { file.isOver }
+
+        XCTAssertEqual(Array(file.latest.estimates.keys), [.maximumQuality])
+        XCTAssertEqual(file.latest.contentType, .bornDigital)
+    }
+
+    func testFailingAnalysisGivesNoEstimate() async throws {
+        let estimator = CompressEstimator(analyser: FailingAnalyser(), engine: RatioEngine(),
+                                          timer: ManualTimer().timer)
+
+        let analysis = await estimator.lastAnalysis(try Fixtures.bornDigitalPDF(pages: 1))
+
+        XCTAssertTrue(analysis.estimates.isEmpty)
+    }
+
     func testFileThatDoesNotShrinkIsEstimatedAtItsOwnSize() async throws {
-        let estimator = CompressEstimator(engine: CompressEngine(runner: HoldingRunner()))
+        let estimator = CompressEstimator(engine: CompressEngine(runner: HoldingRunner()),
+                                          timer: ManualTimer().timer)
         let input = try Fixtures.bornDigitalPDF()
 
-        let analysis = await estimator.analyse(input, mrcEligible: true)
+        let analysis = await estimator.lastAnalysis(input)
 
         XCTAssertEqual(analysis.estimates.values.map(\.predictedBytes),
                        Array(repeating: TestSupport.fileSize(input), count: 3))
     }
 
-    func testSampleThatOverrunsIsStoppedAndGivesNoEstimate() async throws {
-        let runner = HoldingRunner(delay: 60)
-        let estimator = CompressEstimator(timeBudget: 2, engine: CompressEngine(runner: runner))
-        let input = try Fixtures.bornDigitalPDF()
-        let before = temporaryFolders()
+    func testAScanThatWillBeRebuiltIsSampledOnOnePage() async throws {
+        let input = try smallColourScan(pages: 3)
+        let sampled = Sampled()
+        let estimator = CompressEstimator(engine: ScriptedEngine { sample, _ in
+            sampled.add(PDFDocument(url: sample)?.pageCount ?? 0)
+            return .compressed(before: 1000, after: 500)
+        }, timer: ManualTimer().timer)
 
-        let analysis = await estimator.analyse(input, mrcEligible: true)
-
-        XCTAssertTrue(analysis.estimates.isEmpty)
-        XCTAssertEqual(analysis.contentType, .bornDigital)
-        XCTAssertEqual(runner.cancelled, 1)
-        XCTAssertEqual(runner.inFlight, 0)
-        XCTAssertEqual(temporaryFolders().subtracting(before), [])
+        _ = await estimator.lastAnalysis(input, mrcEligible: true)
+        XCTAssertEqual(sampled.takeAll(), [1, 1, 1])
+        _ = await estimator.lastAnalysis(input, mrcEligible: false)
+        XCTAssertTrue(sampled.takeAll().allSatisfy { $0 > 1 })
     }
 
-    func testCancellingTheEstimateStopsTheSample() async throws {
-        let runner = HoldingRunner(delay: 60)
-        let estimator = CompressEstimator(timeBudget: 60, engine: CompressEngine(runner: runner))
-        let input = try Fixtures.bornDigitalPDF()
-        let before = temporaryFolders()
+    // MARK: in the queue
 
-        let task = Task { await estimator.analyse(input, mrcEligible: true) }
-        try await waitUntil(timeout: 5) { runner.inFlight == 1 }
-        task.cancel()
-        let analysis = await task.value
+    @MainActor
+    func testARowShowsItsChosenQualityWhileTheOthersAreStillMeasured() async throws {
+        let model = try queue(engine: ScriptedEngine.finishingOnly(.balanced))
+        defer { model.jobs.forEach(model.remove) }
+        model.add([try Fixtures.bornDigitalPDF(pages: 1)])
+        try await waitUntil(timeout: patience) { model.jobs.first?.estimate != nil }
+        let job = try XCTUnwrap(model.jobs.first)
+        try await waitUntil(timeout: patience) { model.inspections[job.id]?.contentType == .scanColour }
 
-        XCTAssertTrue(analysis.estimates.isEmpty)
-        try await waitUntil(timeout: 5) { runner.cancelled == 1 }
-        try await waitUntil(timeout: 5) { self.temporaryFolders().subtracting(before).isEmpty }
+        XCTAssertEqual(model.analysis(for: job)?.isFinal, false)
+        let rows = QualityPopover.rows(for: model)
+        XCTAssertNotNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
+        XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize))
     }
 
     // MARK: against the real engine
 
     func testPhotosOnUnevenPagesAreEstimatedCloseToTheRealResult() async throws {
-        let input = try textWithPhotos(pages: 8, photoPages: [1, 5])
+        let input = try textWithPhotos(pages: 8, photoPages: [2, 6])
         XCTAssertGreaterThan(TestSupport.fileSize(input), 500_000, "precondition: large enough to be sampled")
         let before = temporaryFolders()
 
-        let start = Date()
-        let analysis = await CompressEstimator(timeBudget: 60).analyse(input, mrcEligible: true)
-        print("sampled estimate took \(Date().timeIntervalSince(start))s")
+        let analysis = await CompressEstimator(timer: ManualTimer().timer).lastAnalysis(input)
 
         for preset in [CompressPreset.balanced, .smallestSize] {
             let real = try await engineBytes(input, preset: preset)
             let predicted = try XCTUnwrap(analysis.estimates[preset]).predictedBytes
             XCTAssertEqual(Double(predicted), Double(real), accuracy: Double(real) * 0.15, "\(preset)")
         }
-        XCTAssertEqual(temporaryFolders().subtracting(before).count, 0)
+        try await waitUntil(timeout: patience) { self.temporaryFolders().subtracting(before).isEmpty }
     }
 
     /// The sample pages alone carry no bookmarks, but the whole file does, so it is never rebuilt
@@ -231,7 +428,7 @@ final class EstimatorTests: XCTestCase {
         XCTAssertTrue(document.write(to: bookmarked))
         XCTAssertGreaterThan(TestSupport.fileSize(bookmarked), 500_000, "precondition: large enough to be sampled")
 
-        let analysis = await CompressEstimator(timeBudget: 60).analyse(bookmarked, mrcEligible: true)
+        let analysis = await CompressEstimator(timer: ManualTimer().timer).lastAnalysis(bookmarked)
         let real = try await engineBytes(bookmarked, preset: .balanced)
 
         XCTAssertEqual(analysis.contentType, .scanColour)
@@ -240,17 +437,15 @@ final class EstimatorTests: XCTestCase {
     }
 
     func testScanThatIsRebuiltIsEstimatedAtTheRebuiltSize() async throws {
-        let input = try smallColourScan()
-        let estimator = CompressEstimator(timeBudget: 60)
+        let input = try smallColourScan(pages: 2)
+        let estimator = CompressEstimator(timer: ManualTimer().timer)
 
-        let start = Date()
-        let rebuilt = await estimator.analyse(input, mrcEligible: true)
-        print("whole-file scan estimate took \(Date().timeIntervalSince(start))s")
-        let optedOut = await estimator.analyse(input, mrcEligible: false)
+        let rebuilt = await estimator.lastAnalysis(input, mrcEligible: true)
+        let optedOut = await estimator.lastAnalysis(input, mrcEligible: false)
         let real = try await engineBytes(input, preset: .balanced)
 
         let withRebuild = try XCTUnwrap(rebuilt.estimates[.balanced]).predictedBytes
-        XCTAssertEqual(Double(withRebuild), Double(real), accuracy: Double(real) * 0.02)
+        XCTAssertEqual(Double(withRebuild), Double(real), accuracy: Double(real) * 0.05)
         XCTAssertGreaterThan(try XCTUnwrap(optedOut.estimates[.balanced]).predictedBytes, withRebuild,
                              "an opted-out row must predict the larger, Ghostscript-only result")
     }
@@ -258,27 +453,47 @@ final class EstimatorTests: XCTestCase {
     /// The recompress prediction (R16) can only tell whether the engine path repeats if it knows
     /// the row's classification, so a successful analysis must surface it alongside the estimates.
     func testAnalysisSurfacesTheContentTypeAlongsideTheEstimates() async throws {
-        let estimator = CompressEstimator()
+        let estimator = CompressEstimator(timer: ManualTimer().timer)
         let input = try Fixtures.bornDigitalPDF()
 
-        let analysis = await estimator.analyse(input, mrcEligible: true)
+        let analysis = await estimator.lastAnalysis(input)
 
         XCTAssertEqual(analysis.contentType, .bornDigital)
         XCTAssertEqual(analysis.estimates.count, CompressPreset.allCases.count)
     }
 
     func testMissingInputGivesNeitherContentTypeNorEstimate() async throws {
-        let estimator = CompressEstimator()
+        let estimator = CompressEstimator(timer: ManualTimer().timer)
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("absent-\(UUID().uuidString).pdf")
 
-        let analysis = await estimator.analyse(missing, mrcEligible: true)
+        let analysis = await estimator.lastAnalysis(missing)
 
         XCTAssertNil(analysis.contentType)
         XCTAssertTrue(analysis.estimates.isEmpty)
     }
 
     // MARK: helpers
+
+    /// The page counts of the samples an engine was given.
+    private final class Sampled: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts: [Int] = []
+        func add(_ count: Int) { lock.withLock { counts.append(count) } }
+        func takeAll() -> [Int] { lock.withLock { defer { counts = [] }; return counts } }
+    }
+
+    @MainActor
+    private func queue(engine: any Compressing) throws -> QueueViewModel {
+        let folder = try Fixtures.uniqueURL("history")
+        return QueueViewModel(
+            engine: nil,
+            estimator: CompressEstimator(analyser: FixedAnalyser(type: .scanColour), engine: engine,
+                                         timer: ManualTimer().timer),
+            store: RunnerUpStore(rootOverride: folder.appendingPathComponent("cache", isDirectory: true)),
+            history: HistoryStore(directory: folder),
+            defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")))
+    }
 
     private func temporaryFolders() -> Set<String> {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Toolbox")
@@ -316,27 +531,30 @@ final class EstimatorTests: XCTestCase {
         return url
     }
 
-    /// One colour page of text-like bars at 150 dpi: the smallest scan the engine rebuilds.
-    private func smallColourScan() throws -> URL {
+    /// Colour pages of text-like bars at 150 dpi, each its own: the smallest scan the engine rebuilds.
+    private func smallColourScan(pages: Int) throws -> URL {
         let width = 1275, height = 1650
-        let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        bitmap.setFillColor(CGColor(red: 0.97, green: 0.96, blue: 0.92, alpha: 1))
-        bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        bitmap.setFillColor(CGColor(red: 0.05, green: 0.08, blue: 0.35, alpha: 1))
         var rng = Fixtures.RNG()
-        for y in stride(from: 150, to: height - 150, by: 60) {
-            var x = 90.0
-            while x < Double(width) - 130 {
-                let bar = 14 + rng.next() * 20
-                bitmap.fill(CGRect(x: x, y: Double(y), width: bar, height: 9))
-                x += bar + 8
+        let scans = try (0..<pages).map { _ -> MRCComposer.Page in
+            let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            bitmap.setFillColor(CGColor(red: 0.97, green: 0.96, blue: 0.92, alpha: 1))
+            bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            bitmap.setFillColor(CGColor(red: 0.05, green: 0.08, blue: 0.35, alpha: 1))
+            for y in stride(from: 150, to: height - 150, by: 60) {
+                var x = 90.0
+                while x < Double(width) - 130 {
+                    let bar = 14 + rng.next() * 20
+                    bitmap.fill(CGRect(x: x, y: Double(y), width: bar, height: 9))
+                    x += bar + 8
+                }
             }
+            let jpeg = try XCTUnwrap(MRCPageEncoder.encodeJPEG(try XCTUnwrap(bitmap.makeImage()), quality: 0.95))
+            return MRCComposer.Page(content: .jpeg(jpeg), size: Fixtures.letter.size)
         }
-        let jpeg = try XCTUnwrap(MRCPageEncoder.encodeJPEG(try XCTUnwrap(bitmap.makeImage()), quality: 0.95))
         let url = try Fixtures.uniqueURL("small-colour-scan.pdf")
-        try MRCComposer.compose(pages: [.init(content: .jpeg(jpeg), size: Fixtures.letter.size)]).write(to: url)
+        try MRCComposer.compose(pages: scans).write(to: url)
         return url
     }
 

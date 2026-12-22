@@ -22,84 +22,108 @@ extension PDFService: PDFAnalysing {}
 /// Predicts a compressed file's size **before** the run, so the batch UI can show "~2.1 MB" next
 /// to a queued file.
 ///
-/// The prediction is measured, not assumed: the real engine compresses two sample pages (or the
-/// whole of a small file) and the source size is scaled by what that achieved. Time-boxed: on
-/// overrun, cancellation or any failure there is no estimate at all rather than a guess.
+/// The prediction is measured, not assumed: the real engine compresses a sample page or two (or the
+/// whole of a small file) and the source size is scaled by what that achieved. Time-boxed: a quality
+/// not measured in time has no estimate at all rather than a guess.
 struct CompressEstimator {
+    /// Calls back once a number of seconds have passed, unless what it returns is called first.
+    typealias Timer = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> @Sendable () -> Void
+
     private let analyser: PDFAnalysing
     private let timeBudget: TimeInterval
     private let engine: (any Compressing)?
+    private let timer: Timer
 
-    /// - Parameter engine: what compresses the sample; nil means the real engine.
-    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 10,
-         engine: (any Compressing)? = nil) {
+    /// How long stopped work may keep its slot. Ghostscript and a page being rebuilt end well
+    /// inside this, so only a file that hangs outlasts it.
+    static let stoppingGrace: TimeInterval = 60
+
+    /// - Parameters:
+    ///   - engine: what compresses the sample; nil means the real engine.
+    ///   - timer: what the time limits are measured with; a test passes its own.
+    init(analyser: PDFAnalysing = PDFService(), timeBudget: TimeInterval = 30,
+         engine: (any Compressing)? = nil, timer: @escaping Timer = CompressEstimator.wallClock) {
         self.analyser = analyser
         self.timeBudget = timeBudget
         self.engine = engine ?? (try? GhostscriptRunner()).map { CompressEngine(runner: $0) }
+        self.timer = timer
     }
 
-    /// A single analysis pass's result: the per-preset predictions, and the document's
-    /// classification. The classification is nil when it failed or did not arrive within the time
-    /// box, so a caller that reasons about the engine path must not assume one. There can be a
+    static let wallClock: Timer = { seconds, fire in
+        let item = DispatchWorkItem(block: fire)
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+        return { item.cancel() }
+    }
+
+    /// What is known about a file so far: its classification, and the predictions of the presets
+    /// measured. The classification is nil when it failed or did not arrive within the time box, so
+    /// a caller that reasons about the engine path must not assume one. There can be a
     /// classification and no estimates.
     struct Analysis {
-        let contentType: PDFContentType?
-        let estimates: [CompressPreset: SizeEstimate]
+        var contentType: PDFContentType?
+        var estimates: [CompressPreset: SizeEstimate] = [:]
+        /// Nothing more is coming: a preset without an estimate will not get one.
+        var isFinal = false
     }
 
-    /// Predictions for EVERY preset, from a single analysis pass, so that switching preset is a
-    /// dictionary lookup rather than a fresh analysis.
+    /// The classification as soon as it is known, then again with each preset's prediction as it is
+    /// measured, `first` ahead of the others. The stream ends when all are done, or when the time
+    /// box, which does not count waiting in line, runs out.
     ///
     /// Cancelling the calling task stops the sample, Ghostscript included.
     ///
-    /// - Parameter mrcEligible: the row's `rebuildScan` override, defaulted to `true` where the
-    ///   user has expressed no preference. Deliberately has NO default: the opt-out is only honest
-    ///   if every call site states it.
-    func analyse(_ input: URL, mrcEligible: Bool) async -> Analysis {
-        // A stream rather than the task's value: awaiting the value would raise the sample's
-        // priority to the caller's.
-        let results = AsyncStream<Analysis> { continuation in
+    /// - Parameters:
+    ///   - mrcEligible: the row's `rebuildScan` override, defaulted to `true` where the user has
+    ///     expressed no preference. Deliberately has NO default: the opt-out is only honest if every
+    ///     call site states it.
+    func analyse(_ input: URL, mrcEligible: Bool, first: CompressPreset) -> AsyncStream<Analysis> {
+        AsyncStream { continuation in
             let work = Task.detached(priority: .utility) {
-                await Self.slots.acquire()
-                if !Task.isCancelled {
-                    await timeBoxed { await measure(input, mrcEligible: mrcEligible) { continuation.yield($0) } }
+                var spent: TimeInterval = 0
+                let inspected = await Self.inspections.hold(grace: Self.stoppingGrace, timer: timer) {
+                    let start = DispatchTime.now()
+                    defer { spent = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9 }
+                    return await within(timeBudget, of: continuation) { await inspect(input) }
                 }
-                await Self.slots.release()
+                if let (pages, type) = inspected ?? nil {
+                    continuation.yield(Analysis(contentType: type))
+                    _ = await Self.samples.hold(grace: Self.stoppingGrace, timer: timer) {
+                        await within(max(0, timeBudget - spent), of: continuation) {
+                            await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
+                                          first: first) { continuation.yield($0) }
+                        }
+                    }
+                }
                 continuation.finish()
             }
             continuation.onTermination = { _ in work.cancel() }
         }
-        var latest = Analysis(contentType: nil, estimates: [:])
-        for await result in results { latest = result }
-        return latest
     }
 
-    /// Cancels `work` once the time box, counted from now, runs out.
-    private func timeBoxed(_ work: @escaping @Sendable () async -> Void) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await work() }
-            group.addTask { try? await Task.sleep(nanoseconds: UInt64(timeBudget * 1_000_000_000)) }
-            await group.next()
-            group.cancelAll()
-        }
+    /// Ends the stream, and so cancels the work, once `seconds` run out. The stream does not wait
+    /// for the work to stop: a call into PDFKit cannot be cancelled.
+    private func within<T>(_ seconds: TimeInterval, of stream: AsyncStream<Analysis>.Continuation,
+                           _ work: () async -> T) async -> T {
+        let callOff = timer(seconds) { stream.finish() }
+        defer { callOff() }
+        return await work()
     }
 
-    /// Reports the classification as soon as it is known, then again with the estimates. Nothing
-    /// is reported once the task is cancelled.
-    private func measure(_ input: URL, mrcEligible: Bool,
-                         report: (Analysis) -> Void) async {
-        let inputSize = Self.fileSize(input)
+    private func inspect(_ input: URL) async -> (pages: Int, type: PDFContentType)? {
         let analyser = self.analyser
-        let inspected = await Self.offPool {
-            () -> (pages: Int, type: PDFContentType)? in
-            guard inputSize > 0, let pages = try? analyser.pageCount(input),
+        return await Self.offPool {
+            guard Self.fileSize(input) > 0, let pages = try? analyser.pageCount(input),
                   let type = try? analyser.classify(input) else { return nil }
             return (pages, type)
         }
-        guard let (pageCount, contentType) = inspected, !Task.isCancelled else { return }
-        report(Analysis(contentType: contentType, estimates: [:]))
-        guard let engine else { return }
+    }
 
+    /// Reports after each preset. The engine is never started once the task is cancelled.
+    private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
+                         first: CompressPreset,
+                         report: (Analysis) -> Void) async {
+        guard let engine else { return }
+        let inputSize = Self.fileSize(input)
         let fm = FileManager.default
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true)
@@ -108,15 +132,14 @@ struct CompressEstimator {
             try fm.createDirectory(at: work, withIntermediateDirectories: true,
                                    attributes: [.posixPermissions: 0o700])
             var sample = input
-            // A small file is cheap to run whole, and a sample's fixed overhead would skew it.
-            if pageCount > Self.samplePageCount, inputSize >= Self.smallFileBytes {
-                sample = work.appendingPathComponent("sample.pdf")
-                let target = sample
-                guard await Self.offPool({ Self.writeSample(of: input, type: contentType, to: target) })
-                else { return }
+            if pageCount > 1 {
+                guard let written = await Self.offPool({
+                    Self.sample(of: input, size: inputSize, type: type, mrcEligible: mrcEligible, in: work)
+                }) else { return }
+                sample = written
             }
-            var estimates: [CompressPreset: SizeEstimate] = [:]
-            for preset in CompressPreset.allCases {
+            var analysis = Analysis(contentType: type)
+            for preset in [first] + CompressPreset.allCases.filter({ $0 != first }) {
                 try Task.checkCancellation()
                 // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
                 let outcome = try await EngineWork.$qos.withValue(.utility) {
@@ -127,10 +150,9 @@ struct CompressEstimator {
                 }
                 let ratio = Double(outcome.finalBytes) / Double(outcome.originalBytes)
                 let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
-                estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)
+                analysis.estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)
+                report(analysis)
             }
-            try Task.checkCancellation()
-            report(Analysis(contentType: contentType, estimates: estimates))
         } catch {
             return
         }
@@ -138,23 +160,31 @@ struct CompressEstimator {
 
     // MARK: sampling
 
-    private static let samplePageCount = 2
     private static let smallFileBytes = 500_000
 
-    /// Writes the sample pages of `input` to `output`; false when it cannot.
-    private static func writeSample(of input: URL, type: PDFContentType, to output: URL) -> Bool {
-        guard let document = PDFDocument(url: input), !document.isLocked else { return false }
+    /// The file to compress in place of `input`: a few of its pages written to `folder`, or `input`
+    /// itself where that is as cheap. Nil when no sample would tell its size.
+    private static func sample(of input: URL, size: Int, type: PDFContentType, mrcEligible: Bool,
+                               in folder: URL) -> URL? {
+        guard let document = PDFDocument(url: input), !document.isLocked else { return nil }
+        let isRebuilt = mayRebuild(document, type: type, mrcEligible: mrcEligible)
+        // Rebuilding a page takes seconds, and the pages of a scan are much alike.
+        let count = isRebuilt ? 1 : 2
+        guard document.pageCount > count else { return input }
+        // A small file is cheap to run whole, and a sample's fixed overhead would skew it.
+        if size < smallFileBytes, !isRebuilt { return input }
+
         let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
-        guard pages.count == document.pageCount, !pages.isEmpty else { return false }
+        guard pages.count == document.pageCount else { return nil }
 
         let sample = PDFDocument()
-        for index in sampleIndices(weights: pages.map(weight(of:))) {
-            guard let copy = pages[index].copy() as? PDFPage else { return false }
+        for index in sampleIndices(weights: pages.map(weight(of:)), count: count) {
+            guard let copy = pages[index].copy() as? PDFPage else { return nil }
             sample.insert(copy, at: sample.pageCount)
         }
         // The engine never rebuilds a bookmarked document, so a bookmark keeps the sample on the
         // Ghostscript path when the whole file would stay on it.
-        if !mayRebuild(document, pages: pages, type: type), let first = sample.page(at: 0) {
+        if !isRebuilt, let first = sample.page(at: 0) {
             let root = PDFOutline()
             let child = PDFOutline()
             child.label = "1"
@@ -162,16 +192,17 @@ struct CompressEstimator {
             root.insertChild(child, at: 0)
             sample.outlineRoot = root
         }
-        return sample.write(to: output)
+        let output = folder.appendingPathComponent("sample.pdf")
+        return sample.write(to: output) ? output : nil
     }
 
-    /// The pages at the middle of each equal share of the document's weight, so that pages with
-    /// pictures are sampled wherever they sit.
-    private static func sampleIndices(weights: [Int]) -> [Int] {
+    /// The pages at the middle of each of `count` equal shares of the document's weight, so that
+    /// pages with pictures are sampled wherever they sit.
+    private static func sampleIndices(weights: [Int], count: Int) -> [Int] {
         let total = Double(weights.reduce(0, +))
         var chosen: Set<Int> = []
-        for share in 0..<samplePageCount {
-            let target = (Double(share) + 0.5) / Double(samplePageCount) * total
+        for share in 0..<count {
+            let target = (Double(share) + 0.5) / Double(count) * total
             var sum = 0.0
             if let index = weights.firstIndex(where: { sum += Double($0); return sum >= target }) {
                 chosen.insert(index)
@@ -181,18 +212,11 @@ struct CompressEstimator {
     }
 
     /// Whether the engine could rebuild the whole document, which a sample of it cannot tell.
-    private static func mayRebuild(_ document: PDFDocument, pages: [PDFPage],
-                                   type: PDFContentType) -> Bool {
-        guard document.outlineRoot == nil else { return false }
+    private static func mayRebuild(_ document: PDFDocument, type: PDFContentType, mrcEligible: Bool) -> Bool {
         switch type {
-        case .scanColour:
-            return pages.count <= CompressEngine.maxMRCPages
-                && pages.allSatisfy { MRCClassifier.structure(of: $0) == .simpleSingleImage }
-        case .scanBilevel:
-            return pages.count <= CompressEngine.maxBilevelPages
-                && pages.allSatisfy { $0.annotations.isEmpty }
-        case .bornDigital, .mixedColour:
-            return false
+        case .scanColour: return mrcEligible && CompressEngine.canRebuildMRC(document)
+        case .scanBilevel: return CompressEngine.canRebuildBilevel(document)
+        case .bornDigital, .mixedColour: return false
         }
     }
 
@@ -246,8 +270,13 @@ struct CompressEstimator {
     /// file, and a big drop must not make the Mac busy.
     static let maxConcurrentEstimates = 2
 
-    /// Static so the bound holds across estimator instances.
-    private static let slots = SampleSlots(free: maxConcurrentEstimates)
+    /// Most files classified at once. Apart from the samples, so that what a file is never waits
+    /// for another file's sizes.
+    static let maxConcurrentInspections = 4
+
+    /// Static so the bounds hold across estimator instances.
+    private static let samples = Slots(count: maxConcurrentEstimates)
+    private static let inspections = Slots(count: maxConcurrentInspections)
 
     /// Keeps blocking PDF work off the cooperative pool, at the sample's low priority.
     private static func offPool<T>(_ work: @escaping () -> T) async -> T {
@@ -261,29 +290,54 @@ struct CompressEstimator {
     }
 }
 
-/// A first-come, first-served count of free sample slots. A cancelled waiter still takes its turn
-/// and hands the slot straight back.
-private actor SampleSlots {
-    private var free: Int
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+/// First-come, first-served slots.
+private final class Slots: @unchecked Sendable {
+    private let count: Int
+    private let lock = NSLock()
+    private var held: Set<UUID> = []
+    private var waiting: [CheckedContinuation<UUID, Never>] = []
 
-    init(free: Int) {
-        self.free = free
+    init(count: Int) {
+        self.count = count
     }
 
-    func acquire() async {
-        if free > 0 {
-            free -= 1
-            return
+    /// Runs `work` in a slot once one is free; nil, without running it, if the task is cancelled by
+    /// then. The slot is given back when the work ends, or `grace` after it was cancelled if it is
+    /// still not over, so that work that never ends cannot keep a slot for ever.
+    func hold<T>(grace: TimeInterval, timer: CompressEstimator.Timer,
+                 _ work: () async -> T) async -> T? {
+        let slot = await take()
+        defer { giveBack(slot) }
+        guard !Task.isCancelled else { return nil }
+        return await withTaskCancellationHandler {
+            await work()
+        } onCancel: {
+            _ = timer(grace) { self.giveBack(slot) }
         }
-        await withCheckedContinuation { waiting.append($0) }
     }
 
-    func release() {
-        if waiting.isEmpty {
-            free += 1
-        } else {
-            waiting.removeFirst().resume()
+    private func take() async -> UUID {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                waiting.append(continuation)
+                fill()
+            }
+        }
+    }
+
+    /// Does nothing for a slot already given back.
+    private func giveBack(_ slot: UUID) {
+        lock.withLock {
+            held.remove(slot)
+            fill()
+        }
+    }
+
+    private func fill() {
+        while held.count < count, !waiting.isEmpty {
+            let slot = UUID()
+            held.insert(slot)
+            waiting.removeFirst().resume(returning: slot)
         }
     }
 }

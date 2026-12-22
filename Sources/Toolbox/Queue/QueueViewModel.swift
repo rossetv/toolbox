@@ -2203,14 +2203,23 @@ final class QueueViewModel: ObservableObject {
 
         estimationTasks[job.id] = Task { [weak self] in
             guard let self else { return }
-            let analysis = await self.estimator.analyse(job.url, mrcEligible: mrcEligible)
+            var latest = CompressEstimator.Analysis()
+            for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
+                                                         first: self.effectivePreset(for: job.id)) {
+                latest = analysis
+                // A row being priced again keeps its old figures until there is a new one.
+                if self.analyses[job.id] == nil || !latest.estimates.isEmpty { self.analyses[job.id] = latest }
+                self.inspections[job.id]?.contentType = latest.contentType
+                self.publishJobs()
+            }
             guard !Task.isCancelled else { return }
-            self.analyses[job.id] = analysis
+            latest.isFinal = true
+            self.analyses[job.id] = latest
             // Inspection's second pass (spec §6.6): the classification behind the Ready screen's
             // meta line only exists once this analysis lands, and it can legitimately never land
             // (the analysis is time-boxed). The two writes race in either order — the inspection
             // reads `analyses` when it lands first, this patches it when it lands second.
-            self.inspections[job.id]?.contentType = analysis.contentType
+            self.inspections[job.id]?.contentType = latest.contentType
             self.analysingIDs.remove(job.id)
             self.estimationTasks[job.id] = nil
             self.publishJobs()
