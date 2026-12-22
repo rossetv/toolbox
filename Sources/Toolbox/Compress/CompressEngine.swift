@@ -515,7 +515,8 @@ struct CompressEngine {
         guard carriesOver(document, maxPages: maxBilevelPages) else { return false }
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
-            return document.page(at: $0)?.annotations.isEmpty == true
+            guard let page = document.page(at: $0) else { return false }
+            return page.annotations.isEmpty && isMeasuredInPoints(page)
         }
     }
 
@@ -527,8 +528,17 @@ struct CompressEngine {
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
             guard let page = document.page(at: $0) else { return false }
-            return MRCClassifier.structure(of: page) == .simpleSingleImage
+            return MRCClassifier.structure(of: page) == .simpleSingleImage && isMeasuredInPoints(page)
         }
+    }
+
+    /// False for a page with a `/UserUnit` of its own. A rebuilt page would come out at another size
+    /// on paper, and its resolution would be judged wrongly.
+    private static func isMeasuredInPoints(_ page: PDFPage) -> Bool {
+        var unit: CGPDFReal = 1
+        guard let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit) else { return true }
+        return unit == 1
     }
 
     /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document

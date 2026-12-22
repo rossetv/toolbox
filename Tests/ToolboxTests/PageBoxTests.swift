@@ -97,4 +97,19 @@ final class PageBoxTests: XCTestCase {
         XCTAssertEqual(outcome.shippedVariant, .mrc)
         try assertShowsWhatItsSourceShows(output, input, "colour")
     }
+
+    // MARK: - Size on paper
+
+    func testAPageMeasuredInLargerUnitsKeepsItsSizeOnPaper() async throws {
+        for colour in [false, true] {
+            let input = try scan(colour: colour, extra: "/UserUnit 2")
+            let (outcome, output) = try await compress(input, .smallestSize)
+            XCTAssertEqual(outcome.shippedVariant, .plain)
+            let page = try onlyPage(output)
+            var unit: CGPDFReal = 1
+            if let dictionary = page.pageRef?.dictionary { CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit) }
+            XCTAssertEqual(page.bounds(for: .mediaBox).width * unit, ShiftedPages.size.width * 2, accuracy: 0.5,
+                           "colour \(colour)")
+        }
+    }
 }
