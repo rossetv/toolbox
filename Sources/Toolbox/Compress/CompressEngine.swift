@@ -183,7 +183,7 @@ struct CompressEngine {
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
         // The rebuilds read the staged copy page by page, and it can be parked as the "original".
-        if PDFDocument(url: input)?.hasMisplacedPages() == true {
+        if PDFDocument.isLinearised(input), PDFDocument(url: input)?.hasMisplacedPages() == true {
             try PDFDocument.dataWithoutHints(input).write(to: workIn)
         } else {
             try fm.copyItem(at: input, to: workIn)

@@ -94,7 +94,7 @@ struct PDFService {
     }
 
     func pageHasText(_ url: URL, index: Int) throws -> Bool {
-        guard let doc = PDFDocument.inPageOrder(url) else { throw PDFServiceError.cannotOpen }
+        guard let doc = PDFDocument.inPageOrder(url, page: index) else { throw PDFServiceError.cannotOpen }
         guard index >= 0, index < doc.pageCount, let page = doc.page(at: index) else {
             throw PDFServiceError.pageOutOfRange
         }

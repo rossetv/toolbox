@@ -25,13 +25,15 @@ struct OutputValidator {
 
     func validate(input: URL, output: URL, samplePages: Int = 3) throws -> Bool {
         // An input that cannot be read in order is still a fair, if weaker, reference.
-        guard let inputDoc = PDFDocument.inPageOrder(input) ?? PDFDocument(url: input),
+        // Only a wrong hint table can be put right, and checking every page of a long file is slow.
+        let orderedInput = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
+        guard let inputDoc = orderedInput ?? PDFDocument(url: input),
               let outputDoc = PDFDocument(url: output) else {
             return false
         }
         guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount,
               outputDoc.attachedFileCount >= inputDoc.attachedFileCount,
-              !outputDoc.hasMisplacedPages() else {
+              !(PDFDocument.isLinearised(output) && outputDoc.hasMisplacedPages()) else {
             return false
         }
 

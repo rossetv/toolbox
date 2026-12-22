@@ -20,12 +20,22 @@ extension PDFDocument {
     ///
     /// - Parameter sample: check only the pages `PDFService.sampleIndices` picks for this sample
     ///   size, for a caller that reads no others. Looking up every page of a long document is slow.
-    static func inPageOrder(_ url: URL, sample: Int? = nil) -> PDFDocument? {
+    /// - Parameter page: check only the page at this index.
+    static func inPageOrder(_ url: URL, sample: Int? = nil, page: Int? = nil) -> PDFDocument? {
         guard let document = PDFDocument(url: url) else { return nil }
-        guard document.hasMisplacedPages(sample: sample) else { return document }
+        guard document.hasMisplacedPages(sample: sample, page: page) else { return document }
         guard let data = try? dataWithoutHints(url), let reread = PDFDocument(data: data),
-              !reread.hasMisplacedPages(sample: sample) else { return nil }
+              !reread.hasMisplacedPages(sample: sample, page: page) else { return nil }
         return reread
+    }
+
+    /// Whether the file may hold a hint table, which only a linearised one does. It says so in its
+    /// first object, and still does after something was appended to it.
+    static func isLinearised(_ url: URL) -> Bool {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        guard let head = try? file.read(upToCount: 1024) else { return false }
+        return head.range(of: Data("/Linearized".utf8)) != nil
     }
 
     /// The file's bytes plus one newline. A linearised file states its own length, so readers
@@ -39,10 +49,11 @@ extension PDFDocument {
     /// Whether PDFKit returns, at any checked index, another page than the page tree holds there.
     /// False when the tree cannot be read, or disagrees with PDFKit on the number of pages: there
     /// is then nothing sound to compare with.
-    func hasMisplacedPages(sample: Int? = nil) -> Bool {
+    func hasMisplacedPages(sample: Int? = nil, page only: Int? = nil) -> Bool {
         guard let expected = pageTreeLeaves() else { return false }
-        let indices = PDFService.sampleIndices(count: pageCount, sample: sample ?? pageCount)
-        return indices.contains { index in
+        let indices = only.map { [$0] }
+            ?? PDFService.sampleIndices(count: pageCount, sample: sample ?? pageCount)
+        return indices.filter(expected.indices.contains).contains { index in
             autoreleasepool { page(at: index)?.pageRef?.dictionary != expected[index] }
         }
     }
