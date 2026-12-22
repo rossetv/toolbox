@@ -206,9 +206,10 @@ struct QueueRowsView: View {
                 return AnyView(HStack(spacing: 9) {
                     column
                     StatusIndicator(kind: kind)
-                })
+                }
+                .accessibilityHidden(true))
             } else {
-                return AnyView(column)
+                return AnyView(column.accessibilityHidden(true))
             }
         case .status(let text, let kind):
             return AnyView(HStack(spacing: 9) {
@@ -216,7 +217,8 @@ struct QueueRowsView: View {
                     Text(text).themeFont(statusTextFont(kind)).foregroundStyle(statusTextColor(kind))
                 }
                 StatusIndicator(kind: kind)
-            })
+            }
+            .accessibilityHidden(true))
         case .problem(let primary, let link):
             return AnyView(HStack(spacing: 10) {
                 if let primary {
@@ -238,6 +240,7 @@ struct QueueRowsView: View {
         case .skipped(let onUndo):
             return AnyView(HStack(spacing: 10) {
                 Text("Skipped").themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                    .accessibilityHidden(true)
                 if let onUndo {
                     LinkButton(title: onUndo.title, action: onUndo.action)
                 }

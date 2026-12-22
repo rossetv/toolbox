@@ -527,7 +527,8 @@ private struct OptionalPopover: ViewModifier {
     }
 }
 
-/// What VoiceOver says and can do on a row, beyond its name and description.
+/// What VoiceOver says and can do on a row's name, beyond the name and description. Whoever
+/// sets `value` hides the trailing texts it repeats.
 struct RowSpeech {
     struct Action {
         let title: String
@@ -628,7 +629,9 @@ struct QueueRow<Trailing: View>: View {
                 .buttonStyle(MotionButtonStyle())
                 .clearsClickFocus()
                 .pointingHandCursor()
-                .accessibilityLabel("Choose a version, \(versionsCapsuleTitle)")
+                // The count is already in the row's spoken value; Voice Control still takes it.
+                .accessibilityLabel("Choose a version")
+                .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
                 .modifier(OptionalPopover(isPresented: versionsPopoverPresented, content: versionsPopoverContent))
             }
             trailing()
@@ -679,9 +682,9 @@ struct QueueRow<Trailing: View>: View {
                 Button("Remove", role: .destructive, action: onRemove)
             }
         }
-        // Stands in for the whole row. Combining the children instead made the first button
-        // among them the row's press, which could remove or skip the file.
-        .accessibilityRepresentation { spokenRow }
+        // Contained, never combined: combining makes the first button among the children the
+        // row's press, which could remove or skip the file.
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
@@ -729,6 +732,7 @@ struct QueueRow<Trailing: View>: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .accessibilityRepresentation { spokenRow }
     }
 
     /// Marked, hovered or focused — and it stays shown while its own popover is open even after
