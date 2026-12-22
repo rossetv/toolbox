@@ -275,6 +275,30 @@ final class ToolQueueTests: XCTestCase {
         watcher.cancel()
     }
 
+    func testRowAddedMidRunFillsAFreeSlotWhileOthersStillRun() async {
+        let queue = ToolQueue()
+        queue.add(urls(1, "free-slot"))
+        let gate = Gate()
+        let firstStarted = XCTestExpectation(description: "first job started")
+        let lateStarted = XCTestExpectation(description: "latecomer started")
+        let first = queue.jobs[0].id
+
+        let handle = Task {
+            await queue.run({ job, _ in
+                (job.id == first ? firstStarted : lateStarted).fulfill()
+                await gate.wait()
+                return JobResult(.compressed(before: 10, after: 5))
+            }, maxConcurrent: 2)
+        }
+
+        await fulfillment(of: [firstStarted], timeout: 5)
+        queue.add(urls(1, "latecomer"))
+        await fulfillment(of: [lateStarted], timeout: 2)
+
+        await gate.open()
+        await handle.value
+    }
+
     /// A skipped row is excluded from the run by the type that owns the state: it is never
     /// launched, so it never flashes `.running` and stays exactly as the user left it.
     func testSkippedJobsAreNeverLaunched() async {

@@ -43,10 +43,12 @@ final class ToolQueue: ObservableObject {
     @Published private(set) var jobs: [ToolJob] = []
 
     private var runTask: Task<Void, Never>?
+    /// Wakes the live batch's launch loop: `true` when a job ends, `false` when rows are added.
+    private var wake: AsyncStream<Bool>.Continuation?
 
     /// Accepted at any time, a live batch included (spec §6.5). `execute`'s launch loop re-polls
-    /// the queue as each job finishes rather than working from a snapshot taken at `run`'s start,
-    /// so a row added mid-batch is picked up by the batch it landed in. The one window this cannot
+    /// the queue on every add and as each job finishes rather than working from a snapshot taken
+    /// at `run`'s start, so a row added mid-batch fills a free slot at once. The one window this cannot
     /// reach is an add that lands after the last running job has already completed: the batch is
     /// over by then, and the row simply stays `.queued` as pending work for the next Start.
     ///
@@ -55,6 +57,7 @@ final class ToolQueue: ObservableObject {
     /// guard.
     func add(_ urls: [URL]) {
         jobs.append(contentsOf: urls.map(ToolJob.init(url:)))
+        wake?.yield(false)
     }
 
     /// Point a row at a different file and return it to the start of its life — the "Find it…"
@@ -129,22 +132,28 @@ final class ToolQueue: ObservableObject {
         // mid-flight goes back to `.queued` by design, and without this it would be picked up
         // again by the very batch that was cancelling it.
         var launched: Set<ToolJob.ID> = []
-        var free = maxConcurrent
+        var running = 0
+        let (events, signal) = AsyncStream.makeStream(of: Bool.self)
+        wake = signal
+        defer { wake = nil }
 
-        await withTaskGroup(of: Void.self) { group in
-            // Sliding window: keep at most `maxConcurrent` in flight; launch the next as each
-            // finishes (NOT add-all, which would ignore the cap).
+        await withDiscardingTaskGroup { group in
+            // Sliding window: keep at most `maxConcurrent` in flight (NOT add-all, which would
+            // ignore the cap). Waiting on the events, not on the group, lets an add fill an idle
+            // slot while other jobs are still running. Cancellation ends the stream.
+            var iterator = events.makeAsyncIterator()
             while true {
-                while free > 0, !Task.isCancelled,
+                while running < maxConcurrent, !Task.isCancelled,
                       let id = self.nextQueuedID(excluding: launched, skipping: skipping) {
                     launched.insert(id)
-                    free -= 1
+                    running += 1
                     group.addTask { [weak self] in
                         await self?.process(id: id, body: body)
+                        signal.yield(true)
                     }
                 }
-                guard await group.next() != nil else { break }
-                free += 1
+                guard running > 0, let slotFreed = await iterator.next() else { break }
+                if slotFreed { running -= 1 }
             }
         }
     }
