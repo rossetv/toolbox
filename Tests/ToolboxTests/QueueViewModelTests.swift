@@ -2322,16 +2322,20 @@ final class QueueViewModelTests: XCTestCase {
     /// moment the batch ends.
     func testAFailedQueuedRowStillCountsTowardTheProgressBar() async throws {
         let env = try HeavyEnv()
-        let model = env.model
         let gate = Gate()
+        // By name: the bar weighs files by size, and which one reaches the engine first varies.
+        let engine = FailingOn(name: env.input.lastPathComponent, base: env.stub)
         env.stub.gate = gate
-        env.stub.throwOnCall = 1
+        let root = env.storeRoot.deletingLastPathComponent()
+        let model = QueueViewModel(engine: engine, ocrEngine: nil,
+                                   store: RunnerUpStore(rootOverride: env.storeRoot),
+                                   history: HistoryStore(directory: root.appendingPathComponent("history-2")))
+        model.outputFolder = env.model.outputFolder
         model.add([env.input, try Fixtures.bornDigitalPDF()])
         try await waitUntil(timeout: 5) { model.jobs.count == 2 }
         model.compress()
 
-        // The gate holds only the SECOND call: the stub throws before it reaches `gate.wait()`, so
-        // the failing row is the only one that can reach a terminal state here.
+        // The gate holds the other file, so the failing row is the only one that can end here.
         try await waitUntil(timeout: 10) { model.runFinishedCount == 1 }
         XCTAssertNotNil(model.jobs.first { if case .failed = $0.state { return true } else { return false } },
                         "the row the counter moved for is the failed one")
@@ -2801,6 +2805,21 @@ final class QueueViewModelTests: XCTestCase {
     }
 
 
+}
+
+/// Fails the file of one name and hands every other to `base`.
+private struct FailingOn: Compressing {
+    let name: String
+    let base: StubCompressEngine
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        guard input.lastPathComponent != name else { throw CompressError.validationFailed }
+        return try await base.compress(input, preset: preset, to: output, alternateOutput: alternateOutput,
+                                       rebuildScan: rebuildScan, mrcReport: mrcReport, progress: progress)
+    }
 }
 
 /// Halves what it is asked to measure, and never finishes anything else.
