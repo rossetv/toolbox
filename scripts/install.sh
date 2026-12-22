@@ -46,8 +46,9 @@ quit_toolbox() {
 install_app() {
     local source="$1" dest="$2"
     target="$dest/Toolbox.app"
-    staged="$dest/.Toolbox-${workdir##*/}.staged.app"
-    aside="$dest/.Toolbox-${workdir##*/}.aside.app"
+    # The app clears up leftovers of an interrupted install only if they carry a UUID.
+    staged="$dest/.Toolbox-$(uuidgen).staged.app"
+    aside="$dest/.Toolbox-$(uuidgen).aside.app"
 
     { ditto "$source" "$staged" && codesign --verify --deep --strict "$staged"; } ||
         fail "could not copy Toolbox to ${dest}, so nothing was changed. Check the free space and try again."
