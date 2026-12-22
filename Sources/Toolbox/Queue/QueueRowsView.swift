@@ -627,10 +627,9 @@ struct QueueRowsView: View {
 
         var meta: String
         var metaLineLimit: Int? = 2
-        /// `.danger` for a `recompressErrors` note (R12); `.accent` (the `QueueRow` default) for
-        /// every other use — e.g. "Its own settings". Nil when the row has no accent text at all.
-        /// The colour is the register: any but `.accent` is a note about what happened, which gets
-        /// lines of its own and stays while a version is being chosen.
+        /// The colour is the register: `.accent` for a remark such as "Its own settings"; any other
+        /// is a note about what happened (red for a failure), which gets lines of its own and stays
+        /// while a version is being chosen. Nil when the row has no such text.
         var metaAccent: (text: String, colour: Color)? = nil
         var emphasis: QueueRow<AnyView>.Emphasis = .none
         var trailing: Trailing
@@ -954,11 +953,8 @@ struct QueueRowsView: View {
 
     // MARK: done
 
-    /// `recompressErrors` (`QueueViewModel`) rides beside a `.done` row's own meta rather than
-    /// replacing it (R12: an explicit button press — recompress, change-quality re-run, or a
-    /// versions-popover switch — never fails silently, and the row's result stays displayed and
-    /// openable throughout). `metaAccent` is otherwise unused for a `.done` row, so this is the one
-    /// site that needs to know about the dictionary at all.
+    /// The model's note rides beside a finished row's own line rather than replacing it: the row's
+    /// result stays on screen and openable, and a button press never fails silently.
     private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
         guard case .done(let outcome) = job.state else { fatalError("describeDone requires a .done job") }
         let row = model.versions(for: job)
@@ -981,7 +977,9 @@ struct QueueRowsView: View {
         }
         return RowDescriptor(
             meta: words.meta, metaLineLimit: 3,
-            metaAccent: note.map { (text: $0, colour: Theme.Colors.danger) },
+            metaAccent: note.map {
+                (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
+            },
             emphasis: isNote ? .degraded : .none, trailing: trailing, canOpen: true,
             canRemove: isRemovable(job, model: model), controls: state == .working ? .none : .settled,
             capsuleTitle: capsuleTitle(row),

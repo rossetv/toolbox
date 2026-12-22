@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import Combine
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -259,6 +260,33 @@ final class QueueAdmissionTests: XCTestCase {
         let now = try XCTUnwrap(env.model.versions(for: job)?.shipped, file: file, line: line)
         XCTAssertNotEqual(now.url, url, file: file, line: line)
         XCTAssertEqual(try Data(contentsOf: now.url).count, now.bytes, file: file, line: line)
+    }
+
+    func testANoteAboutAKeptFileNamesTheNewOneFirstAndIsNotAFailure() async throws {
+        let (env, job, url) = try await deliveredThenEdited()
+        env.model.preset = .smallestSize
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        func note() throws -> (text: String, colour: Color) {
+            let now = try XCTUnwrap(env.model.jobs.first)
+            return try XCTUnwrap(QueueRowsView.describe(job: now, model: env.model, state: .finished).metaAccent)
+        }
+
+        XCTAssertTrue(try note().text.hasPrefix("The new version is \(new.lastPathComponent)"), try note().text)
+        XCTAssertTrue(try note().text.contains(url.lastPathComponent), try note().text)
+        XCTAssertEqual(try note().colour, Theme.Colors.textSecondary)
+        XCTAssertEqual(env.model.settled.mark, .done, "nothing failed")
+
+        // A switch that fails beside it is a failure.
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+        await env.model.useVersion(.runnerUp, for: job)
+
+        XCTAssertEqual(try note().colour, Theme.Colors.danger)
+        XCTAssertEqual(env.model.settled.mark, .note)
     }
 
     func testAQualityChangeLeavesAnEditedFileAndDeliversUnderANewName() async throws {

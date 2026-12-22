@@ -3287,8 +3287,14 @@ final class QueueViewModel: ObservableObject {
     }
 
     private static func keptNote(_ kept: URL, _ new: URL) -> String {
-        "You changed \(kept.lastPathComponent), so it was left as it is. "
-            + "The new version is \(new.lastPathComponent)."
+        "The new version is \(new.lastPathComponent). "
+            + "You changed \(kept.lastPathComponent), so it was left as it is."
+    }
+
+    /// Whether a row's note reports something that did not happen. Saying only where the new file
+    /// went does not.
+    func noteIsFailure(_ id: ToolJob.ID) -> Bool {
+        recompressErrors[id] != nil && recompressErrors[id] != movedNotes[id]
     }
 
     /// Make the version parked in `slot` the delivered one. A delivered file the user has changed
