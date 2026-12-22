@@ -982,7 +982,12 @@ struct QueueRowsView: View {
         let sizes = model.displayedSizes(for: job) ?? (before: outcome.originalBytes, after: outcome.finalBytes)
         let words = doneWords(job: job, model: model, outcome: outcome, hasNewFile: hasNewFile,
                               sizes: sizes, isWorking: state == .working)
-        let note = model.recompressErrors[job.id]
+        let joined = model.recompressErrors[job.id]
+        // Where a new file went is not a failure: it stays on the neutral line, apart from one.
+        let moved = model.movedNotes[job.id].flatMap { moved in
+            joined.flatMap { $0 != moved && $0.hasPrefix(moved) ? moved : nil }
+        }
+        let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
         let isNote = words.isNote || note != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 
@@ -998,7 +1003,7 @@ struct QueueRowsView: View {
         let retry = !model.canRetryRead(job.id) ? nil
             : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: words.meta, metaLineLimit: 3,
+            meta: moved.map { "\(words.meta)\n\($0)" } ?? words.meta, metaLineLimit: moved == nil ? 3 : nil,
             metaAccent: note.map {
                 (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
             },

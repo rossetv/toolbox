@@ -851,7 +851,7 @@ final class QueueViewModelTests: XCTestCase {
         // The failed switch is an explicit button press that must not fail silently (R12) — the
         // row keeps a note explaining it, exactly like the instant-swap path's own failure message.
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(model.preset.title) version. Try again.")
+                       "Switch failed — kept your Rebuilt version. Try again.")
     }
 
     /// A re-run switch that DOES land must clear any stale failure note left by a previous
@@ -1653,7 +1653,7 @@ final class QueueViewModelTests: XCTestCase {
         // for the run's duration, R9) — the load-bearing check here is `recompressErrors` itself,
         // not the derived arming state.
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "the failed switch's note must survive the SAME press's compress() call")
 
@@ -1662,7 +1662,7 @@ final class QueueViewModelTests: XCTestCase {
         try Fixtures.denyingNewEntries(false, at: outputFolder)
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "and survive to the run's end too")
     }
@@ -2654,7 +2654,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.shipped?.bytes, 700, "nothing moved: the row still ships the Smallest result")
         XCTAssertEqual(try fileSize(deliveredURL), 700)
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "an honest transient failure, never a claim that the version is gone")
 
@@ -2718,7 +2718,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.versions(for: job)?.runnerUp?.url, runnerUpURL,
                        "the record must survive too, or the version is unreachable and then swept")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(CompressPreset.balanced.title) version. Try again.",
+                       "Switch failed — kept your Rebuilt version. Try again.",
                        "an honest transient failure, never a claim that the version is gone")
     }
 

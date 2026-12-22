@@ -874,6 +874,11 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertTrue(note.contains("You changed"), note)
         XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
         XCTAssertTrue(note.contains("Switch failed"), note)
+        // Where the file went stays neutral; only the failure is red.
+        let row = QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .finished)
+        XCTAssertTrue(row.metaAccent?.text.hasPrefix("Switch failed") == true, row.metaAccent?.text ?? "none")
+        XCTAssertEqual(row.metaAccent?.colour, Theme.Colors.danger)
+        XCTAssertTrue(row.meta.contains("You changed"), row.meta)
     }
 
     func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
