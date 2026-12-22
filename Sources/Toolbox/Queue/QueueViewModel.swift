@@ -2788,11 +2788,12 @@ final class QueueViewModel: ObservableObject {
     /// The queue's outcome is the first pass's, so what a later read found is kept here: it is why
     /// a version without the text says so, after a switch too.
     private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID) {
-        guard let reading, reading != .cancelled, var outcome = latestOutcome(for: id) else { return }
+        // Nil for a file made without text, which an earlier read says nothing about.
+        guard reading != .cancelled, var outcome = latestOutcome(for: id), outcome.ocr != reading else { return }
         let wasUnread = outcome.ocr == .cancelled
         outcome.ocr = reading
         readOutcomes[id] = outcome
-        if wasUnread { correctHistory(for: id) }
+        if wasUnread, reading != nil { correctHistory(for: id) }
     }
 
     private func latestOutcome(for id: ToolJob.ID) -> RowOutcome? {

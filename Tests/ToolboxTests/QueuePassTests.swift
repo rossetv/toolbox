@@ -1193,6 +1193,24 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(after.contains("couldn't"), after)
     }
 
+    func testARedoWithoutTextForgetsTheEarlierReadFailure() async throws {
+        let ocr = StubOCREngine(document: added)
+        let (env, id) = try await rebuiltWithoutAsking(ocr)
+        let model = env.model
+        ocr.appendShouldThrow = true
+        model.preset = .smallestSize
+        try await runAndSettle(model)
+        XCTAssertEqual(model.standing(of: try job(model, id)), .note)
+
+        model.ocrOn = false
+        model.preset = .maximumQuality
+        try await runAndSettle(model)
+
+        XCTAssertEqual(model.standing(of: try job(model, id)), .done)
+        let meta = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertFalse(meta.contains("couldn't"), meta)
+    }
+
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
     /// searchability flags with the bytes, because it goes through `swapShipped` rather than
     /// exchanging the two descriptions by hand. The runner-up's append fails here precisely so the
