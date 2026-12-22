@@ -738,6 +738,17 @@ extension CompressEngineTests {
         try await assertLeftAlone(input, engine: makeEngine(), saying: "pages would be lost")
     }
 
+    /// An empty group holds no page, and a page need not say that it is one.
+    func testEmptyPageGroupsAreNotCountedAsPages() async throws {
+        let input = try Fixtures.emptyPageGroupsPDF()
+        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
+        let output = input.deletingLastPathComponent().appendingPathComponent("groups-out.pdf")
+
+        // Not through Ghostscript, which cannot read a page without a `/Type`.
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)))
+        _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)

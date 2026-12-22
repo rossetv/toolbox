@@ -329,6 +329,19 @@ enum Fixtures {
                           root: 1, name: "miscounted.pdf")
     }
 
+    /// Two pages, one without a `/Type`, beside two groups that hold none.
+    static func emptyPageGroupsPDF() throws -> URL {
+        let page = "/Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Resources << >> >>"
+        return try rawPDF([
+            rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            rawObject(2, "<< /Type /Pages /Kids [ 3 0 R 4 0 R 5 0 R 6 0 R ] /Count 2 >>"),
+            rawObject(3, "<< /Type /Page \(page)"),
+            rawObject(4, "<< /Type /Pages /Parent 2 0 R /Count 0 >>"),
+            rawObject(5, "<< /Type /Pages /Parent 2 0 R /Kids null /Count 0 >>"),
+            rawObject(6, "<< \(page)"),
+        ], root: 1, name: "empty-groups.pdf")
+    }
+
     /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
     /// each of `names`, as a portfolio when `portfolio`. When `missing`, the entry points at a file
     /// that is not there.

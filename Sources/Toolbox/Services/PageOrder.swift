@@ -128,6 +128,11 @@ extension PDFDocument {
             guard visitsLeft > 0, depth < 100 else { return false }
             var kids: CGPDFArrayRef?
             guard CGPDFDictionaryGetArray(node, "Kids", &kids), let kids else {
+                var type: UnsafePointer<Int8>?
+                // An empty group is no page. A page is not required to say that it is one.
+                if CGPDFDictionaryGetName(node, "Type", &type), let type, strcmp(type, "Pages") == 0 {
+                    return true
+                }
                 leaves.append(node)
                 return leaves.count <= count
             }
