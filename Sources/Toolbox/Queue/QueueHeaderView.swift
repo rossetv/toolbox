@@ -145,8 +145,15 @@ struct QueueHeaderView: View {
     private func resultTitle(_ list: SettledList) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             row {
-                HeadlineMark(mark: list.mark).id(list.mark)
-                headline(list.headline)
+                HStack(spacing: 10) {
+                    HeadlineMark(mark: list.mark).id(list.mark)
+                    headline(list.headline)
+                }
+                // One element with the headline's words: hiding the mark alone left its image in
+                // the accessibility tree.
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(list.headline)
+                .accessibilityAddTraits(.isHeader)
             } links: {
                 links(list)
             }
@@ -353,7 +360,6 @@ private struct HeadlineMark: View {
         case .blocked:
             Image(systemName: "exclamationmark.triangle.fill")
                 .resizable().scaledToFit().foregroundStyle(Theme.Colors.danger)
-                .accessibilityHidden(true)
         }
     }
 
@@ -361,7 +367,6 @@ private struct HeadlineMark: View {
         ZStack {
             Circle().fill(tint)
             Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(ink)
-                .accessibilityHidden(true)
         }
     }
 }
