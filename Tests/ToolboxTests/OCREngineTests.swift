@@ -276,8 +276,8 @@ extension OCREngineTests {
                        "precondition: a re-serialised copy is not a verbatim append")
 
         do {
-            try engine.validateOCROutput(input: input, output: output,
-                                         textPages: [], pageCount: doc.pageCount)
+            try engine.validateOCROutput(XCTUnwrap(PDFDocument(url: output)), input: input,
+                                         output: output, textPages: [])
             XCTFail("an output that is not the input's verbatim prefix must be rejected")
         } catch OCRError.validationFailed {
             // expected
@@ -494,11 +494,11 @@ extension OCREngineTests {
     /// An attached PDF, stored uncompressed, holds words that look like the file's own structure.
     func testTextAddedToAnUpdatedFileKeepsItsNewestCatalogAndAttachment() throws {
         var pdf = RevisedPDF()
-        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
                  (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
                  (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1, asStream: 4)
         let attached = "%PDF-1.4\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
-        pdf.add([(6, "<< /Type /Catalog /Pages 7 0 R /Names << /EmbeddedFiles "
+        try pdf.add([(6, "<< /Type /Catalog /Pages 7 0 R /Names << /EmbeddedFiles "
                   + "<< /Names [(a.pdf) 9 0 R] >> >> >>"),
                  (7, "<< /Type /Pages /Kids [8 0 R] /Count 1 >>"),
                  (8, "<< /Type /Page /Parent 7 0 R /MediaBox [0 0 400 400] >>"),
@@ -518,7 +518,7 @@ extension OCREngineTests {
     /// The page's later, unlisted copy has no note. A reader follows the table to the one that does.
     func testAResultThatLosesAnAttachmentNoteIsRefused() throws {
         var pdf = RevisedPDF()
-        pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
                  (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
                  (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>"),
                  (4, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS 5 0 R >>"),

@@ -29,8 +29,7 @@ struct OutputValidator {
         self.service = service
     }
 
-    func validate(input: URL, output: URL, samplePages: Int = 3,
-                  comparingAttachments: Bool = true) throws -> Bool {
+    func validate(input: URL, output: URL, samplePages: Int = 3) throws -> Bool {
         // An input that cannot be read in order is still a fair, if weaker, reference.
         // Only a wrong hint table can be put right, and checking every page of a long file is slow.
         let orderedInput = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
@@ -42,11 +41,16 @@ struct OutputValidator {
               !(PDFDocument.isLinearised(output) && outputDoc.hasMisplacedPages()) else {
             return false
         }
-        if comparingAttachments, !outputDoc.keepsAttachedFiles(of: inputDoc) {
+        if !outputDoc.keepsAttachedFiles(of: inputDoc) {
             guard inputDoc.canCompareAttachedFiles() else { throw AttachmentTooLargeError() }
             return false
         }
+        return try keepsInk(of: inputDoc, in: outputDoc, samplePages: samplePages)
+    }
 
+    /// Whether N sample pages of `outputDoc` render with about the ink they have in `inputDoc`, which
+    /// must have as many pages.
+    func keepsInk(of inputDoc: PDFDocument, in outputDoc: PDFDocument, samplePages: Int = 3) throws -> Bool {
         // Returns how many of `indices` actually carried content to compare (see the loop body),
         // and whether every one of those comparisons passed.
         func check(_ indices: [Int]) throws -> (compared: Int, ok: Bool) {

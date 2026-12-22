@@ -300,28 +300,39 @@ struct OCREngine {
         let target = target.canonical
         guard let doc = PDFDocument.inPageOrder(target) else { throw OCRError.corrupt }
         guard doc.pageCount == recognised.pageCount else { throw OCRError.validationFailed }
+        // One that opens without a password can still be encrypted, and what is added to it would
+        // have to be too.
+        guard !doc.isEncrypted else { throw OCRError.validationFailed }
 
         var geometry: [Int: PageGeometry] = [:]
+        var pages: [Int: CGPDFDictionaryRef] = [:]
         for index in recognised.pageText.keys {
             guard let page = doc.page(at: index) else { throw OCRError.corrupt }
             geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox),
                                            rotation: page.rotation)
+            pages[index] = page.pageRef?.dictionary
         }
 
-        try writer.appendTextLayer(to: target, output: output,
-                                   pageText: recognised.pageText, geometry: geometry)
+        let texts = try writer.appendTextLayer(to: target, output: output,
+                                               pageText: recognised.pageText, geometry: geometry)
         // From here the output exists and is ours: a file that fails the fail-loud net must not be
         // left on disk where the caller asked for a sound one.
         var sound = false
         defer { if !sound { try? FileManager.default.removeItem(at: output) } }
-        // The attached files need no comparing: `validateOCROutput` holds the original bytes to be
-        // unchanged, and comparing would refuse a sound file over the size of an attachment.
-        guard try validator.validate(input: target, output: output, comparingAttachments: false) else {
+        var added: [Int: AddedTextGuard.Page] = [:]
+        for (index, text) in texts {
+            guard let page = pages[index] else { throw OCRError.validationFailed }
+            added[index] = AddedTextGuard.Page(source: page, text: text)
+        }
+        guard let result = PDFDocument(url: output), result.pageCount == doc.pageCount,
+              !(PDFDocument.isLinearised(output) && result.hasMisplacedPages()),
+              let before = doc.documentRef, let after = result.documentRef,
+              AddedTextGuard.isWhole(after, addedTo: before, pages: added),
+              try validator.keepsInk(of: doc, in: result) else {
             throw OCRError.validationFailed
         }
-        try validateOCROutput(input: target, output: output,
-                              textPages: Set(recognised.pageText.keys),
-                              pageCount: recognised.pageCount)
+        try validateOCROutput(result, input: target, output: output,
+                              textPages: Set(recognised.pageText.keys))
         sound = true
     }
 
@@ -334,7 +345,7 @@ struct OCREngine {
     /// a plausible-looking but structurally corrupt document. Any failure here discards the output
     /// and fails that file — a skipped file is always preferable to a silently corrupt one, and it
     /// is the same visible outcome the object-stream limitation already produces.
-    func validateOCROutput(input: URL, output: URL, textPages: Set<Int>, pageCount: Int) throws {
+    func validateOCROutput(_ result: PDFDocument, input: URL, output: URL, textPages: Set<Int>) throws {
         // 1. The incremental-update invariant, and the strongest check available: the original
         //    file must be the output's verbatim prefix. That proves every original object — and
         //    so every image XObject — is byte-identical, and catches any writer desync that
@@ -342,22 +353,11 @@ struct OCREngine {
         guard try Self.hasVerbatimPrefix(of: input, in: output) else {
             throw OCRError.validationFailed
         }
-        // 2. Structure survived the append.
-        guard let outDoc = PDFDocument(url: output), outDoc.pageCount == pageCount else {
-            throw OCRError.validationFailed
-        }
-        // Unchanged bytes do not prove that the new revision still leads to them: it can name an
-        // older catalog or page. Counted, not unpacked, so the size of an attachment does not matter.
-        guard let inDoc = PDFDocument(url: input),
-              outDoc.attachedFileCount >= inDoc.attachedFileCount,
-              outDoc.attachmentNoteCount >= inDoc.attachmentNoteCount else {
-            throw OCRError.validationFailed
-        }
-        // 3. Every page we wrote text into must still render AND yield extractable text: rendering
+        // 2. Every page we wrote text into must still render AND yield extractable text: rendering
         //    proves the page object still parses, extraction proves the layer actually landed.
         //    Checking all of them (not a sample) is what makes single-page corruption fail loud.
         for i in textPages.sorted() {
-            guard let page = outDoc.page(at: i) else { throw OCRError.validationFailed }
+            guard let page = result.page(at: i) else { throw OCRError.validationFailed }
             _ = try service.render(page, maxDimension: 200)      // per-page render, then released
             guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw OCRError.validationFailed
