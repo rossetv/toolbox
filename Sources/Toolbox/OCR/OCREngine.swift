@@ -260,7 +260,9 @@ struct OCREngine {
                     throw OCRError.unrenderablePage(index: i)
                 }
                 ocrPages += 1
-                let boxes = try await vision.recognise(image, options: options)
+                var boxes = try await vision.recognise(image, options: options)
+                // Very small print can come back empty from a whole page and still be read in parts.
+                if boxes.isEmpty { boxes = try await vision.recogniseInParts(image, options: options) }
                 if !boxes.isEmpty {
                     retainedRuns = try Self.accumulate(runs: retainedRuns, adding: boxes.count)
                     pageText[i] = boxes
