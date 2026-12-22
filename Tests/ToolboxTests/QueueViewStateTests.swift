@@ -333,10 +333,8 @@ final class QueueViewStateTests: XCTestCase {
                        "a compress-only row must not claim searchable OR not-searchable: \(descriptor.meta)")
     }
 
-    /// DESIGN.md §9 06 / spec §6.5: a no-op (compress-only, no OCR) finished row renders a grey
-    /// SIZE PAIR (same figure twice, no arrow) + `StatusIndicator(.unchanged)` — never a single
-    /// figure.
-    func testCompressOnlyRowRendersGreySizePairNotASingleFigure() {
+    /// A file nothing was needed for shows the one size it has, and no saving.
+    func testARowNothingWasNeededForShowsItsOneSize() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/test.pdf"))
         let outcome = RowOutcome(
@@ -349,22 +347,13 @@ final class QueueViewStateTests: XCTestCase {
         )
         job.state = .done(outcome)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .finished)
-        guard case .sizeColumn(let current, let target, let kind, let sameSize) = descriptor.trailing else {
-            return XCTFail("expected .sizeColumn trailing for a no-op finished row, got \(descriptor.trailing)")
-        }
-        XCTAssertEqual(current, target, "no-op row must show the SAME figure twice, not before/after")
-        // No byte assertion here on purpose: this row is synthetic (no VersionStore entry), so it
-        // renders the store-less fallback — a state production ingest never produces. The byte-
-        // keyed guarantee is pinned by `testAllOCRRowRendersGreySizePairKeyedOnActualBytes`,
-        // which runs a real pass and asserts the delivered file's actual figure.
-        XCTAssertTrue(sameSize, "no-op row must use the arrowless same-size treatment")
-        XCTAssertEqual(kind, .unchanged)
+        XCTAssertEqual(descriptor.meta, "Already as small as it can be")
+        XCTAssertEqual(descriptor.trailing, .status(text: QueueByteFormat.string(1000), kind: .unchanged))
     }
 
-    /// The noGain+OCR-added sibling (spec §6.5): OCR made the file searchable but there's still
-    /// no shipped-version savings claim — the row must render the SAME grey size pair keyed on
-    /// its actual bytes, not a single figure.
-    func testAllOCRRowRendersGreySizePairKeyedOnActualBytes() async throws {
+    /// Text was added to a file that could not be made smaller: a new file, but no saving. The row
+    /// says both, with the new file's real size.
+    func testTextAddedWithoutASavingClaimsNone() async throws {
         let pageText: [Int: [PositionedText]] = [0: [PositionedText(
             text: "HELLO", boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]]
         let added = RecognisedDocument(pageText: pageText,
@@ -382,20 +371,25 @@ final class QueueViewStateTests: XCTestCase {
         let job = try XCTUnwrap(env.model.jobs.first)
 
         let descriptor = QueueRowsView.describe(job: job, model: env.model, state: .finished)
-        guard case .sizeColumn(let current, let target, let kind, let sameSize) = descriptor.trailing else {
-            return XCTFail("expected .sizeColumn trailing for an OCR-only finished row, got \(descriptor.trailing)")
+        XCTAssertEqual(descriptor.meta, "Now searchable, but couldn't be made smaller")
+        let delivered = QueueByteFormat.string(TestSupport.fileSize(try XCTUnwrap(job.resultURL)))
+        switch descriptor.trailing {
+        case .sizeColumn(let before, let after, let kind, _):
+            XCTAssertEqual(before, QueueByteFormat.string(9_000))
+            XCTAssertEqual(after, delivered)
+            XCTAssertEqual(kind, .warn)
+        case .status(let size, let kind):
+            XCTAssertEqual(size, delivered)
+            XCTAssertEqual(kind, .warn)
+        default:
+            XCTFail("expected the file's size, got \(descriptor.trailing)")
         }
-        XCTAssertEqual(current, target, "OCR-only row must show the SAME figure twice, no savings claim")
-        XCTAssertEqual(current, QueueByteFormat.string(9_000),
-                        "the pair must be keyed on the delivered file's actual bytes")
-        XCTAssertTrue(sameSize, "OCR-only row must use the arrowless same-size treatment")
-        XCTAssertEqual(kind, .unchanged)
     }
 
     // MARK: row sizes
 
     /// Views ask for a size on every redraw, so it is read once per file; a row pointed at another
-    /// file ("Find it…") is read again, and a file that could not be read is tried again.
+    /// file ("Locate…") is read again, and a file that could not be read is tried again.
     func testRowSizeIsReadOncePerFileAndAFailedReadIsRetried() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -447,9 +441,8 @@ final class QueueViewStateTests: XCTestCase {
 
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)
 
-    /// noGain compress with OCR `.tooFaint` renders the spec's pinned composite "Already optimised · too faint to read"
-    /// and marks the row degraded — this is the missing partition that describeDegraded now handles.
-    func testNoGainWithOCRTooFaintRendersExactComposite() {
+    /// Nothing gained and nothing readable: the row says both, and is not a plain success.
+    func testNoGainWithOCRTooFaintSaysBoth() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/test.pdf"))
         let outcome = RowOutcome(
@@ -462,8 +455,7 @@ final class QueueViewStateTests: XCTestCase {
         )
         job.state = .done(outcome)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .finished)
-        XCTAssertEqual(descriptor.meta, "Already optimised · too faint to read",
-                       "noGain+OCR.tooFaint must render the spec's pinned composite (spec §6.5, DESIGN.md §11)")
+        XCTAssertEqual(descriptor.meta, "Already as small as it can be, but too faint to read")
         XCTAssertEqual(descriptor.emphasis, .degraded, "noGain+tooFaint must be marked degraded")
     }
 
@@ -536,10 +528,9 @@ final class QueueViewStateTests: XCTestCase {
                           "a different case entirely must never compare equal")
     }
 
-    /// OCR-only row (Compress chip OFF, so compress=nil) with OCR outcome .tooFaint must render
-    /// the honest sibling copy "Too faint to read — not searchable" (spec §6.5), never the lie
-    /// "compressed, but not searchable" that applies only when compression actually ran.
-    func testOCROnlyWithTooFaintRendersNotCompressedCopy() {
+    /// Only reading was asked for and nothing could be read: no file was made, so the row says so,
+    /// claims no compression and shows no tick.
+    func testTooFaintToReadSaysNoFileWasMade() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/test.pdf"))
         let outcome = RowOutcome(
@@ -552,8 +543,8 @@ final class QueueViewStateTests: XCTestCase {
         )
         job.state = .done(outcome)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .finished)
-        XCTAssertEqual(descriptor.meta, "Too faint to read — not searchable",
-                       "OCR-only tooFaint must not falsely claim compression (spec §6.5)")
+        XCTAssertEqual(descriptor.meta, "Too faint to read, so no new file was made")
+        XCTAssertEqual(descriptor.trailing, .status(text: QueueByteFormat.string(1000), kind: .warn))
         XCTAssertEqual(descriptor.emphasis, .degraded, "OCR-only tooFaint must be marked degraded")
     }
 
@@ -637,24 +628,24 @@ final class QueueViewStateTests: XCTestCase {
 
     /// A run-time failure that `OpenGuard` would also have caught at add-time (locked/missing/
     /// unreadable) must render the SAME design copy as the add-time path, never the raw engine
-    /// string — and a moved file keeps its "Find it…" affordance and warn (not danger) tint.
-    func testRunTimeMissingFailureGetsMovedCopyAndFindItAffordance() {
+    /// string — and a moved file keeps its "Locate…" affordance.
+    func testRunTimeMissingFailureGetsMovedCopyAndLocateAffordance() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/moved.pdf"))
         job.state = .failed(OpenGuardError.fileNotFound.localizedDescription)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .problems)
         XCTAssertEqual(descriptor.meta, "Moved or renamed since you added it")
-        XCTAssertEqual(descriptor.emphasis, .problemWarn)
-        guard case .problem(let primary, let link) = descriptor.trailing else {
-            return XCTFail("expected .problem trailing with a Find it… affordance, got \(descriptor.trailing)")
+        XCTAssertEqual(descriptor.emphasis, .problemDanger)
+        guard case .problem(let button, let link) = descriptor.trailing else {
+            return XCTFail("expected .problem trailing with a Locate… affordance, got \(descriptor.trailing)")
         }
-        XCTAssertEqual(primary?.title, "Find it…")
-        XCTAssertEqual(link?.title, "Remove")
+        XCTAssertEqual(button?.title, "Locate…")
+        XCTAssertEqual(link?.title, "Skip")
     }
 
-    /// Mid-run, `rebind` refuses (spec §7) so "Find it…" would be a silent no-op — the affordance
+    /// Mid-run, `rebind` refuses (spec §7) so "Locate…" would be a silent no-op — the affordance
     /// must be absent while `isRunning`, and reappear once the run ends (fix R3).
-    func testRunTimeMissingFailureHidesFindItWhileRunningThenShowsItAfter() async throws {
+    func testRunTimeMissingFailureHidesLocateWhileRunningThenShowsItAfter() async throws {
         let env = try HeavyEnv()
         let gate = Gate()
         env.stub.gate = gate
@@ -669,8 +660,8 @@ final class QueueViewStateTests: XCTestCase {
         guard case .problem(let runningPrimary, let runningLink) = runningDescriptor.trailing else {
             return XCTFail("expected .problem trailing, got \(runningDescriptor.trailing)")
         }
-        XCTAssertNil(runningPrimary, "Find it… must not appear mid-run since rebind refuses while isRunning")
-        XCTAssertNil(runningLink, "Remove must not appear mid-run since remove(_:) refuses while isRunning")
+        XCTAssertNil(runningPrimary, "Locate… must not appear mid-run since rebind refuses while isRunning")
+        XCTAssertNil(runningLink, "Skip must not appear mid-run since setSkipped refuses while isRunning")
 
         await gate.open()
         try await waitUntil(timeout: 15) { !env.model.isRunning }
@@ -679,14 +670,14 @@ final class QueueViewStateTests: XCTestCase {
         guard case .problem(let donePrimary, let doneLink) = doneDescriptor.trailing else {
             return XCTFail("expected .problem trailing, got \(doneDescriptor.trailing)")
         }
-        XCTAssertEqual(donePrimary?.title, "Find it…", "the affordance must return once the run ends")
-        XCTAssertEqual(doneLink?.title, "Remove", "Remove must return once the run ends")
+        XCTAssertEqual(donePrimary?.title, "Locate…", "the affordance must return once the run ends")
+        XCTAssertEqual(doneLink?.title, "Skip", "Skip must return once the run ends")
     }
 
-    /// Same rule as "Find it…" above, applied to Skip/Remove on a locked/unreadable problem row:
-    /// `setSkipped`/`remove(_:)` both refuse mid-run, so the buttons are absent for the run's
-    /// duration and reappear once it ends.
-    func testLockedFailureHidesSkipAndRemoveWhileRunningThenShowsThemAfter() async throws {
+    /// Same rule as "Locate…" above, applied to Skip on a locked/unreadable problem row:
+    /// `setSkipped` refuses mid-run, so the button is absent for the run's duration and reappears
+    /// once it ends. A locked file has no fix here, so Skip is all it offers.
+    func testLockedFailureHidesSkipWhileRunningThenShowsItAfter() async throws {
         let env = try HeavyEnv()
         let gate = Gate()
         env.stub.gate = gate
@@ -698,21 +689,21 @@ final class QueueViewStateTests: XCTestCase {
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
         job.state = .failed(CompressError.encrypted.localizedDescription)
         let runningDescriptor = QueueRowsView.describe(job: job, model: env.model, state: .working)
-        guard case .problemPair(let runningSkip, let runningRemove) = runningDescriptor.trailing else {
-            return XCTFail("expected .problemPair trailing, got \(runningDescriptor.trailing)")
+        guard case .problem(let runningFix, let runningSkip) = runningDescriptor.trailing else {
+            return XCTFail("expected .problem trailing, got \(runningDescriptor.trailing)")
         }
         XCTAssertNil(runningSkip, "Skip must not appear mid-run since setSkipped refuses while isRunning")
-        XCTAssertNil(runningRemove, "Remove must not appear mid-run since remove(_:) refuses while isRunning")
+        XCTAssertNil(runningFix)
 
         await gate.open()
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let doneDescriptor = QueueRowsView.describe(job: job, model: env.model, state: .problems)
-        guard case .problemPair(let doneSkip, let doneRemove) = doneDescriptor.trailing else {
-            return XCTFail("expected .problemPair trailing, got \(doneDescriptor.trailing)")
+        guard case .problem(let doneFix, let doneSkip) = doneDescriptor.trailing else {
+            return XCTFail("expected .problem trailing, got \(doneDescriptor.trailing)")
         }
         XCTAssertEqual(doneSkip?.title, "Skip", "Skip must return once the run ends")
-        XCTAssertEqual(doneRemove?.title, "Remove", "Remove must return once the run ends")
+        XCTAssertNil(doneFix, "nothing here can unlock it")
     }
 
     /// Same rule again, applied to Undo on an already-skipped problem row: `setSkipped(false, …)`
@@ -754,7 +745,7 @@ final class QueueViewStateTests: XCTestCase {
     }
 
     /// A run-time locked failure gets the same "Needs a password to open" copy and danger tint as
-    /// add-time inspection — Skip/Remove only, never "Find it…" (D3: no password entry).
+    /// add-time inspection — Skip only, never "Locate…" (D3: no password entry).
     func testRunTimeLockedFailureGetsPasswordCopyAndDangerTint() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
@@ -762,15 +753,15 @@ final class QueueViewStateTests: XCTestCase {
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .problems)
         XCTAssertEqual(descriptor.meta, "Needs a password to open")
         XCTAssertEqual(descriptor.emphasis, .problemDanger)
-        guard case .problemPair(let first, let second) = descriptor.trailing else {
-            return XCTFail("expected .problemPair (Skip/Remove), got \(descriptor.trailing)")
+        guard case .problem(let button, let link) = descriptor.trailing else {
+            return XCTFail("expected .problem (Skip only), got \(descriptor.trailing)")
         }
-        XCTAssertEqual(first?.title, "Skip")
-        XCTAssertEqual(second?.title, "Remove")
+        XCTAssertNil(button)
+        XCTAssertEqual(link?.title, "Skip")
     }
 
     /// A genuine run-time-only failure (no add-time equivalent) keeps its own engine message and
-    /// the pre-existing Skip/Remove danger treatment — the mapping must not swallow these.
+    /// the danger treatment — the mapping must not swallow these.
     func testRunTimeCompressOnlyFailureKeepsItsOwnMessage() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/gs-failed.pdf"))
@@ -990,7 +981,7 @@ final class QueueViewStateTests: XCTestCase {
             meta: "The switch failed and the compressed file could not be put back. "
                 + "It is safe at /tmp/parked.pdf.",
             emphasis: .problemDanger,
-            trailing: .problem(primary: nil, link: nil)
+            trailing: .problem(button: nil, link: nil)
         )
         XCTAssertNil(stranded.capsuleTitle, "a failed row offers no versions capsule")
 
@@ -1088,6 +1079,169 @@ final class QueueViewStateTests: XCTestCase {
                                                         skipped: [skippedFailed.id, skippedProblem.id],
                                                         savedSoFarBytes: 0),
                        "0 files need something from you.")
+    }
+
+    // MARK: words on a row
+
+    func testAWaitingRowSaysItWaitsAndShowsItsOwnSize() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
+        try Data(count: 2_000_000).write(to: file)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+        var job = ToolJob(url: file)
+        job.estimate = SizeEstimate(predictedBytes: 500_000, isFallback: true)
+
+        let waiting = QueueRowsView.describe(job: job, model: model, state: .working)
+        XCTAssertEqual(waiting.meta, "Waiting its turn")
+        XCTAssertEqual(waiting.trailing, .status(text: QueueByteFormat.string(2_000_000), kind: .queued),
+                       "an estimate is not the file's size")
+        XCTAssertEqual(QueueRowsView.describe(job: job, model: model, state: .ready).trailing,
+                       .sizeColumn(current: QueueByteFormat.string(2_000_000),
+                                   target: "\u{2248}\(QueueByteFormat.string(500_000))"),
+                       "every estimate wears the same mark")
+    }
+
+    func testASavingTooSmallToMentionIsNotClaimed() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9_000, after: 8_959),
+                                          shippedBytes: 8_959, runnerUpBytes: nil) }
+        _ = try await env.addRow()
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let row = QueueRowsView.describe(job: try XCTUnwrap(env.model.jobs.first), model: env.model, state: .finished)
+
+        XCTAssertEqual(row.meta, "Compressed")
+        XCTAssertEqual(row.trailing, .status(text: QueueByteFormat.string(8_959), kind: .finished))
+    }
+
+    func testAFileThatAlreadyHadTextIsCalledSearchable() {
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+        var job = ToolJob(url: URL(fileURLWithPath: "/tmp/read.pdf"))
+        job.state = .done(RowOutcome(originalBytes: 1000, finalBytes: 1000, ocr: .alreadySearchable))
+
+        XCTAssertEqual(QueueRowsView.describe(job: job, model: model, state: .finished).meta, "Already searchable")
+    }
+
+    /// Text was wanted, and the version the person switched to has none.
+    func testAVersionWithoutTheTextThatWasWantedIsNotAPlainSuccess() async throws {
+        let pageText: [Int: [PositionedText]] = [0: [PositionedText(
+            text: "HELLO", boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]]
+        let added = RecognisedDocument(pageText: pageText,
+                                       geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+                                       pagesRecognised: 1, pagesSkipped: 0, pageCount: 1)
+        let env = try HeavyEnv(ocrEngine: StubOCREngine(document: added))
+        env.model.ocrOn = true
+        let job = try await env.runToDone()
+        let first = QueueRowsView.describe(job: job, model: env.model, state: .finished)
+        XCTAssertEqual(first.emphasis, .none, "sanity: the first version can be searched")
+
+        await env.model.useCard(.originalReference, for: job)
+
+        let row = QueueRowsView.describe(job: job, model: env.model, state: .finished)
+        XCTAssertEqual(row.meta, "Original version, but not searchable")
+        XCTAssertEqual(row.emphasis, .degraded)
+        XCTAssertEqual(row.trailing, .status(text: QueueByteFormat.string(9_000), kind: .warn))
+    }
+
+    func testARowWhoseFileHasGoneSaysSo() {
+        let done = QueueRowsView.RowDescriptor(
+            meta: "Compressed", trailing: .sizeColumn(current: "4 MB", target: "1 MB", kind: .finished), canOpen: true)
+
+        let gone = QueueRowsView.gone(done, hasResult: true)
+
+        XCTAssertEqual(gone.meta, "The new file has been moved or deleted since.")
+        XCTAssertEqual(gone.trailing, .status(text: nil, kind: .warn), "neither a tick nor a size")
+        XCTAssertTrue(gone.canOpen, "it can be pressed again once the file is back")
+    }
+
+    /// A note that is no failure must stay while a version is chosen, as a failure does.
+    func testChoosingAVersionKeepsANeutralNote() {
+        let row = QueueRowsView.RowDescriptor(
+            meta: "Compressed", metaAccent: (text: "You changed a file.", colour: Theme.Colors.textSecondary),
+            trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "2 versions")
+
+        XCTAssertEqual(QueueRowsView.choosingVersion(row).metaAccent?.text, "You changed a file.")
+    }
+
+    // MARK: which buttons a row offers
+
+    private func titles(_ row: QueueRowsView.RowDescriptor) -> [String?] {
+        [row.trailing.actions.button?.title, row.trailing.actions.link?.title]
+    }
+
+    func testTryAgainIsOfferedOnlyWhereItCanHelp() {
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+        func row(_ message: String, result: URL? = nil) -> QueueRowsView.RowDescriptor {
+            var job = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
+            job.state = .failed(message)
+            job.resultURL = result
+            return QueueRowsView.describe(job: job, model: model, state: .problems)
+        }
+
+        XCTAssertEqual(titles(row("Couldn't be compressed")), ["Try Again", "Skip"])
+        XCTAssertEqual(titles(row(RowProblem.unreadableMessage)), [nil, "Skip"], "it will be as damaged next time")
+        let lost = row("Your file is safe at /tmp/parked.pdf.", result: URL(fileURLWithPath: "/tmp/a-compressed.pdf"))
+        XCTAssertEqual(titles(lost), [nil, "Skip"], "starting again would discard the parked file")
+        XCTAssertNil(lost.metaLineLimit, "where the file is must never be cut")
+    }
+
+    func testOnlyAFileThatHasNotRunCanBeRemoved() async throws {
+        let env = try HeavyEnv()
+        let done = try await env.runToDone()
+        let waiting = try await env.addRow()
+        let job = try XCTUnwrap(env.model.jobs.first { $0.id == waiting })
+
+        XCTAssertTrue(QueueRowsView.describe(job: job, model: env.model, state: .ready).canRemove)
+        XCTAssertFalse(QueueRowsView.describe(job: done, model: env.model, state: .ready).canRemove,
+                       "the queue would keep the row and lose its versions")
+    }
+
+    func testAScanAsksItsQuestionOnlyWhenTheRowCanAnswerIt() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        try await waitUntil(timeout: 5) { env.model.pendingConsents.contains(job.id) && !env.model.isRunning }
+        var asked: ToolJob.ID?
+
+        let silent = QueueRowsView.describe(job: job, model: env.model, state: .finished)
+        let asking = QueueRowsView.describe(job: job, model: env.model, state: .finished) { asked = $0 }
+
+        XCTAssertNotNil(silent.capsuleTitle, "the versions stay the way to choose")
+        XCTAssertEqual(titles(asking), ["Choose…", nil])
+        asking.trailing.actions.button?.action()
+        XCTAssertEqual(asked, job.id)
+    }
+
+    func testTheVersionsButtonSaysWhyItIsOffDuringARun() async throws {
+        let env = try HeavyEnv()
+        let done = try await env.runToDone()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        let gate = Gate()
+        env.stub.gate = gate
+        _ = try await env.addRow(try Fixtures.bornDigitalPDF())
+        env.model.compress()
+        try await waitUntil(timeout: 15) { env.model.isRunning }
+
+        let running = QueueRowsView.describe(job: done, model: env.model, state: .working)
+        await gate.open()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+        let after = QueueRowsView.describe(job: done, model: env.model, state: .finished)
+
+        XCTAssertNotNil(running.capsuleTitle, "still there to be asked about")
+        XCTAssertNotNil(running.versionsOffReason)
+        XCTAssertNil(after.versionsOffReason)
+    }
+
+    func testTheMenuOffersWhatTheRowCanDo() {
+        let done = QueueRowsView.RowDescriptor(meta: "", trailing: .status(text: "1 MB", kind: .finished))
+        let moved = QueueRowsView.RowDescriptor(
+            meta: "", trailing: .problem(button: .init(title: "Locate…", action: {}), link: .init(title: "Skip", action: {})))
+
+        XCTAssertEqual(QueueRowsView.menu(for: done, savedAs: "a-compressed.pdf", open: {}, reveal: {}).map(\.title),
+                       ["Saved as a-compressed.pdf", nil, "Open", "Show in Finder"])
+        XCTAssertEqual(QueueRowsView.menu(for: done, open: {}).map(\.title), ["Open"], "no new file to show")
+        XCTAssertEqual(QueueRowsView.menu(for: moved, remove: {}).map(\.title),
+                       ["Locate…", "Skip", nil, "Remove from List"])
     }
 
     // MARK: the list's order

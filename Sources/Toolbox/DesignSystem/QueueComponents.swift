@@ -117,15 +117,12 @@ struct StatusIndicator: View {
         case finished
         case active(Double)
         case queued
-        /// A fully successful no-op row ("Already optimised") — an outline check, textTertiary.
+        /// A file nothing needed doing to.
         case unchanged
-        /// A row-level degraded outcome (spec §6.5: rescued, tooFaint) — structurally the SAME
-        /// outline check as `.unchanged`, just tinted `Theme.Colors.warn`. This is deliberately
-        /// NOT the filled warn-disc + exclamation that `BatchCard`/a batch-summary header draws
-        /// for "this batch needs attention" (screen 10's own header, screen 11's warn sheet row)
-        /// — that is a different glyph shape entirely and is drawn by its own view, not this
-        /// case; embedding `StatusIndicator(.warn)` there would show the wrong icon.
+        /// Done, with something to say about it. Never a tick: a tick says all went well.
         case warn
+        /// A file that could not be done.
+        case problem
     }
 
     let kind: Kind
@@ -142,8 +139,13 @@ struct StatusIndicator: View {
             case .finished: filledCheck(Theme.Colors.success)
             case .active(let fraction): ring(fraction: fraction)
             case .queued: dashedRing
-            case .unchanged: outlineCheck(Theme.Colors.textTertiary)
-            case .warn: outlineCheck(Theme.Colors.warn)
+            case .unchanged: disc(Theme.Colors.textTertiary, symbol: "minus", ink: Theme.Colors.surface)
+            // Dark on orange in both appearances: white is too faint there.
+            case .warn: disc(Theme.Colors.warn, symbol: "exclamationmark", ink: .black.opacity(0.85))
+            case .problem:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: size * 0.92))
+                    .foregroundStyle(Theme.Colors.surface, Theme.Colors.danger)
             }
         }
         .frame(width: size, height: size)
@@ -159,7 +161,7 @@ struct StatusIndicator: View {
         case .active(let fraction): return "Working, \(Int((fraction * 100).rounded())) percent"
         case .queued: return "Waiting"
         case .unchanged: return "Unchanged"
-        case .warn: return "Needs attention"
+        case .warn, .problem: return "Needs attention"
         }
     }
 
@@ -208,12 +210,12 @@ struct StatusIndicator: View {
             }
     }
 
-    private func outlineCheck(_ color: Color) -> some View {
+    private func disc(_ color: Color, symbol: String, ink: Color) -> some View {
         ZStack {
-            Circle().stroke(color, lineWidth: 1.4)
-            Image(systemName: "checkmark")
-                .font(.system(size: size * 0.4, weight: .semibold))
-                .foregroundStyle(color)
+            Circle().fill(color)
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.5, weight: .bold))
+                .foregroundStyle(ink)
         }
     }
 }
@@ -237,6 +239,7 @@ extension EnvironmentValues {
         VStack { StatusIndicator(kind: .queued); Text("queued").themeFont(.caption) }
         VStack { StatusIndicator(kind: .unchanged); Text("unchanged").themeFont(.caption) }
         VStack { StatusIndicator(kind: .warn); Text("warn").themeFont(.caption) }
+        VStack { StatusIndicator(kind: .problem); Text("problem").themeFont(.caption) }
         VStack { StatusIndicator(kind: .finished, size: 30); Text("finished @30").themeFont(.caption) }
     }
     .padding(40)
@@ -555,20 +558,110 @@ struct RowSpeech {
     var actions: [Action] = []
 }
 
+// MARK: - PopUpMenu
+
+/// A menu opened from code, which SwiftUI's own `Menu` cannot do: from a key, or from one of
+/// several places. The same items can fill a `.contextMenu`.
+enum PopUpMenu {
+    enum Item {
+        case heading(String)
+        case action(title: String, detail: String? = nil, run: () -> Void)
+        case divider
+
+        var title: String? {
+            switch self {
+            case .heading(let title), .action(let title, _, _): return title
+            case .divider: return nil
+            }
+        }
+    }
+
+    /// Where a menu opens. Put `anchor.marker` behind the control the menu belongs to.
+    @MainActor
+    final class Anchor {
+        fileprivate weak var view: NSView?
+
+        var marker: some View { Marker(anchor: self) }
+
+        private struct Marker: NSViewRepresentable {
+            let anchor: Anchor
+
+            func makeNSView(context: Context) -> NSView { NSView() }
+            func updateNSView(_ view: NSView, context: Context) { anchor.view = view }
+        }
+    }
+
+    /// Opens below `anchor`; `onClose` runs once the menu has gone.
+    @MainActor
+    static func show(_ items: [Item], below anchor: Anchor, onClose: @escaping () -> Void = {}) {
+        // From the run loop and not the main queue: an open menu holds its caller, and the main
+        // queue would hold every update behind it.
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                if let view = anchor.view, view.window != nil {
+                    let below = view.isFlipped ? view.bounds.maxY + 4 : -4
+                    menu(items).popUp(positioning: nil, at: NSPoint(x: 0, y: below), in: view)
+                }
+                onClose()
+            }
+        }
+    }
+
+    @MainActor
+    private static func menu(_ items: [Item]) -> NSMenu {
+        let menu = NSMenu()
+        for item in items {
+            switch item {
+            case .heading(let title): menu.addItem(.sectionHeader(title: title))
+            case .divider: menu.addItem(.separator())
+            case .action(let title, let detail, let run):
+                let entry = ActionItem(title: title, run: run)
+                if #available(macOS 14.4, *) { entry.subtitle = detail }
+                menu.addItem(entry)
+            }
+        }
+        return menu
+    }
+
+    private final class ActionItem: NSMenuItem {
+        private let run: () -> Void
+
+        init(title: String, run: @escaping () -> Void) {
+            self.run = run
+            super.init(title: title, action: #selector(choose), keyEquivalent: "")
+            target = self
+        }
+
+        @available(*, unavailable)
+        required init(coder: NSCoder) { fatalError("not used from a nib") }
+
+        @objc private func choose() { run() }
+    }
+}
+
 struct QueueRow<Trailing: View>: View {
     enum Emphasis {
         case none
-        /// Rescued/tooFaint (spec §6.5) — no background tint; pair with `StatusIndicator.warn`
-        /// in `trailing`.
+        /// Done, with something to say about it: no background tint; pair with
+        /// `StatusIndicator.warn` in `trailing`.
         case degraded
         /// Screen 05's currently-processing row (DESIGN.md §9 05, spec §7): accent-tinted
         /// background, a slow (~2.4s) shimmer sweep gated on Reduce Motion, and accent-coloured
         /// `meta` text.
         case active
-        /// Screen 10's danger-tinted problem row (locked file).
+        /// A file that could not be done.
         case problemDanger
-        /// Screen 10's warn-tinted problem row (moved/renamed file).
-        case problemWarn
+        /// A finished file with something to ask.
+        case question
+    }
+
+    /// Which buttons a row carries besides the ones in `actions`.
+    enum Controls {
+        /// A file waiting to start: its settings and ×.
+        case waiting
+        /// A file that has run: Open and …, on hover or keyboard focus.
+        case settled
+        case none
     }
 
     let name: String
@@ -578,8 +671,9 @@ struct QueueRow<Trailing: View>: View {
     var metaAccent: (text: String, colour: Color)? = nil
     var fileURL: URL? = nil
     var emphasis: Emphasis = .none
-    /// Lines the meta may take before it is cut; a file name gets one, cut in the middle.
-    var metaLineLimit = 2
+    /// Lines the meta may take before it is cut; a file name gets one, cut in the middle. Nil
+    /// never cuts it.
+    var metaLineLimit: Int? = 2
     var speech = RowSpeech()
 
     var onOpen: (() -> Void)? = nil
@@ -594,10 +688,19 @@ struct QueueRow<Trailing: View>: View {
     /// instead of tailed on the gear (DESIGN.md §9 04c).
     var gearPopoverPresented: Binding<Bool>? = nil
     var gearPopoverContent: (() -> AnyView)? = nil
+    var controls = Controls.waiting
+    /// Everything the row can do, for a right-click, Space and the … button.
+    var menu: [PopUpMenu.Item] = []
+    /// Buttons that stay on screen: a problem's way out, a question's.
+    var actions: AnyView? = nil
+    /// In a very wide window the buttons stay beside the words instead of a screen away.
+    var isWide = false
     var onRemove: (() -> Void)? = nil
     var versionsCapsuleTitle: String? = nil
     var isVersionsCapsuleOpen: Bool = false
     var onVersionsCapsule: (() -> Void)? = nil
+    /// Why the versions button is off just now; nil when it works.
+    var versionsOffReason: String? = nil
     /// Attached directly to the capsule button below, not to the whole row: a `.popover` anchors
     /// to whichever view carries the modifier, so putting this on the row (as `QueueRowsView`
     /// used to) opened it centred in the window instead of tailed on the capsule (DESIGN.md §9 07).
@@ -611,17 +714,21 @@ struct QueueRow<Trailing: View>: View {
     @State private var isHoveringGear = false
     @State private var isHoveringRemove = false
     @State private var isOnScreen = false
+    @State private var isHoveringMore = false
+    @State private var isMenuOpen = false
+    @State private var menuAnchor = PopUpMenu.Anchor()
     @FocusState private var isFocused: Bool
 
     var body: some View {
         HStack(spacing: 14) {
-            leading
-            Spacer(minLength: Theme.Spacing.small)
+            // A long name takes what it needs; the others share a width, so buttons line up.
+            leading.frame(maxWidth: isSpread && name.count <= 44 ? 560 : nil, alignment: .leading)
+            if !isSpread { Spacer(minLength: Theme.Spacing.small) }
             // The slot is RESERVED for the whole life of a configurable row, never inserted and
             // removed on hover: inserting it shoved the trailing sizes sideways as the pointer
             // crossed each row. The gear itself still fades and pops (opacity + scale are not
             // layout changes), so the reveal reads the same while the column stays put.
-            if onGear != nil {
+            if onGear != nil, controls == .waiting {
                 gearButton
                     .opacity(gearIsShown ? 1 : 0)
                     .scaleEffect(gearIsShown ? 1 : 0.7)
@@ -645,6 +752,9 @@ struct QueueRow<Trailing: View>: View {
                 .buttonStyle(MotionButtonStyle())
                 .clearsClickFocus()
                 .pointingHandCursor()
+                .disabled(versionsOffReason != nil)
+                .help(versionsOffReason ?? "")
+                .accessibilityHint(versionsOffReason ?? "")
                 // The count is already in the row's spoken value; Voice Control still takes it.
                 .accessibilityLabel("Choose a version")
                 .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
@@ -652,11 +762,14 @@ struct QueueRow<Trailing: View>: View {
                 // Fades in with the result, but never out beside the spinner that replaces it.
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
+            if let actions { actions }
+            if controls == .settled { openAndMore }
+            if isSpread { Spacer(minLength: Theme.Spacing.small) }
             trailing().environment(\.statusCheckPops, isOnScreen)
             // Always drawn, never hover-revealed: it sits at the row's trailing END, so revealing
             // it on hover pushed the whole size column left and let it snap back on exit
             // (DESIGN.md §9 03). It rests quiet and animates under the pointer instead.
-            if onRemove != nil {
+            if onRemove != nil, controls == .waiting {
                 // Gone at once: the new trailing content moves into its place.
                 removeButton.transition(.identity)
             }
@@ -674,8 +787,11 @@ struct QueueRow<Trailing: View>: View {
             RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
                 .strokeBorder(Theme.Colors.accent, lineWidth: isFocused ? 2 : 0)
         )
+        .background(alignment: .trailing) {
+            if controls != .settled { menuAnchor.marker.frame(width: 26, height: 26) }
+        }
         .contentShape(Rectangle())
-        .focusable(onOpen != nil)
+        .focusable(onOpen != nil || !menu.isEmpty)
         .focused($isFocused)
         .continuousHover($isHovering)
         .onAppear { isOnScreen = true }
@@ -692,15 +808,19 @@ struct QueueRow<Trailing: View>: View {
             onOpen()
             return .handled
         }
+        .onKeyPress(.space) {
+            guard !menu.isEmpty else { return .ignored }
+            openMenu()
+            return .handled
+        }
+        .onDeleteCommand(perform: onRemove)
         .contextMenu {
-            if let onGear {
-                Button("Settings…", action: onGear)
-            }
-            if let onVersionsCapsule {
-                Button("Versions…", action: onVersionsCapsule)
-            }
-            if let onRemove {
-                Button("Remove", role: .destructive, action: onRemove)
+            ForEach(Array(menu.enumerated()), id: \.offset) { _, item in
+                switch item {
+                case .heading(let title): Text(title)
+                case .action(let title, _, let run): Button(title, action: run)
+                case .divider: Divider()
+                }
             }
         }
         // Contained, never combined: combining makes the first button among the children the
@@ -740,13 +860,16 @@ struct QueueRow<Trailing: View>: View {
                     .lineLimit(1).truncationMode(.middle)
                     .modifier(RowOpenModifier(onOpen: onOpen, help: name))
                     .help(name)
-                HStack(spacing: 4) {
+                // A note about what happened gets lines of its own; a remark sits beside the line.
+                let lines = accentIsNote ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                                         : AnyLayout(HStackLayout(spacing: 4))
+                lines {
                     Text(meta).themeFont(.meta).foregroundStyle(metaTextColor)
                         .lineLimit(metaLineLimit).truncationMode(metaLineLimit == 1 ? .middle : .tail)
                         .help(meta)
                     if let metaAccent {
                         Text(metaAccent.text).themeFont(.meta).foregroundStyle(metaAccent.colour)
-                            .lineLimit(2)
+                            .lineLimit(accentIsNote ? 3 : 2)
                             .help(metaAccent.text)
                             // Changes with the line around it, never fading on its own.
                             .transition(.identity)
@@ -756,6 +879,47 @@ struct QueueRow<Trailing: View>: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityRepresentation { spokenRow }
+    }
+
+    private var accentIsNote: Bool {
+        metaAccent.map { $0.colour != Theme.Colors.accent } ?? false
+    }
+
+    /// A running row keeps the usual layout: it has no buttons to bring closer.
+    private var isSpread: Bool { isWide && !isActive }
+
+    private func openMenu() {
+        isMenuOpen = true
+        PopUpMenu.show(menu, below: menuAnchor) { isMenuOpen = false }
+    }
+
+    /// Always laid out, so showing it moves nothing. The keyboard has Return and Space for these
+    /// and VoiceOver the row's own actions, so neither meets them a second time.
+    private var openAndMore: some View {
+        let isShown = isHovering || isFocused || isMenuOpen
+        return HStack(spacing: 6) {
+            if let onOpen {
+                SecondaryButton(title: "Open", action: onOpen).focusable(false)
+            }
+            Button(action: openMenu) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.Colors.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(isHoveringMore || isMenuOpen ? Theme.Colors.track : .clear, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(MotionButtonStyle())
+            .focusable(false)
+            .pointingHandCursor()
+            .continuousHover($isHoveringMore)
+            .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringMore)
+            .background(menuAnchor.marker)
+            .help("More")
+        }
+        .opacity(isShown ? 1 : 0)
+        .disabled(!isShown)
+        .accessibilityHidden(true)
     }
 
     /// Marked, hovered or focused — and it stays shown while its own popover is open even after
@@ -818,19 +982,21 @@ struct QueueRow<Trailing: View>: View {
         switch emphasis {
         case .none, .degraded:
             return isHovering ? Theme.Colors.background : .clear
-        case .active:
+        case .active, .question:
             // `Toolbox Final.dc.html` screen 05's active row: `color-mix(in srgb, var(--accent)
             // 7%, transparent)`.
             return Theme.Colors.accent.opacity(0.07)
         case .problemDanger:
             return Theme.Colors.danger.opacity(0.07)
-        case .problemWarn:
-            return Theme.Colors.warn.opacity(0.1)
         }
     }
 
     private var metaTextColor: Color {
-        isActive ? Theme.Colors.accent : Theme.Colors.textTertiary
+        switch emphasis {
+        case .none: return Theme.Colors.textTertiary
+        case .active: return Theme.Colors.accent
+        case .degraded, .problemDanger, .question: return Theme.Colors.textSecondary
+        }
     }
 
     /// Names the file although the group does too: VoiceOver's lists show this element on its own.
@@ -893,11 +1059,11 @@ private struct QueueRowShimmer: View {
         }
         QueueRow(name: "Scanned-Contract.pdf", meta: "Reading page 19 of 32") {
             HStack(spacing: 9) {
-                Text("8s left").themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
+                Text("8 s left").themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
                 StatusIndicator(kind: .active(0.6))
             }
         }
-        QueueRow(name: "Product-Brochure.pdf", meta: "Next") {
+        QueueRow(name: "Product-Brochure.pdf", meta: "Waiting its turn") {
             HStack(spacing: 9) {
                 Text("1.4 MB").themeFont(.rowName).foregroundStyle(Theme.Colors.textTertiary)
                 StatusIndicator(kind: .queued)
@@ -913,14 +1079,14 @@ private struct QueueRowShimmer: View {
     VStack(spacing: 2) {
         QueueRow(
             name: "Scanned-Contract.pdf", meta: "Rebuilt and searchable · 78% smaller",
-            onOpen: {}, versionsCapsuleTitle: "3 versions", onVersionsCapsule: {}
+            onOpen: {}, controls: .settled, versionsCapsuleTitle: "3 versions", onVersionsCapsule: {}
         ) {
             HStack(spacing: 9) {
                 Text("4.1 MB").themeFont(.rowName).foregroundStyle(Theme.Colors.text)
                 StatusIndicator(kind: .finished)
             }
         }
-        QueueRow(name: "Meeting-Notes.pdf", meta: "Already optimised", onOpen: {}) {
+        QueueRow(name: "Meeting-Notes.pdf", meta: "Already as small as it can be", onOpen: {}) {
             HStack(spacing: 9) {
                 Text("184 KB").themeFont(.rowName).foregroundStyle(Theme.Colors.textTertiary)
                 StatusIndicator(kind: .unchanged)
@@ -934,19 +1100,18 @@ private struct QueueRowShimmer: View {
 
 #Preview("QueueRow – problems + degraded") {
     VStack(spacing: 2) {
-        QueueRow(name: "Bank-Statement.pdf", meta: "Needs a password to open", emphasis: .problemDanger) {
-            HStack(spacing: 10) {
-                SecondaryButton(title: "Enter password…", action: {})
-                LinkButton(title: "Skip", action: {})
-            }
+        QueueRow(name: "Bank-Statement.pdf", meta: "Needs a password to open", emphasis: .problemDanger,
+                 actions: AnyView(LinkButton(title: "Skip", action: {}))) {
+            StatusIndicator(kind: .problem)
         }
-        QueueRow(name: "Site-Survey.pdf", meta: "Moved or renamed since you added it", emphasis: .problemWarn) {
-            HStack(spacing: 10) {
-                SecondaryButton(title: "Find it…", action: {})
-                LinkButton(title: "Remove", action: {})
-            }
+        QueueRow(name: "Site-Survey.pdf", meta: "Moved or renamed since you added it", emphasis: .problemDanger,
+                 actions: AnyView(HStack(spacing: 14) {
+                     SecondaryButton(title: "Locate…", action: {})
+                     LinkButton(title: "Skip", action: {})
+                 })) {
+            StatusIndicator(kind: .problem)
         }
-        QueueRow(name: "Faxed-Order.pdf", meta: "Too faint to read — compressed, but not searchable", emphasis: .degraded, onOpen: {}) {
+        QueueRow(name: "Faxed-Order.pdf", meta: "Too faint to read, so it can't be searched", emphasis: .degraded, onOpen: {}) {
             HStack(spacing: 9) {
                 Text("0.8 MB").themeFont(.rowName).foregroundStyle(Theme.Colors.text)
                 StatusIndicator(kind: .warn)
@@ -1765,11 +1930,14 @@ private struct RowOpenModifier: ViewModifier {
     let onOpen: (() -> Void)?
     let help: String
 
+    /// Laid over the content, never wrapped round it: a row that stops or starts being openable
+    /// would rebuild its thumbnail.
     func body(content: Content) -> some View {
-        if let onOpen {
-            content.onTapGesture(perform: onOpen).pointingHandCursor().help(help)
-        } else {
-            content
+        content.overlay {
+            if let onOpen {
+                Color.clear.contentShape(Rectangle())
+                    .onTapGesture(perform: onOpen).pointingHandCursor().help(help)
+            }
         }
     }
 }

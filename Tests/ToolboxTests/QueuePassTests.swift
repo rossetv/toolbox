@@ -774,7 +774,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertNil(row.shipped, "no compress artefact, so no version pair to offer")
         XCTAssertEqual(row.searchableByCard[.shipped], true)
         let descriptor = QueueRowsView.describe(job: theJob, model: model, state: .finished)
-        XCTAssertEqual(descriptor.meta, "Already optimised · made searchable")
+        XCTAssertEqual(descriptor.meta, "Made searchable")
     }
 
     // MARK: selecting the Original reference row (design screen 07)
