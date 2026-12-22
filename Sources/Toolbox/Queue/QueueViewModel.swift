@@ -1360,10 +1360,14 @@ final class QueueViewModel: ObservableObject {
         // which would otherwise be handed to the engine as if it were a local path.
         let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
         guard !dropped.isEmpty else { return }
-        // A finished row still to be read or redone would give the same file a second output.
-        let waiting = Set((unreadJobs + armedJobs).map(\.id))
+        // A finished row still to be read, or not yet done with by this run, would give the same
+        // file a second output.
+        let waiting = Set(unreadJobs.map(\.id))
             .union(runIDs.filter { !runCompleted.contains($0) })
-        let listed = Dictionary(queue.jobs.filter { !isFinished($0) || waiting.contains($0.id) }
+        let listed = Dictionary(queue.jobs.filter {
+                                    !isFinished($0)
+                                        || waiting.contains($0.id) && !hasChangedSinceResult($0)
+                                }
                                     .map { ($0.url.canonical.path, $0) },
                                 uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
@@ -1385,6 +1389,12 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
+    }
+
+    private func hasChangedSinceResult(_ job: ToolJob) -> Bool {
+        guard let source = versionStore.versions(for: job.id)?.shipped?.source,
+              let now = FileStamp(job.url) else { return false }
+        return now != source
     }
 
     /// A row joining the run in flight needs everything `compress()` seeds for the rows that

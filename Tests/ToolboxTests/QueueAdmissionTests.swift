@@ -586,20 +586,69 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(env.model.jobs.count, 1)
     }
 
-    func testARowStillToBeRedoneIsNotAddedASecondTime() async throws {
+    /// Another document saved where `input` was.
+    private func replace(_ input: URL) throws {
+        try Data(contentsOf: try Fixtures.blankPDF()).write(to: input, options: .atomic)
+    }
+
+    /// Runs the queue and checks the second row's result landed beside the first's, not on it.
+    private func assertDeliveredApart(_ env: HeavyEnv,
+                                      file: StaticString = #filePath, line: UInt = #line) async throws {
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        let urls = env.model.jobs.compactMap { env.model.versions(for: $0)?.shipped?.url }
+        XCTAssertEqual(Set(urls).count, 2, file: file, line: line)
+        XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) },
+                      file: file, line: line)
+    }
+
+    func testAFileWaitingToBeRedoneCanBeAddedAgain() async throws {
         let env = try HeavyEnv()
         try await env.runToDone()
         env.model.preset = .smallestSize
 
         env.model.add([env.input])
-        XCTAssertEqual(env.model.jobs.count, 1)
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+    }
+
+    func testAChangedFileWaitingToBeRedoneCanBeAddedAgain() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
+        try replace(env.input)
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+    }
+
+    func testAChangedFileStillToBeReadIsAddedAndLeavesTheFirstResult() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        let first = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+        let delivered = try Data(contentsOf: first)
+        try replace(env.input)
+
+        env.model.add([env.input])
+
+        XCTAssertEqual(env.model.jobs.count, 2)
+        try await assertDeliveredApart(env)
+        XCTAssertEqual(try Data(contentsOf: first), delivered)
+    }
+
+    func testARowBeingRedoneIsNotAddedASecondTime() async throws {
+        let env = try HeavyEnv()
+        try await env.runToDone()
+        env.model.preset = .smallestSize
 
         let gate = Gate()
         env.stub.gate = gate
         env.model.compress()
         try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
         env.model.add([env.input])
-        XCTAssertEqual(env.model.jobs.count, 1, "nor while it is being redone")
+        XCTAssertEqual(env.model.jobs.count, 1)
         await gate.open()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
     }
