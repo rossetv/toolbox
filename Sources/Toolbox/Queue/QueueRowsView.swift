@@ -92,16 +92,18 @@ struct QueueRowsView: View {
             }
             .padding(.horizontal, Theme.Spacing.large)
             .padding(.vertical, Theme.Spacing.medium)
-            // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
-            // from a dozen places across the view model (add, remove, skip, clearFinished, the
-            // run's own state writes), and animating in the view layer keeps every one of them
-            // from having to remember a `withAnimation`. Progress writes don't change the id
-            // list, so a running batch doesn't re-trigger this.
-            // Under Reduce Motion the other rows jump, and only once a removed row has faded.
-            .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
-                                    : Theme.Motion.standard,
-                       value: model.jobs.map(\.id))
         }
+        // On the scroll view, not its content: the clamp after a removal at the bottom of a
+        // long list must move with the rows.
+        // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
+        // from a dozen places across the view model (add, remove, skip, clearFinished, the
+        // run's own state writes), and animating in the view layer keeps every one of them
+        // from having to remember a `withAnimation`. Progress writes don't change the id
+        // list, so a running batch doesn't re-trigger this.
+        // Under Reduce Motion the other rows jump, and only once a removed row has faded.
+        .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
+                                : Theme.Motion.standard,
+                   value: model.jobs.map(\.id))
     }
 
     /// `RowPoof` on its own fast ease-out, deliberately shorter than the standard spring the rows
