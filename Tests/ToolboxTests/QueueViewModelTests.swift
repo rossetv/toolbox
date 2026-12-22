@@ -838,8 +838,9 @@ final class QueueViewModelTests: XCTestCase {
 
         await model.useVersion(.runnerUp, for: job)
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
-        // The stub has written both files and is now suspended on the gate — delete the runner-up
-        // it just wrote before releasing it, so the switch that follows finds nothing to promote.
+        // The call is counted before the files are written, so the runner-up is waited for. Then it
+        // is deleted with the stub held at the gate, and the switch finds nothing to promote.
+        try await waitUntil(timeout: 5) { FileManager.default.fileExists(atPath: runnerUpURL.path) }
         try FileManager.default.removeItem(at: runnerUpURL)
         await gate.open()
 
@@ -875,6 +876,7 @@ final class QueueViewModelTests: XCTestCase {
         let callsBefore = env.stub.callCount
         await model.useVersion(.runnerUp, for: job)
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
+        try await waitUntil(timeout: 5) { FileManager.default.fileExists(atPath: runnerUpURL.path) }
         try FileManager.default.removeItem(at: runnerUpURL)
         await gate.open()
         try await waitUntil(timeout: 5) { !model.switchesInFlight.contains(job.id) }
