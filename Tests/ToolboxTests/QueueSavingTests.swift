@@ -489,6 +489,54 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(desk.model.recompressState(for: desk.job), .armed(.balanced))
     }
 
+    /// A different size for each quality, so that one result can be told from another.
+    private func sizeByQuality(_ desk: Desk) {
+        desk.engine.script = { _, preset in
+            let bytes = [CompressPreset.balanced: 1_200, .smallestSize: 800, .maximumQuality: 2_000][preset]!
+            return .init(outcome: .compressed(before: 9_000, after: bytes), shippedBytes: bytes,
+                         runnerUpBytes: nil)
+        }
+    }
+
+    /// Whether the original is replaced before or after the newer result, and even once it has gone.
+    func testAVersionOfAnotherOriginalIsPutBesideTheFileInUseNeverOverIt() async throws {
+        for (isRedone, isGone) in [(true, false), (true, true), (false, false)] {
+            let desk = try desk()
+            sizeByQuality(desk)
+            try await desk.run()
+            try await desk.change(to: .smallestSize)
+            try replaceOriginal(desk)
+            if isRedone { try await desk.change(to: .maximumQuality) }
+            if isGone { try FileManager.default.removeItem(at: desk.input) }
+            let inUse = try desk.shipped().url
+            let content = try Data(contentsOf: inUse)
+
+            await desk.model.useVersion(.previous, for: desk.job)
+
+            try assertLeftBehind(desk, inUse, content)
+            XCTAssertEqual(try desk.shipped().bytes, 1_200)
+            XCTAssertTrue(desk.note.contains("The original has changed"), desk.note)
+        }
+    }
+
+    /// Whether the copy of the old original is the file in use or a version kept beside it.
+    func testACopyOfAnOriginalSinceReplacedDoesNotStandInForIt() async throws {
+        for isParked in [false, true] {
+            let desk = try await finished()
+            await desk.model.useCard(.originalReference, for: desk.job)
+            if isParked { try await desk.change(to: .smallestSize) }
+            let inUse = try desk.shipped().url
+            let content = try Data(contentsOf: inUse)
+            try replaceOriginal(desk)
+            XCTAssertEqual(desk.row?.cards.last?.key, .originalReference)
+
+            await desk.model.useCard(.originalReference, for: desk.job)
+
+            try assertLeftBehind(desk, inUse, content)
+            XCTAssertEqual(try Data(contentsOf: try desk.shipped().url), try Data(contentsOf: desk.input))
+        }
+    }
+
     // MARK: making a version again
 
     /// A finished row whose second version has gone, being made again and held in the engine or,

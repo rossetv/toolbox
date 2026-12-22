@@ -72,17 +72,22 @@ struct RowVersions: Equatable {
     /// The popover's radio list in screen order: the file in use, this run's alternative, the
     /// previous version, and the untouched original last.
     ///
-    /// The Original row is SYNTHESISED from `originalURL` rather than stored, and is omitted in the
-    /// three cases where it would list one file twice: no original recorded, the original is already
-    /// what shipped (after a switch to it), or a parked slot already holds the `.original` variant
-    /// (the gs leg bloated and there was nothing legitimate to offer — R6/R7).
+    /// The Original row is SYNTHESISED from `originalURL` rather than stored, and is omitted where
+    /// no original is recorded, or where it would list one file twice: a version is already a copy
+    /// of it, delivered by a switch or parked. A copy made before the original changed is not.
     var cards: [(key: VersionCardKey, version: FileVersion)] {
         var out: [(key: VersionCardKey, version: FileVersion)] = []
         if let shipped { out.append((.shipped, shipped)) }
         if let runnerUp { out.append((.runnerUp, runnerUp)) }
         if let previous { out.append((.previous, previous)) }
-        if let originalURL, shipped?.variant != .original,
-           runnerUp?.variant != .original, previous?.variant != .original {
+        let isListed = { (url: URL) in
+            [shipped, runnerUp, previous].compactMap { $0 }.contains { version in
+                guard version.variant == .original else { return false }
+                guard let source = version.source, let now = FileStamp(url) else { return true }
+                return source == now
+            }
+        }
+        if let originalURL, !isListed(originalURL) {
             out.append((.originalReference,
                         FileVersion(url: originalURL, bytes: originalBytes,
                                     preset: rowPreset, variant: .original)))

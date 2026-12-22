@@ -527,7 +527,8 @@ the capsule. Header: thumbnail + filename + "Switch any time before you quit" + 
 unselected rows): **Rebuilt · {size}** (selected, accent subtitle "In use. Text sharp,
 paper texture smoothed."), **Photographs · {size}** ("Pages untouched, only lighter."),
 **Original · {size}** ("Never modified, still in its folder."). Selecting swaps the file
-on disk instantly. Footer: full-width `SecondaryButton` "Compare versions…" (opens both in
+on disk instantly. A version made from an original that has since changed is saved beside the
+file in use, never over it, and the Original row then offers the file as it is now. Footer: full-width `SecondaryButton` "Compare versions…" (opens both in
 Preview). Searchability suffixes on each subtitle are a recorded divergence — see §11.
 
 ### 08 — Change quality

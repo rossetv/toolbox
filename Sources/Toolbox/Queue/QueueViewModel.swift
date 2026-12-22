@@ -3269,8 +3269,10 @@ final class QueueViewModel: ObservableObject {
               let shipped = row.shipped,
               let originalURL = row.originalURL,
               // Already in use: a second switch would list the original twice and park it over the
-              // compressed version the first switch preserved.
-              shipped.variant != .original else { return }
+              // compressed version the first switch preserved. A copy made before the original
+              // changed is not the original.
+              shipped.variant != .original
+                || Self.isFromAnotherOriginal(shipped, now: FileStamp(originalURL)) else { return }
 
         switchesInFlight.insert(job.id)
         defer { endSwitch(job.id) }
@@ -3508,7 +3510,13 @@ final class QueueViewModel: ObservableObject {
         let fm = FileManager.default
         guard fm.fileExists(atPath: shipped.url.path) else { throw RunnerUpStore.ReplaceError.changed }
         var isSwitched = false
-        if versionStore.isAsDelivered(shipped.url), let stamp = versionStore.deliveredStamp(shipped.url) {
+        // A version of another document never takes this one's place, nor this one's another's.
+        let isAnotherOriginal = Self.isFromAnotherOriginal(shipped, now: now)
+            || Self.isFromAnotherOriginal(parked, now: now)
+            // Which still shows when the original itself has gone.
+            || Self.isFromAnotherOriginal(parked, now: shipped.source)
+        if !isAnotherOriginal, versionStore.isAsDelivered(shipped.url),
+           let stamp = versionStore.deliveredStamp(shipped.url) {
             do {
                 let written = try await store.switchVersions(shipped: shipped.url, runnerUp: parked.url,
                                                              expecting: stamp)
@@ -3536,7 +3544,7 @@ final class QueueViewModel: ObservableObject {
                                       of: original, for: job.id)
             versionStore.ship(slot, at: free, for: job.id)
             clearNotesSettledBySwitch(job.id)
-            noteMoved(job.id, from: shipped.url, to: free)
+            noteMoved(job.id, from: shipped.url, to: free, originalChanged: isAnotherOriginal)
         }
         if let now, now != parked.source { versionStore.setOriginalBytes(now.size, for: job.id) }
     }
