@@ -98,8 +98,13 @@ struct RootView: View {
             UpdateBannerView.content(for: updater.phase, version: $0.version,
                                      isBusy: model.isBusyForUpdate, hasList: !model.jobs.isEmpty).message
         }
+        // Room below the cut for the fading banner: under Reduce Motion its row closes at once.
+        let overhang: CGFloat = reduceMotion ? 200 : 0
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
+            // The empty strip keeps the row full width and top-anchored while the banner goes,
+            // or the banner is cut at both sides, or drifts up as it fades.
+            ZStack(alignment: .top) {
+                Color.clear.frame(height: 0)
                 if let release {
                     UpdateBannerView(release: release, isBusy: model.isBusyForUpdate,
                                      hasList: !model.jobs.isEmpty, updater: updater,
@@ -107,10 +112,12 @@ struct RootView: View {
                         .transition(reduceMotion ? .opacity : .move(edge: .top))
                 }
             }
-            // Full width even while empty, or the banner is cut at both sides as it comes and goes.
-            .frame(maxWidth: .infinity)
-            // Clips the slide at the top edge; the fade needs no clip, and one would wipe it.
-            .clipShape(Rectangle().inset(by: reduceMotion ? -200 : 0))
+            // Nothing of the banner shows above its own place.
+            .padding(.bottom, overhang)
+            .clipped()
+            .padding(.bottom, -overhang)
+            // Over the queue, which would otherwise cover the fading banner.
+            .zIndex(1)
             QueueView(model: model, history: model.history, showAbout: $showAbout)
                 .animation(reduceMotion ? nil : slide, value: isShown)
         }

@@ -183,6 +183,8 @@ struct UpdateBannerView: View {
         .padding(.horizontal, Theme.Spacing.large)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.Colors.accent.opacity(0.09))
+        // Opaque underneath: it can fade over the queue, whose words must not show through.
+        .background(.background)
         .overlay(alignment: .bottom) {
             Rectangle().fill(Theme.Colors.hairline).frame(height: 0.5)
         }
