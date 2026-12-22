@@ -489,15 +489,17 @@ struct CompressEngine {
         }
     }
 
-    /// Copies a version to switch to into its slot. False, leaving nothing there, when the copy is
-    /// not as long as its source.
+    /// Copies a version to switch to into its slot. False when the copy is not as long as its source,
+    /// or when the slot is taken: a file already there is never touched.
     func park(_ version: URL, at slot: URL) -> Bool {
-        try? copyVersion(version, slot)
+        let fm = FileManager.default
+        let part = slot.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).part")
+        defer { try? fm.removeItem(at: part) }
+        try? copyVersion(version, part)
         // A locked original's lock comes with the copy, and a slot must stay removable.
-        FileManager.default.unlockCopy(at: slot)
-        if Self.fileSize(slot) == Self.fileSize(version) { return true }
-        try? FileManager.default.removeItem(at: slot)
-        return false
+        fm.unlockCopy(at: part)
+        guard Self.fileSize(part) == Self.fileSize(version) else { return false }
+        return (try? fm.moveItemExclusively(at: part, to: slot)) != nil
     }
 
     /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
