@@ -217,8 +217,9 @@ final class PageBoxTests: XCTestCase {
         let input = try scan(overlay: overlay, extra: cropBox(CGRect(x: 60, y: 190, width: 400, height: 400)))
         let (_, output) = try await compress(input, .balanced, ghostscript: false)
         XCTAssertEqual(try words(onlyPage(output)).map(\.text), ["shown", "words"])
-        let page = try onlyPage(output)
-        page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
-        XCTAssertEqual(words(page).map(\.text), ["hidden", "words", "shown", "words"])
+        var data = try Data(contentsOf: output)
+        data.replaceSubrange(try XCTUnwrap(data.range(of: Data("/CropBox".utf8))), with: Data("/NoCrops".utf8))
+        try data.write(to: output)
+        XCTAssertEqual(try words(onlyPage(output)).map(\.text), ["hidden", "words", "shown", "words"])
     }
 }

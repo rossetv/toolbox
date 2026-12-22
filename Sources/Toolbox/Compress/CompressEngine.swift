@@ -616,23 +616,13 @@ struct CompressEngine {
             let box = page.bounds(for: .mediaBox)
             guard box.width > 0, box.height > 0 else { return nil }
 
+            // Read before the text, which widens the page's crop box.
             let crop = Self.displayedCrop(of: page, mediaBox: box)
 
-            // Preserve an OCR text layer if the page carries one. A page with extractable text that
-            // cannot be faithfully re-embedded declines the whole document to gs (which keeps it):
-            // a rotated page (text placement on the baked-in-rotation raster is deferred), or a
-            // layer `ScanTextLayer` cannot carry over. PDFKit leaves out what the crop box hides, so
-            // the box is widened first: the hidden pixels are kept, and so are their words.
-            page.setBounds(box, for: .cropBox)
-            let ocrText: [PositionedText]
-            if page.string?.isEmpty == false {
-                guard ((page.rotation % 360) + 360) % 360 == 0,
-                      let runs = ScanTextLayer.runs(on: page, mediaBox: box) else { return nil }
-                ocrText = runs
-                textPageIndices.append(index)
-            } else {
-                ocrText = []
-            }
+            // Preserve an OCR text layer if the page carries one. Text that cannot be faithfully
+            // re-embedded declines the whole document to gs, which keeps it.
+            guard let ocrText = ScanTextLayer.runs(on: page) else { return nil }
+            if !ocrText.isEmpty { textPageIndices.append(index) }
 
             // Render at the preset's bilevel DPI, bounded so a hostile /MediaBox cannot blow memory.
             let scale = CGFloat(preset.bilevelDPI) / 72.0
@@ -674,9 +664,7 @@ struct CompressEngine {
         if !textPageIndices.isEmpty {
             guard let rebuilt = PDFDocument(url: staged) else { return nil }
             for index in textPageIndices {
-                guard let page = rebuilt.page(at: index) else { return nil }
-                page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
-                guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard let page = rebuilt.page(at: index), ScanTextLayer.runs(on: page)?.isEmpty == false
                 else { return nil }
             }
         }

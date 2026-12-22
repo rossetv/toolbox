@@ -16,11 +16,35 @@ enum ScanTextLayer {
         let box: CGRect
     }
 
-    /// The page's text as runs for `PDFWriter.contentStream`, normalised to the page as displayed,
-    /// or nil when it cannot be carried over faithfully: a character the WinAnsi layer would lose, a
-    /// line that does not read from left to right, or no words at all. The page must have rotation 0.
-    static func runs(on page: PDFPage, mediaBox: CGRect) -> [PositionedText]? {
-        guard mediaBox.width > 0, mediaBox.height > 0,
+    /// The page's text as runs for `PDFWriter.contentStream`, normalised to the page as displayed.
+    /// Empty when the page has none. Nil when it cannot be carried over faithfully: on a turned
+    /// page, with a character the WinAnsi layer would lose, or in a line that does not read from
+    /// left to right.
+    ///
+    /// Leaves `page` with a crop box as large as its media box: PDFKit's copy of a page shares it.
+    static func runs(on page: PDFPage) -> [PositionedText]? {
+        let mediaBox = page.bounds(for: .mediaBox)
+        guard page.pageRef?.getBoxRect(.cropBox) != mediaBox else { return read(page, mediaBox: mediaBox) }
+        // PDFKit leaves out what the crop box hides. Those pixels are kept, and so are their words.
+        // Before macOS 27 a wider box only counts once the page has been written and read again.
+        return autoreleasepool {
+            guard let copy = page.copy() as? PDFPage else { return nil }
+            copy.setBounds(mediaBox, for: .cropBox)
+            let single = PDFDocument()
+            single.insert(copy, at: 0)
+            guard let whole = single.dataRepresentation().flatMap(PDFDocument.init(data:)) else { return nil }
+            // On macOS 15 a page whose document is gone counts its characters one off.
+            return withExtendedLifetime(whole) {
+                guard let runs = whole.page(at: 0).flatMap({ read($0, mediaBox: mediaBox) }),
+                      !runs.isEmpty || page.string?.isEmpty != false else { return nil }
+                return runs
+            }
+        }
+    }
+
+    private static func read(_ page: PDFPage, mediaBox: CGRect) -> [PositionedText]? {
+        guard page.string?.isEmpty == false else { return [] }
+        guard page.rotation % 360 == 0, mediaBox.width > 0, mediaBox.height > 0,
               let all = page.string as NSString?,
               let selection = page.selection(for: mediaBox) else { return nil }
         func box(_ range: NSRange) -> CGRect? {
