@@ -60,7 +60,7 @@ struct LockedPDF {
         /// Outside printable ASCII, the locks disagree on how a password is written, and PDFKit
         /// refuses some correct ones.
         case unusablePassword
-        /// The result would open with the first 32 characters alone, which the source does not.
+        /// The result would open with more than this password, which the source does not.
         case passwordTooLong
         case cannotLock
 
@@ -115,7 +115,7 @@ struct LockedPDF {
             return
         }
         limits = lock.limits
-        if let password, password.utf8.count > Self.maxPasswordBytes {
+        if let password, password.utf8.count >= Self.maxPasswordBytes {
             switch lock.cipher {
             case .rc4, .aes(bits: 128): break
             default: throw Failure.passwordTooLong
@@ -123,7 +123,8 @@ struct LockedPDF {
         }
     }
 
-    /// Every lock before AES-256 takes this much of a password and ignores the rest.
+    /// Every lock before AES-256 takes this much of a password and ignores the rest. So one this long
+    /// already opens with anything added to it.
     private static let maxPasswordBytes = 32
 
     static func protection(of url: URL) -> Protection {

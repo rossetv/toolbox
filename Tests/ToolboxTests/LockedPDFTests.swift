@@ -235,8 +235,12 @@ final class LockedPDFTests: XCTestCase {
                 XCTAssertEqual($0 as? LockedPDF.Failure, .wrongPassword)
             }
         }
-        let whole = String(long.prefix(32))
-        XCTAssertNoThrow(try LockedPDF(opening: LockedFixtures.pdf(.aes(bits: 256), user: whole), password: whole))
+        // The new lock would open with 32 characters and anything after them.
+        let full = String(long.prefix(32)), shorter = String(long.prefix(31))
+        XCTAssertThrowsError(try LockedPDF(opening: LockedFixtures.pdf(.aes(bits: 256), user: full), password: full)) {
+            XCTAssertEqual($0 as? LockedPDF.Failure, .passwordTooLong)
+        }
+        XCTAssertNoThrow(try LockedPDF(opening: LockedFixtures.pdf(.aes(bits: 256), user: shorter), password: shorter))
     }
 
     // MARK: - Locking the result

@@ -69,7 +69,7 @@ final class LockedCompressTests: XCTestCase {
         let long = "madeup-" + String(repeating: "abcdefgh", count: 4)
         let cases: [(LockedPDF.Lock.Cipher, String)] = [
             (.aes(bits: 256), #" made (up) \ %% <41> /x "#), (.aes(bits: 256), "madeup)"), (.aes(bits: 256), "madeup\\"),
-            (.aes(bits: 256), String(long.prefix(32))), (.rc4(bits: 40), long), (.rc4(bits: 128), long), (.aes(bits: 128), long),
+            (.aes(bits: 256), String(long.prefix(31))), (.rc4(bits: 40), long), (.rc4(bits: 128), long), (.aes(bits: 128), long),
         ]
         for (cipher, password) in cases {
             let source = try LockedFixtures.pdf(cipher, user: password)
