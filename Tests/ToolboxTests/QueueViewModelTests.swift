@@ -2652,6 +2652,29 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertNil(model.recompressErrors[job.id])
     }
 
+    func testARebuildCanBeCancelledAndLeavesTheDeliveredFileAsItWas() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let job = try await env.runToDone()
+        let delivered = try XCTUnwrap(model.versions(for: job)?.shipped?.url)
+        let before = try Data(contentsOf: delivered)
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: job)?.runnerUp?.url))
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.useVersion(.runnerUp, for: job)
+        try await waitUntil(timeout: 5) { env.stub.callCount == 2 }
+        XCTAssertTrue(model.isRebuildingVersion)
+        XCTAssertTrue(FileMenu(model: model, sheetOpen: false).canCancel)
+        model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 5) { model.switchesInFlight.isEmpty }
+
+        XCTAssertFalse(model.isRebuildingVersion)
+        XCTAssertFalse(FileMenu(model: model, sheetOpen: false).canCancel)
+        XCTAssertEqual(try Data(contentsOf: delivered), before)
+    }
+
     /// The mirror image of the test above, and the one that matters most: the swap FAILS while the
     /// previous version is still perfectly present on disk. The swap's first step renames the
     /// SHIPPED file inside the output folder and never touches the parked file, so a read-only

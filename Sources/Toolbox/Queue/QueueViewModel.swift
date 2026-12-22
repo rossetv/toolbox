@@ -156,6 +156,8 @@ final class QueueViewModel: ObservableObject {
     /// "no searchability claim in either direction" (spec §6.4).
     private var pendingSearchable: [ToolJob.ID: [VersionCardKey: Bool]] = [:]
     /// Progress fraction for a job in the R10 re-run path, overlaid onto its published state.
+    /// Whether a lost version is being made again, which can be cancelled like a run.
+    var isRebuildingVersion: Bool { !rerunProgress.isEmpty }
     private var rerunProgress: [ToolJob.ID: Double] = [:] {
         didSet { updateActivity() }
     }

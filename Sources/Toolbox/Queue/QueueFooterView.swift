@@ -79,21 +79,25 @@ struct QueueFooterView: View {
             SecondaryButton(title: model.isStopping ? "Stopping\u{2026}" : "Cancel", action: onCancel)
                 .disabled(model.isStopping)
         case .ready, .finished, .problems:
-            let list = model.settled
-            HStack(spacing: Theme.Spacing.small) {
-                if list.offersChangeQuality {
-                    SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
-                }
-                switch list.nextStep {
-                case .start(let title):
-                    if list.offersFinder { finderButton(list.folders, primary: false) }
-                    PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
-                case .showInFinder:
-                    finderButton(list.folders, primary: true)
-                case .addFiles:
-                    PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
-                case .rowHasIt:
-                    SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
+            if model.isRebuildingVersion {
+                SecondaryButton(title: "Cancel", action: onCancel)
+            } else {
+                let list = model.settled
+                HStack(spacing: Theme.Spacing.small) {
+                    if list.offersChangeQuality {
+                        SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
+                    }
+                    switch list.nextStep {
+                    case .start(let title):
+                        if list.offersFinder { finderButton(list.folders, primary: false) }
+                        PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
+                    case .showInFinder:
+                        finderButton(list.folders, primary: true)
+                    case .addFiles:
+                        PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                    case .rowHasIt:
+                        SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                    }
                 }
             }
         }
