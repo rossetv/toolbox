@@ -1180,7 +1180,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         let analysis = try XCTUnwrap(model.analysis(for: job))
@@ -1205,7 +1205,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         let analysis = try XCTUnwrap(model.analysis(for: job))
@@ -1228,7 +1228,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
@@ -1249,7 +1249,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
         XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize),
@@ -1277,7 +1277,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         let id = try await env.runToDone().id
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         // Positive control: rebuild on, `.scanColour`, Smallest Size, shipped MRC — all three terms
         // agree, so the observed ratio is applied and the answer is NOT the raw estimate.
@@ -1294,6 +1294,7 @@ final class QueueViewModelTests: XCTestCase {
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
+        try await env.waitForEveryEstimate()
 
         job = try XCTUnwrap(model.jobs.first)
         let raw = try XCTUnwrap(model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
@@ -2383,7 +2384,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
@@ -2416,7 +2417,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .smallestSize
         try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .balanced
         let job = try XCTUnwrap(model.jobs.first)
@@ -2463,7 +2464,7 @@ final class QueueViewModelTests: XCTestCase {
         let model = env.model
         model.preset = .balanced
         let id = try await env.runToDone().id
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        try await env.waitForEveryEstimate()
 
         model.preset = .smallestSize
         var job = try XCTUnwrap(model.jobs.first)

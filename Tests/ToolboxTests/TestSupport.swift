@@ -424,6 +424,15 @@ struct HeavyEnv {
         func classify(_ url: URL) throws -> PDFContentType { contentType }
     }
 
+    /// Waits until every quality of the first row has been measured, so that what a test reads
+    /// does not depend on which was measured first.
+    func waitForEveryEstimate() async throws {
+        try await waitUntil(timeout: 5) {
+            self.model.jobs.first.flatMap { self.model.analysis(for: $0) }?.estimates.count
+                == CompressPreset.allCases.count
+        }
+    }
+
     /// Add one file and wait for its row to appear — `nil` adds the env's own input.
     @discardableResult
     func addRow(_ url: URL? = nil) async throws -> ToolJob.ID {
