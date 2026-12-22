@@ -36,6 +36,8 @@ struct SettledList: Equatable {
         var lost = false
         /// Not read yet because Start has not been pressed since it was asked for again.
         var readQueued = false
+        /// A scan's question is unanswered, whatever group the row is in.
+        var hasQuestion = false
     }
 
     enum Kind: Equatable { case needsLook, ready, finished, notRedone, notStarted, skipped }
@@ -174,9 +176,10 @@ struct SettledList: Equatable {
         let look = rows.blocked.isEmpty ? nil : Detail(
             text: rows.blocked.count == 1 ? "1 file needs a look" : "\(rows.blocked.count) files need a look",
             isStrong: true)
-        let question = rows.questions.isEmpty ? nil : Detail(
-            text: rows.questions.count == 1 ? "1 scan has a question for you"
-                : "\(rows.questions.count) scans have a question for you",
+        let asking = rows.files.filter { $0.standing == .question || $0.hasQuestion }.count
+        let question = asking == 0 ? nil : Detail(
+            text: asking == 1 ? "1 scan has a question for you"
+                : "\(asking) scans have a question for you",
             isStrong: true)
 
         // The button counts these too, so the line has to say so.

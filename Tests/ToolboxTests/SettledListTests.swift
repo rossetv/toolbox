@@ -515,6 +515,40 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(model.standing(of: model.jobs[0]), .done)
     }
 
+    func testAStoppedRedoOfScansWithAQuestionIsCountedAndStillAsks() async throws {
+        let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
+        let model = env.model
+        model.preset = .balanced
+        for index in 1...3 {
+            let url = env.input.deletingLastPathComponent().appendingPathComponent("scan\(index).pdf")
+            try FileManager.default.copyItem(at: env.input, to: url)
+            try await env.addRow(url)
+        }
+        model.compress()
+        try await finished(env)
+        let gate = Gate()
+        env.stub.gate = gate
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount > 3 }
+        model.cancel()
+        await gate.open()
+        try await finished(env)
+
+        let list = model.settled
+        XCTAssertEqual(list.headline, "Stopped after 0 of 3 files")
+        XCTAssertEqual(list.details.map(\.text).filter { $0.contains("redone") || $0.contains("question") },
+                       ["3 not redone", "3 scans have a question for you"])
+        XCTAssertEqual(list.groups.map(\.kind), [.notRedone])
+        XCTAssertEqual(list.groups.first?.ids.count, 3)
+        XCTAssertEqual(list.nextStep, .start(title: "Recompress 3 PDFs"))
+        for job in model.jobs {
+            let row = QueueRowsView.describe(job: job, model: model, state: .finished, onChoose: { _ in })
+            guard case .question = row.trailing else { return XCTFail("the question can't be reached") }
+            XCTAssertTrue(row.meta.contains("Not redone at Smallest"), row.meta)
+        }
+    }
+
     func testAStopIsForgottenOnceTheQualityIsPutBack() async throws {
         let env = try HeavyEnv()
         let model = env.model

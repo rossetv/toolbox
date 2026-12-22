@@ -725,9 +725,12 @@ struct QueueRowsView: View {
                          onChoose: ((ToolJob.ID) -> Void)? = nil) -> RowDescriptor {
         let standing = model.standing(of: job)
         if standing == .skipped { return describeSkipped(job: job, model: model) }
-        if standing == .question, state != .working, let onChoose {
+        let asks = standing == .question
+            || standing == .notRedone && model.pendingConsents.contains(job.id)
+        if asks, state != .working, let onChoose {
+            let question = "Compressed. This scan could look sharper or be smaller: which do you want?"
             return RowDescriptor(
-                meta: "Compressed. This scan could look sharper or be smaller: which do you want?",
+                meta: [question, notRedoneLine(job, model: model)].compactMap { $0 }.joined(separator: "\n"),
                 emphasis: .question,
                 trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
                 canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
@@ -979,6 +982,11 @@ struct QueueRowsView: View {
 
     // MARK: done
 
+    private static func notRedoneLine(_ job: ToolJob, model: QueueViewModel) -> String? {
+        model.standing(of: job) == .notRedone
+            ? "Not redone at \(model.effectivePreset(for: job.id).title)." : nil
+    }
+
     /// The model's note rides beside a finished row's own line rather than replacing it: the row's
     /// result stays on screen and openable, and a button press never fails silently.
     private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
@@ -996,8 +1004,7 @@ struct QueueRowsView: View {
         let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
         let forms = row?.shipped?.lacksFormFields == true
             ? "This copy’s form fields can’t be filled in any more." : nil
-        let notRedone = model.standing(of: job) == .notRedone
-            ? "Not redone at \(model.effectivePreset(for: job.id).title)." : nil
+        let notRedone = notRedoneLine(job, model: model)
         let isNote = words.isNote || note != nil || forms != nil || notRedone != nil
         let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
 

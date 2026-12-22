@@ -75,9 +75,10 @@ extension QueueViewModel {
             return skippedRows.contains(job.id) ? .skipped : .blocked
         case .done(let outcome):
             if switchesInFlight.contains(job.id) { return .switching }
-            if pendingConsents.contains(job.id) { return .question }
-            // Only while it is still waiting: the quality may have been put back since.
+            // Only while it is still waiting: it may have been unticked since. Ahead of a question,
+            // so that the row still counts as not redone.
             if stoppedRedos[job.id] != nil, case .armed = recompressState(for: job) { return .notRedone }
+            if pendingConsents.contains(job.id) { return .question }
             if recompressErrors[job.id] != nil { return .note }
             let searchable = versions(for: job)?.searchableByCard[.shipped]
             if isUnread(job) { return .notRead }
@@ -95,6 +96,7 @@ extension QueueViewModel {
         var file = SettledList.File(id: job.id, standing: recordedStanding(of: job), source: job.url)
         file.hasNote = noteIsFailure(job.id)
         file.readQueued = queuedReads.contains(job.id)
+        file.hasQuestion = pendingConsents.contains(job.id)
         switch job.state {
         case .queued, .analysing:
             file.problem = inspections[job.id]?.problem

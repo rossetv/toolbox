@@ -499,7 +499,7 @@ was changed."
 rows scroll: "{n} need a look" (questions first; "Skip All" when two or more failed), "{n}
 ready to start", "{n} finished" (notes first), "{n} not redone", "{n} not started", "{n} skipped".
 A row not redone adds "Not redone at {quality}." with a note mark, while it still waits for that;
-choosing another quality forgets the stop.
+choosing another quality forgets the stop. A scan with a question stays here and still asks it.
 
 **Rows.** "Compressed · 78% smaller", "Rebuilt and searchable", "Original version",
 "Already as small as it can be", "Already searchable", "Made searchable". A file whose
