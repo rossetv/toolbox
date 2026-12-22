@@ -113,6 +113,7 @@ struct RootView: View {
         .onAppear {
             WindowSetup.applyMinimumSize(NSSize(width: 900, height: 640))
             QuitGuard.shared.watch(model)
+            QuitGuard.shared.watch(updater)
             OpenedFiles.shared.connect { [weak model] in model?.add($0) }
         }
         .focusedSceneValue(\.updateChecker, updateChecker)
