@@ -331,6 +331,17 @@ final class LockedPDFTests: XCTestCase {
         XCTAssertThrowsError(try limited.check(Fixtures.bornDigitalPDF(pages: 2)), "limits gone")
     }
 
+    func testARightThatMacOSDeniesOnTheSourceIsNoticedOnTheResult() throws {
+        func opened(_ flags: Int32, _ cipher: LockedPDF.Lock.Cipher = .rc4(bits: 128)) throws -> PDFDocument {
+            try LockedPDF(opening: LockedFixtures.pdf(cipher, flags: flags), password: password).document
+        }
+        let noCopying: Int32 = -532, noPrinting: Int32 = -2056
+        XCTAssertTrue(LockedPDF.grants(try opened(-4), moreThan: try opened(noCopying)))
+        XCTAssertTrue(LockedPDF.grants(try opened(noPrinting), moreThan: try opened(noCopying)), "one right for another")
+        XCTAssertFalse(LockedPDF.grants(try opened(noCopying), moreThan: try opened(-4)))
+        XCTAssertFalse(LockedPDF.grants(try opened(noCopying), moreThan: try opened(noCopying, .aes(bits: 256))))
+    }
+
     /// PDFKit opens each of them, and says it has no limits.
     func testLimitsThatCannotBeReadAreNotDropped() throws {
         for user in ["", password] {

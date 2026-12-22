@@ -178,8 +178,13 @@ struct LockedPDF {
               let opened = try? Self.open(result, password: password),
               opened.permissionsStatus == (isOpenedByOwner ? .owner : .user),
               // Whatever the bytes seemed to say, the source has these limits.
-              opened.accessPermissions.rawValue & ~document.accessPermissions.rawValue == 0 else { throw Failure.cannotLock }
+              !Self.grants(opened, moreThan: document) else { throw Failure.cannotLock }
         guard opened.pageCount > 0, opened.pageCount == document.pageCount else { throw CompressError.validationFailed }
+    }
+
+    /// Whether macOS allows anything on `result` that it denies on `source`.
+    static func grants(_ result: PDFDocument, moreThan source: PDFDocument) -> Bool {
+        result.accessPermissions.rawValue & ~source.accessPermissions.rawValue != 0
     }
 
     // MARK: - Opening
