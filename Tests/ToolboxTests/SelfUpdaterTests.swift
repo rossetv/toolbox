@@ -644,10 +644,10 @@ final class SelfUpdaterTests: XCTestCase {
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, _) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertTrue(message.contains("insecure"), "the message names the reason: \(message)")
+        XCTAssertTrue(message.contains("isn't secure"), "the message names the reason: \(message)")
         XCTAssertTrue(insecure.servedPaths.isEmpty, "the insecure hop must never be fetched")
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
@@ -702,10 +702,10 @@ final class SelfUpdaterTests: XCTestCase {
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, _) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertTrue(message.contains("didn't contain"), message)
+        XCTAssertTrue(message.contains("wasn't built properly"), message)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
         XCTAssertEqual(try contents(of: bundle.deletingLastPathComponent()), ["Toolbox.app"])
     }
@@ -722,10 +722,10 @@ final class SelfUpdaterTests: XCTestCase {
         // The release says 9.9.9; the DMG carries 1.2.3.
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, _) = updater.phase else {
+        guard case .failed(let message, _, _) = updater.phase else {
             return XCTFail("expected a failure, got \(updater.phase)")
         }
-        XCTAssertTrue(message.contains("version"), message)
+        XCTAssertTrue(message.contains("wasn't built properly"), message)
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
 
@@ -740,7 +740,7 @@ final class SelfUpdaterTests: XCTestCase {
         guard case .degradedToReleasePage(let reason) = updater.phase else {
             return XCTFail("expected a degrade, got \(updater.phase)")
         }
-        XCTAssertTrue(reason.contains("Applications"), reason)
+        XCTAssertTrue(reason.contains("move it to your Applications folder"), reason)
         XCTAssertTrue(server.servedPaths.isEmpty, "nothing is downloaded that could not be installed")
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
@@ -753,10 +753,54 @@ final class SelfUpdaterTests: XCTestCase {
 
         await updater.update(release: release(dmgURL: nil))
 
-        guard case .degradedToReleasePage = updater.phase else {
-            return XCTFail("expected a degrade, got \(updater.phase)")
+        guard case .failed(_, _, let offersDownload) = updater.phase else {
+            return XCTFail("expected a failure, got \(updater.phase)")
         }
+        XCTAssertFalse(offersDownload, "the release page has nothing to download either")
         XCTAssertTrue(server.servedPaths.isEmpty)
+    }
+
+    @MainActor
+    func testAnAppThisAccountCannotReplaceIsRefusedBeforeDownloading() async throws {
+        // The Applications folder itself, then a folder inside the app, as a `sudo` install leaves it.
+        for locked in ["..", "Contents/MacOS"] {
+            let bundle = try makeInstalledApp()
+            let folder = bundle.appendingPathComponent(locked).standardizedFileURL
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+            addTeardownBlock {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            }
+            let server = try startDMGServer()
+            let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+
+            await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+            guard case .degradedToReleasePage(let reason) = updater.phase else {
+                return XCTFail("\(locked): expected a degrade, got \(updater.phase)")
+            }
+            XCTAssertTrue(reason.contains("account can't replace"), reason)
+            XCTAssertTrue(server.servedPaths.isEmpty, locked)
+        }
+    }
+
+    @MainActor
+    func testAReleaseWithABrokenSignatureNeverReachesReady() async throws {
+        let bundle = try makeInstalledApp()
+        let tampered = try Self.makeDMG(named: "tampered-\(UUID().uuidString)", in: Self.fixtureRoot) { payload in
+            let app = payload.appendingPathComponent("Toolbox.app")
+            try Self.writeApp(at: app, version: Self.newVersion)
+            try Data("changed".utf8).write(to: app.appendingPathComponent("Contents/added-after-signing"))
+        }
+        let server = try startServer()
+        server.route("/Toolbox.dmg", .init(status: 200, body: try Data(contentsOf: tampered)))
+        server.route("/Toolbox.dmg.sha256", .init(status: 200, body: try Self.shasumOutput(for: tampered)))
+        let updater = try makeUpdater(bundle: bundle, relaunches: RelaunchLog())
+
+        await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+
+        guard case .failed(_, _, let offersDownload) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        XCTAssertFalse(offersDownload)
+        XCTAssertNil(updater.preparedDownload)
     }
 
     // MARK: - Relaunch helper
@@ -865,10 +909,10 @@ final class SelfUpdaterTests: XCTestCase {
             dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
             allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
             clearQuarantine: { _ in throw StripFailed() })) { error in
-            guard case SelfUpdater.InstallFailure.failed(let message, _) = error else {
+            guard case SelfUpdater.InstallFailure.failed(let message, _, _) = error else {
                 return XCTFail("expected an install failure, got \(error)")
             }
-            XCTAssertTrue(message.contains("quarantine"), message)
+            XCTAssertTrue(message.contains("prepare"), message)
         }
 
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion,
@@ -894,7 +938,7 @@ final class SelfUpdaterTests: XCTestCase {
             dmg: Self.goodDMG, expectedVersion: Self.newVersion, bundleURL: bundle,
             allowedApplicationsRoots: [bundle.deletingLastPathComponent()],
             clearQuarantine: { _ in throw SystemTool.TimedOut() })) { error in
-            guard case SelfUpdater.InstallFailure.failed(let message, _) = error else {
+            guard case SelfUpdater.InstallFailure.failed(let message, _, _) = error else {
                 return XCTFail("expected an install failure, got \(error)")
             }
             XCTAssertTrue(message.contains("too long"), message)
@@ -990,6 +1034,7 @@ final class SelfUpdaterTests: XCTestCase {
                 }
                 named = savedCopy
                 XCTAssertTrue(message.contains(savedCopy.path), "the message names the copy: \(message)")
+                XCTAssertTrue(message.contains("Quit Toolbox first"), message)
             }
 
             let saved = try XCTUnwrap(named)
@@ -1047,8 +1092,9 @@ final class SelfUpdaterTests: XCTestCase {
         try Data(contentsOf: Self.wrongVersionDMG).write(to: XCTUnwrap(updater.preparedDownload))
         await updater.restartToUpdate()
 
-        guard case .failed(let message, _) = updater.phase else { return XCTFail("got \(updater.phase)") }
-        XCTAssertTrue(message.contains("checksum"), message)
+        guard case .failed(let message, let canRetry, _) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        XCTAssertTrue(message.contains("damaged or changed"), message)
+        XCTAssertFalse(canRetry, "the same release must not be offered again")
         XCTAssertEqual(SelfUpdater.bundleVersion(of: bundle), Self.installedVersion)
     }
 
@@ -1154,9 +1200,9 @@ final class SelfUpdaterTests: XCTestCase {
 
         await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
 
-        guard case .failed(let message, let canRetry) = updater.phase else { return XCTFail("got \(updater.phase)") }
+        guard case .failed(let message, _, let offersDownload) = updater.phase else { return XCTFail("got \(updater.phase)") }
         XCTAssertTrue(message.contains("macOS 14.0"), message)
-        XCTAssertFalse(canRetry)
+        XCTAssertFalse(offersDownload, "the download would not run here either")
         XCTAssertNil(updater.preparedDownload)
     }
 

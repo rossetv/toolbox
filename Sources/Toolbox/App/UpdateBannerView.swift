@@ -118,14 +118,14 @@ struct UpdateBannerView: View {
         case .degradedToReleasePage(let reason):
             return Content(headline: available, message: reason, isWarning: true,
                            button: .downloadPage, close: .hideForNow)
-        case .failed(let message, let canRetry):
+        case .failed(let message, let canRetry, let offersDownload):
             let wait = canRetry && isBusy ? " You can try again when this batch finishes." : ""
             return Content(headline: failed, message: message + wait, isWarning: true,
-                           button: canRetry ? .tryAgain : .downloadPage,
+                           button: canRetry ? .tryAgain : offersDownload ? .downloadPage : nil,
                            isButtonEnabled: !(canRetry && isBusy), close: .hideForNow)
         case .restoreFailed(let message, let savedCopy):
             return Content(headline: failed, message: message, isWarning: true,
-                           button: .showSavedCopy(savedCopy), close: .hideForNow)
+                           button: .showSavedCopy(savedCopy), close: .none)
         }
     }
 

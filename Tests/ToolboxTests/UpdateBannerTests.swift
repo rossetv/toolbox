@@ -31,7 +31,8 @@ final class UpdateBannerTests: XCTestCase {
             (.degradedToReleasePage(reason: "r"), .downloadPage, .hideForNow),
             (.failed(message: "m", canRetry: true), .tryAgain, .hideForNow),
             (.failed(message: "m", canRetry: false), .downloadPage, .hideForNow),
-            (.restoreFailed(message: "m", savedCopy: saved), .showSavedCopy(saved), .hideForNow),
+            (.failed(message: "m", canRetry: false, offersDownload: false), nil, .hideForNow),
+            (.restoreFailed(message: "m", savedCopy: saved), .showSavedCopy(saved), .none),
         ]
         for (phase, button, close) in cases {
             XCTAssertEqual(content(phase).button, button, "\(phase)")

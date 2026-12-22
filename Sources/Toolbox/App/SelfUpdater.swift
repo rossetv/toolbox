@@ -47,12 +47,13 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         /// Downloaded and checked; nothing has been changed yet.
         case readyToRestart
         case installing
-        /// This install cannot be replaced in place (no `.dmg` asset, or the app does not live
-        /// in a writable Applications folder). The banner explains and offers the release page.
+        /// This install cannot be replaced in place. The banner explains and offers the
+        /// release page.
         case degradedToReleasePage(reason: String)
         /// The installed app is unchanged. `canRetry` is false where the same release would
-        /// only fail the same way again.
-        case failed(message: String, canRetry: Bool)
+        /// only fail the same way again, and `offersDownload` where the release page's
+        /// download would be no better.
+        case failed(message: String, canRetry: Bool, offersDownload: Bool = true)
         /// The swap failed AND the restore failed: the previous version is at `savedCopy`.
         /// Final for this run — a second try could only lose track of it.
         case restoreFailed(message: String, savedCopy: URL)
@@ -74,7 +75,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     /// `Phase` by the updater.
     enum InstallFailure: Error, Equatable {
         case degrade(reason: String)
-        case failed(message: String, canRetry: Bool)
+        case failed(message: String, canRetry: Bool, offersDownload: Bool = true)
         case restoreFailed(message: String, savedCopy: URL)
     }
 
@@ -86,8 +87,10 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         let checksum: String
     }
 
-    private nonisolated static let mismatchMessage = "The download didn't match its published "
-        + "checksum, so Toolbox stopped. Download it from the release page instead."
+    private nonisolated static let mismatchMessage = "The download was damaged or changed, so "
+        + "Toolbox didn't install it. Download it from the release page instead."
+    private nonisolated static let brokenReleaseMessage = "This release wasn't built properly, so "
+        + "Toolbox didn't install it. The version you have is unchanged."
     private nonisolated static let savedCopyKey = "updateSavedCopyPath"
 
     @Published private(set) var phase: Phase = .idle
@@ -159,12 +162,12 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         // from under the running jobs.
         guard !isBusy() else { phase = .blockedByRun; return }
         guard let dmgURL = release.dmgURL else {
-            phase = .degradedToReleasePage(
-                reason: "This release doesn't publish a download Toolbox can install.")
+            phase = .failed(message: "This version can't be downloaded yet. Check again later.",
+                            canRetry: false, offersDownload: false)
             return
         }
-        guard Self.installDestination(for: bundleURL, allowedRoots: allowedApplicationsRoots) != nil else {
-            phase = .degradedToReleasePage(reason: Self.cannotReplaceReason)
+        if let reason = Self.cannotReplaceReason(for: bundleURL, allowedRoots: allowedApplicationsRoots) {
+            phase = .degradedToReleasePage(reason: reason)
             return
         }
 
@@ -223,7 +226,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             let installed = try await Task.detached(priority: .userInitiated) {
                 // Checked again: the file has sat on disk since, for as long as the person liked.
                 guard try Self.sha256(of: prepared.dmg) == prepared.checksum else {
-                    throw InstallFailure.failed(message: Self.mismatchMessage, canRetry: true)
+                    throw InstallFailure.failed(message: Self.mismatchMessage, canRetry: false)
                 }
                 return try Self.install(dmg: prepared.dmg, expectedVersion: prepared.version,
                                         bundleURL: bundle, allowedApplicationsRoots: roots,
@@ -292,8 +295,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         } catch {
             if Task.isCancelled { phase = .idle; return }
             if case .failed = phase { return }
-            phase = .failed(message: "Toolbox couldn't check the download against its checksum. "
-                            + "Try again later.", canRetry: true)
+            phase = .failed(message: "Toolbox couldn't check the download. Try again later.",
+                            canRetry: true)
             return
         }
 
@@ -317,8 +320,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         switch error as? InstallFailure {
         case .degrade(let reason):
             phase = .degradedToReleasePage(reason: reason)
-        case .failed(let message, let canRetry):
-            phase = .failed(message: message, canRetry: canRetry)
+        case .failed(let message, let canRetry, let offersDownload):
+            phase = .failed(message: message, canRetry: canRetry, offersDownload: offersDownload)
         case .restoreFailed(let message, let savedCopy):
             defaults.set(savedCopy.path, forKey: Self.savedCopyKey)
             phase = .restoreFailed(message: message, savedCopy: savedCopy)
@@ -341,7 +344,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             task.cancel()
             await MainActor.run {
                 self.phase = .failed(
-                    message: "The download was redirected to an insecure address, so Toolbox "
+                    message: "The download was sent to an address that isn't secure, so Toolbox "
                         + "stopped it. Download it from the release page instead.",
                     canRetry: false)
             }
@@ -459,8 +462,32 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 
     // MARK: - Install
 
-    private nonisolated static let cannotReplaceReason =
-        "Move Toolbox to your Applications folder, then update."
+    /// Why the app at `bundle` can't be swapped for another, or nil when it can.
+    private nonisolated static func cannotReplaceReason(for bundle: URL, allowedRoots: [URL]) -> String? {
+        let parent = bundle.deletingLastPathComponent().standardizedFileURL
+        guard allowedRoots.contains(where: { $0.standardizedFileURL == parent }) else {
+            return "Quit Toolbox, move it to your Applications folder, then open it again."
+        }
+        guard installDestination(for: bundle, allowedRoots: allowedRoots) != nil,
+              canDeleteContents(of: bundle) else {
+            return "Your account can't replace Toolbox. Download the new version from the release page."
+        }
+        return nil
+    }
+
+    /// Deleting a file needs write access to the folder holding it, which a copy installed with
+    /// `sudo` or by another user may not give.
+    private nonisolated static func canDeleteContents(of bundle: URL) -> Bool {
+        let files = FileManager.default
+        guard files.isWritableFile(atPath: bundle.path),
+              let entries = files.enumerator(at: bundle, includingPropertiesForKeys: [.isDirectoryKey])
+        else { return false }
+        for case let entry as URL in entries
+        where (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            if !files.isWritableFile(atPath: entry.path) { return false }
+        }
+        return true
+    }
 
     /// Mounts the DMG, refuses a payload that isn't the expected Toolbox or can't run on this
     /// Mac, and hands the rest to `body`.
@@ -487,22 +514,20 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 
         let payload = mount.appendingPathComponent("Toolbox.app")
         guard FileManager.default.fileExists(atPath: payload.path) else {
-            throw InstallFailure.failed(
-                message: "The download didn't contain Toolbox, so nothing was changed. Check the release page.",
-                canRetry: false)
+            throw InstallFailure.failed(message: brokenReleaseMessage, canRetry: false, offersDownload: false)
         }
         guard bundleVersion(of: payload) == expectedVersion else {
-            throw InstallFailure.failed(
-                message: "The download wasn't the version Toolbox expected, so it was left alone. "
-                    + "Check the release page.",
-                canRetry: false)
+            throw InstallFailure.failed(message: brokenReleaseMessage, canRetry: false, offersDownload: false)
         }
         if let minimum = infoString("LSMinimumSystemVersion", of: payload),
            minimum.compare(systemVersion, options: .numeric) == .orderedDescending {
             throw InstallFailure.failed(
-                message: "This update needs macOS \(minimum) or later, so nothing was changed. "
-                    + "Update macOS first.",
-                canRetry: false)
+                message: "This version needs macOS \(minimum) or later. "
+                    + "Update macOS in System Settings first.",
+                canRetry: false, offersDownload: false)
+        }
+        guard try isSignatureIntact(payload) else {
+            throw InstallFailure.failed(message: brokenReleaseMessage, canRetry: false, offersDownload: false)
         }
         return try body(payload)
     }
@@ -529,9 +554,10 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     ) throws -> URL {
         try withCheckedPayload(of: dmg, expectedVersion: expectedVersion,
                                systemVersion: systemVersion) { payload in
-            guard let destination = installDestination(for: bundleURL, allowedRoots: allowedApplicationsRoots) else {
-                throw InstallFailure.degrade(reason: cannotReplaceReason)
+            if let reason = cannotReplaceReason(for: bundleURL, allowedRoots: allowedApplicationsRoots) {
+                throw InstallFailure.degrade(reason: reason)
             }
+            let destination = bundleURL.deletingLastPathComponent()
 
             // Staged on the destination volume, so the swap below is a same-volume rename.
             let staged = destination.appendingPathComponent(".Toolbox-\(UUID().uuidString).staged.app")
@@ -553,8 +579,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 try? FileManager.default.removeItem(at: staged)
                 if error is SystemTool.TimedOut { throw error }
                 throw InstallFailure.failed(
-                    message: "Toolbox couldn't clear the download's quarantine flag, so it stopped "
-                        + "before changing anything. Try again, or download it from the release page.",
+                    message: "Toolbox couldn't prepare the new version to open, so nothing was "
+                        + "changed. Try again.",
                     canRetry: true)
             }
 
@@ -570,8 +596,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 try? FileManager.default.removeItem(at: staged)
                 throw InstallFailure.failed(
                     message: "Toolbox couldn't check the new version, so the version you have is unchanged. "
-                        + "Try again, or download it from the release page.",
-                    canRetry: true)
+                        + "Download it from the release page instead.",
+                    canRetry: false)
             }
 
             try asideSwap(installed: bundleURL, staged: staged, rename: rename)
@@ -610,7 +636,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
                 let saved = (try? rename(aside, visible)) == nil ? aside : visible
                 throw InstallFailure.restoreFailed(
                     message: "Toolbox couldn't install the update or put the old version back. "
-                        + "Your previous version is safe at \(saved.path) — move it to \(installed.path).",
+                        + "Your previous version is safe at \(saved.path). Quit Toolbox first, "
+                        + "then rename it to “Toolbox”.",
                     savedCopy: saved)
             }
             try? FileManager.default.removeItem(at: staged)
