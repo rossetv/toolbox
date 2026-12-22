@@ -572,6 +572,22 @@ extension OCREngineTests {
         XCTAssertFalse(Self.recognised(["€ 1 200 —", "2024–2025"]).textLayerWouldBeLost)
     }
 
+    func testOnlyThePagesThatCanHoldTheirTextGetALayer() throws {
+        let input = try Fixtures.blankPDF(pages: 2)
+        let output = input.deletingLastPathComponent().appendingPathComponent("searchable.pdf")
+        let box = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1)
+        let recognised = RecognisedDocument(pageText: [0: [PositionedText(text: "Invoice", boundingBox: box)],
+                                                       1: [PositionedText(text: "Договор", boundingBox: box)]],
+                                            geometry: [:], pagesRecognised: 2, pagesSkipped: 0, pageCount: 2)
+        XCTAssertFalse(recognised.textLayerWouldBeLost)
+
+        try OCREngine().append(recognised, to: input, output: output)
+
+        let result = try XCTUnwrap(PDFDocument(url: output))
+        XCTAssertEqual(result.page(at: 0)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), "Invoice")
+        XCTAssertEqual(result.page(at: 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", "")
+    }
+
     private static func recognised(_ runs: [String]) -> RecognisedDocument {
         let boxes = runs.map { PositionedText(text: $0, boundingBox: .zero) }
         return RecognisedDocument(pageText: [0: boxes], geometry: [:], pagesRecognised: 1,

@@ -1031,7 +1031,10 @@ struct QueueRowsView: View {
         // `job.state`, so the outcome keeps saying what the first run did. The store says whether
         // the file the person has now can be searched; nil when nothing was read here.
         let searchable = row?.searchableByCard[.shipped]
-        if outcome.isDegraded, searchable != true {
+        // A version with no text at all says that, not that some of its pages lack it.
+        let isWithoutText = searchable == false
+            && outcome.ocr == .failed(QueueViewModel.somePagesUnwritable)
+        if outcome.isDegraded, searchable != true, !isWithoutText {
             let start = if case .start(let title) = model.settled.nextStep { title } else { "Start" }
             return (degradedWords(outcome, hasNewFile: hasNewFile,
                                   canStillBeRead: model.standing(of: job) == .notRead,
@@ -1081,6 +1084,8 @@ struct QueueRowsView: View {
             case .added: return "Now searchable, but couldn't be made smaller"
             case .alreadySearchable: return "Already searchable, but couldn't be made smaller"
             case .tooFaint: return "Couldn't be made smaller, and too faint to read"
+            case .failed(QueueViewModel.somePagesUnwritable):
+                return "Couldn't be made smaller. \(QueueViewModel.somePagesUnwritable)"
             default: return "Couldn't be made smaller"
             }
         }
@@ -1095,6 +1100,8 @@ struct QueueRowsView: View {
         case .tooFaint:
             return outcome.compress == nil ? "Too faint to read, so no new file was made"
                 : "Already as small as it can be, but too faint to read"
+        case .failed(QueueViewModel.somePagesUnwritable):
+            return QueueViewModel.somePagesUnwritable
         case .failed(let reason):
             return "Text couldn't be read. \(reason)"
         default:

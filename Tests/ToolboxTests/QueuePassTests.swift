@@ -308,6 +308,53 @@ final class QueuePassTests: XCTestCase {
                        .failed("Toolbox can't add this alphabet yet."))
     }
 
+    private var partlyLossy: RecognisedDocument {
+        let box = CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04)
+        return RecognisedDocument(pageText: [0: [PositionedText(text: "HELLO", boundingBox: box)],
+                                             1: [PositionedText(text: "СПРАВКА", boundingBox: box)]],
+                                  geometry: [:], pagesRecognised: 2, pagesSkipped: 0, pageCount: 2)
+    }
+
+    func testAFileWithSomePagesLeftOutIsNotCalledSearchable() async throws {
+        let (env, ocr) = try env(partlyLossy)
+        let model = env.model
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertEqual(ocr.appendCallCount, 2, "both versions get the pages that can be written")
+        let row = try XCTUnwrap(model.versions(for: try job(model, id)))
+        XCTAssertNil(row.searchableByCard[.shipped])
+        XCTAssertNil(row.searchableByCard[.runnerUp])
+        XCTAssertEqual(model.searchableRowCount, 0)
+        XCTAssertFalse(model.canRetryRead(id), "a second read would leave the same pages out")
+        let words = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(words.contains("Some pages aren't searchable"), words)
+
+        await model.useCard(.originalReference, for: try job(model, id))
+
+        let after = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertFalse(after.contains("Some pages"), after)
+        XCTAssertNil(model.versions(for: try job(model, id))?.searchableByCard[.previous],
+                     "the parked version is still claimed neither way")
+    }
+
+    func testTextAddedToSomePagesAloneStillDeliversTheFile() async throws {
+        let (env, _) = try env(partlyLossy)
+        let model = env.model
+        model.compressOn = false
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertTrue(exists(try job(model, id).resultURL))
+        XCTAssertEqual(model.searchableRowCount, 0)
+        let words = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
+        XCTAssertTrue(words.contains("Some pages aren't searchable"), words)
+    }
+
     // MARK: the compress-failure rescue (spec §6.5)
 
     /// A compress-specific failure with OCR on does not fail the job: the `-compressed` reservation

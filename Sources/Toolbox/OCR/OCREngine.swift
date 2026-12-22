@@ -45,15 +45,21 @@ struct RecognisedDocument {
     let pagesSkipped: Int
     let pageCount: Int
 
+    /// The pages whose text would mostly come out as `?`, which get no layer.
+    ///
     /// Letters, not runs or all characters: one Latin page number must not carry a page of `?`
     /// past, and a page of figures must not look readable because its digits are. Half, because
     /// Latin-script languages with accents the font lacks lose up to about a third of their
     /// letters, while Cyrillic and Chinese pages lose nearly all.
-    var textLayerWouldBeLost: Bool {
-        let letters = pageText.values.joined().flatMap { $0.text.filter(\.isLetter) }
-        let lost = letters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count
-        return lost * 2 > letters.count
+    var unwritablePages: Set<Int> {
+        Set(pageText.filter { _, runs in
+            let letters = runs.flatMap { $0.text.filter(\.isLetter) }
+            return letters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count * 2 > letters.count
+        }.keys)
     }
+
+    /// No page with text can take it.
+    var textLayerWouldBeLost: Bool { !pageText.isEmpty && unwritablePages.count == pageText.count }
 
     /// The row's OCR outcome for this recognition — the single named partition every consumer
     /// reads, so "zero usable runs" cannot be re-derived (and re-derived differently) at each
@@ -304,9 +310,11 @@ struct OCREngine {
         // have to be too.
         guard !doc.isEncrypted else { throw OCRError.validationFailed }
 
+        let unwritable = recognised.unwritablePages
+        let pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
         var geometry: [Int: PageGeometry] = [:]
         var pages: [Int: CGPDFDictionaryRef] = [:]
-        for index in recognised.pageText.keys {
+        for index in pageText.keys {
             guard let page = doc.page(at: index) else { throw OCRError.corrupt }
             geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox),
                                            rotation: page.rotation)
@@ -314,7 +322,7 @@ struct OCREngine {
         }
 
         let text = try writer.appendTextLayer(to: target, output: output,
-                                              pageText: recognised.pageText, geometry: geometry)
+                                              pageText: pageText, geometry: geometry)
         // From here the output exists and is ours: a file that fails the fail-loud net must not be
         // left on disk where the caller asked for a sound one.
         var sound = false
@@ -332,7 +340,7 @@ struct OCREngine {
             throw OCRError.validationFailed
         }
         try validateOCROutput(result, input: target, output: output,
-                              textPages: Set(recognised.pageText.keys))
+                              textPages: Set(pageText.keys))
         sound = true
     }
 

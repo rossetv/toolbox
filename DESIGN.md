@@ -503,7 +503,10 @@ version in use lacks the text that was wanted is never a tick: "Compressed, but 
 searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped
 before reading" or "Text couldn't be read. {why}", the last with "Try Again" when another
 read can help. A file asked to be read again that waits for the others says "Will be read
-when you press {button}", naming the footer's button. The reason stays with the row when its version is switched. A new
+when you press {button}", naming the footer's button. A page whose letters the text layer
+cannot hold gets no text; where other pages do, the row says "Some pages aren't searchable.
+Toolbox can't add this alphabet yet." with a note mark, and no version of it is labelled
+searchable or not. The reason stays with the row when its version is switched. A new
 file that lost the original's form fields says so on a second line, as a note: "This copy’s
 form fields can’t be filled in any more." A versions
 `CapsuleBadge` sits beside the sizes while there is another version to choose.
@@ -665,6 +668,7 @@ stands for.
 | Versions popover — rebuilt subtitle | "In use. Text sharp, paper texture smoothed." |
 | Versions popover — photographs subtitle | "Pages untouched, only lighter." |
 | Versions popover — original subtitle | "Never modified, still in its folder." |
+| Finished — some pages in letters the text cannot hold | "Some pages aren't searchable. Toolbox can't add this alphabet yet." |
 | Versions popover — compare | "Compare versions…" |
 | Change quality — title | "Different quality for these {n} files" |
 | Change quality — scope link | "Applies to all {n} files · Choose which files…" |

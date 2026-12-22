@@ -1634,7 +1634,7 @@ final class QueueViewModel: ObservableObject {
         let searchable = row.searchableByCard[.shipped]
         switch outcome.ocr {
         // A second read would come to the same.
-        case .tooFaint, .cancelled, .failed(Self.unwritableAlphabet),
+        case .tooFaint, .cancelled, .failed(Self.unwritableAlphabet), .failed(Self.somePagesUnwritable),
              .failed(OriginalChangedError.message):
             return false
         case .failed:
@@ -2208,7 +2208,7 @@ final class QueueViewModel: ObservableObject {
                                      })
         guard let flags else { return state.result }
         // The ledger, not `destination`: a name found taken is changed as the file lands.
-        if ocrDelivers, flags[.shipped] == true { state.delivered = reservedDelivery(for: job.id) }
+        if ocrDelivers { state.delivered = reservedDelivery(for: job.id) }
         pendingSearchable[job.id] = flags
         return state.result
     }
@@ -2312,12 +2312,17 @@ final class QueueViewModel: ObservableObject {
             return flags
         }
 
+        // With some pages left out, a file with the layer is claimed neither way.
+        let isPartial = !recognised.unwritablePages.isEmpty
+        if isPartial { outcome.ocr = .failed(Self.somePagesUnwritable) }
+        let claim: Bool? = isPartial ? nil : true
+
         do {
             let bytes = try await appendLayer(recognised, using: ocrEngine,
                                               reading: shippedSource, writing: shippedDestination,
                                               of: original, for: id,
                                               unless: { delivers && originalHasChanged() })
-            flags[.shipped] = true
+            flags[.shipped] = claim
             // The engine reported the COMPRESS artefact's size and the append has just grown the
             // file the user actually gets (`RowOutcome.finalBytes`' ownership note).
             if let bytes { outcome.finalBytes = bytes }
@@ -2345,7 +2350,7 @@ final class QueueViewModel: ObservableObject {
                     let bytes = try await appendLayer(recognised, using: ocrEngine,
                                                       reading: runnerUpFile, writing: runnerUpFile,
                                                       of: original, for: id)
-                    flags[.runnerUp] = true
+                    flags[.runnerUp] = claim
                     // The consent sheet's two cards must be measured at the same moment.
                     if let bytes { outcome.runnerUp?.bytes = bytes }
                 } catch {
@@ -2464,6 +2469,7 @@ final class QueueViewModel: ObservableObject {
     /// happens on this actor — so the count needs no lock.
     private static let ocrConcurrency = 2
     private static let unwritableAlphabet = "Toolbox can't add this alphabet yet."
+    static let somePagesUnwritable = "Some pages aren't searchable. \(unwritableAlphabet)"
     private var ocrLegsInFlight = 0
     private var ocrLegWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -3561,9 +3567,10 @@ final class QueueViewModel: ObservableObject {
         // The flags describe the BYTES, so they travel with them — onto the card the file actually
         // landed in, never the slot name this path used to assume — but ONLY when the row has flags
         // at all: on a compress-only row a `?? false` default here would manufacture a claim the
-        // row has no evidence for in either direction (spec §6.4).
+        // row has no evidence for in either direction (spec §6.4). Nor is one made up for a result
+        // that was claimed neither way.
         if !row.searchableByCard.isEmpty {
-            versionStore.setSearchable(row.searchableByCard[.shipped] ?? false,
+            versionStore.setSearchable(row.searchableByCard[.shipped],
                                        card: slot == .runnerUp ? .runnerUp : .previous, for: job.id)
             versionStore.setSearchable(row.searchableByCard[.originalReference] ?? false,
                                        card: .shipped, for: job.id)
@@ -3913,7 +3920,9 @@ final class QueueViewModel: ObservableObject {
         // divide it — a row re-running here shows a label and an ETA for the leg actually in
         // flight, not the one its last batch left behind.
         // Text the lost version had is read again, whether or not text is still on.
-        let hadText = versionStore.versions(for: id)?.searchableByCard[.runnerUp] == true
+        let parkedText = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
+        let hadText = parkedText == true
+            || parkedText == nil && latestOutcome(for: id)?.ocr == .failed(Self.somePagesUnwritable)
         let compressWeight = hadText || effectiveVerbs(for: id).ocr ? Self.compressLegWeight : 1.0
         legSpans[id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
         var outcome: RowOutcome
