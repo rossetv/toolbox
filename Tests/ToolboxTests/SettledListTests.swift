@@ -595,8 +595,9 @@ final class SettledListTests: XCTestCase {
 
         XCTAssertFalse(env.model.isRunning)
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .blocked)
-        XCTAssertNil(QueueRowsView.describe(job: env.model.jobs[0], model: env.model,
-                                            state: .finished).trailing.actions.button)
+        let row = QueueRowsView.describe(job: env.model.jobs[0], model: env.model, state: .finished)
+        XCTAssertNil(row.trailing.actions.button)
+        XCTAssertNil(row.metaLineLimit, "where the file is must never be cut")
     }
 
     func testSkipAllSkipsEveryBlockedRowAndTheListFollows() async throws {

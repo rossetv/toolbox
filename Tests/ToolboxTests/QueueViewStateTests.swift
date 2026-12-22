@@ -1152,18 +1152,14 @@ final class QueueViewStateTests: XCTestCase {
 
     func testTryAgainIsOfferedOnlyWhereItCanHelp() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
-        func row(_ message: String, result: URL? = nil) -> QueueRowsView.RowDescriptor {
+        func row(_ message: String) -> QueueRowsView.RowDescriptor {
             var job = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
             job.state = .failed(message)
-            job.resultURL = result
             return QueueRowsView.describe(job: job, model: model, state: .problems)
         }
 
         XCTAssertEqual(titles(row("Couldn't be compressed")), ["Try Again", "Skip"])
         XCTAssertEqual(titles(row(RowProblem.unreadableMessage)), [nil, "Skip"], "it will be as damaged next time")
-        let lost = row("Your file is safe at /tmp/parked.pdf.", result: URL(fileURLWithPath: "/tmp/a-compressed.pdf"))
-        XCTAssertEqual(titles(lost), [nil, "Skip"], "starting again would discard the parked file")
-        XCTAssertNil(lost.metaLineLimit, "where the file is must never be cut")
     }
 
     func testAnyRowCanBeRemovedUnlessItIsAtWork() async throws {
