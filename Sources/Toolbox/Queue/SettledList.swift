@@ -239,7 +239,8 @@ struct SettledList: Equatable {
             : QueueByteFormat.count(rows.ready.count, "new file")
         let bytes = rows.ready.compactMap(\.originalBytes).reduce(0, +)
         let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil,
-                           rows.stoppedBeforeAnything ? "Stopped. Nothing was changed." : nil)
+                           rows.stoppedBeforeAnything ? "Stopped. Nothing was changed." : nil,
+                           rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started")
         return (rows.stoppedBeforeAnything ? .stopped : .same, headline, line)
     }
 
@@ -339,7 +340,7 @@ struct SettledList: Equatable {
             let stays = made.isEmpty || armed > 0 ? nil
                 : made.count == 1 ? "The file you already did stays as it is."
                 : "The \(made.count) files you already did stay as they are."
-            return (estimate(rows.ready), stays ?? readyNote)
+            return (estimate(rows.ready + rows.notStarted), stays ?? readyNote)
         }
         guard !made.isEmpty else {
             // A lost file is on the Mac somewhere, so nothing can be claimed; its row says where.
@@ -392,7 +393,11 @@ struct SettledList: Equatable {
     private static func nextStep(_ rows: Rows, canStart: Bool, armed: Int, startTitle: String) -> NextStep {
         // The footer's own title says more (redoing, updating) whenever it is not the plain one.
         func run(_ title: String) -> NextStep { .start(title: startTitle == "Start" ? title : startTitle) }
-        if !rows.ready.isEmpty { return run("Start") }
+        if !rows.ready.isEmpty {
+            // Beside files a stopped run left, the button counts all that Start will work on.
+            guard !rows.notStarted.isEmpty else { return run("Start") }
+            return run("Start \(rows.ready.count + rows.notStarted.count + rows.notRead.count)")
+        }
         if !rows.notStarted.isEmpty { return run("Start the Other \(rows.notStarted.count)") }
         if armed > 0 { return run("Start") }
         if canStart, !rows.notRead.isEmpty { return run("Finish Reading") }

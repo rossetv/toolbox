@@ -188,7 +188,7 @@ struct QueueFooterView: View {
     }
 
     private var readyIDs: Set<ToolJob.ID> {
-        Set(model.settled.groups.first { $0.kind == .ready }?.ids ?? [])
+        Set(model.settled.groups.filter { $0.kind == .ready || $0.kind == .notStarted }.flatMap(\.ids))
     }
 
     private var isMeasuring: Bool {

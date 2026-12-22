@@ -290,6 +290,15 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(texts(list), ["The other file hasn't been touched"])
     }
 
+    func testAFileAddedAfterAStopIsStartedAndCountedWithTheRest() {
+        let list = SettledList(files: [done("a", 3_000, 1_000), row("b", .notStarted), row("c", .notStarted),
+                                       row("d", .ready)])
+
+        XCTAssertEqual(list.nextStep, .start(title: "Start 3"))
+        XCTAssertTrue(texts(list).contains("2 not started"), "\(texts(list))")
+        XCTAssertTrue(list.place.hasPrefix("3 MB "), list.place)
+    }
+
     func testStoppedWithNothingFinishedIsTheReadyScreenAgain() {
         let list = SettledList(files: [row("a", .notStarted), row("b", .notStarted)])
 
