@@ -3885,6 +3885,10 @@ final class QueueViewModel: ObservableObject {
             : VersionsPopoverContent.name(of: shipped.variant)
     }
 
+    private func stillInUse(_ id: ToolJob.ID) -> String {
+        "\u{201C}\(keptName(id))\u{201D} is still the version in use."
+    }
+
     /// Whether the file in use is where it was delivered: only then does a note say it is kept.
     private func isInUseThere(_ id: ToolJob.ID) -> Bool {
         guard let url = versionStore.versions(for: id)?.shipped?.url else { return false }
@@ -3895,8 +3899,8 @@ final class QueueViewModel: ObservableObject {
     private func reportKeptVersion(_ id: ToolJob.ID, _ error: Error) {
         let why = Self.words(for: error)
         if isInUseThere(id) {
-            noteKept(id, why.map { "\($0) You still have your \(keptName(id)) version." }
-                ?? "Switch failed — kept your \(keptName(id)) version. Try again.")
+            noteKept(id, why.map { "\($0) \(stillInUse(id))" }
+                ?? "Switch failed. \(stillInUse(id)) Try again.")
         } else {
             noteKept(id, why ?? "Switch failed. Try again.")
         }
@@ -3940,8 +3944,8 @@ final class QueueViewModel: ObservableObject {
         // rides BESIDE the row's result rather than replacing it. An explicit button press never
         // fails silently. Asked when it is noted: what is in use by then.
         func unavailable() -> String {
-            "That version is no longer available"
-                + (isInUseThere(id) ? " — kept your \(keptName(id)) version." : ".")
+            "That version is no longer available."
+                + (isInUseThere(id) ? " \(stillInUse(id))" : "")
         }
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in
