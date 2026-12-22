@@ -229,6 +229,12 @@ struct SettledList: Equatable {
                 + lines(alreadyFine(rows.same)) + unfinished(rows)
                 + [question ?? took(seconds)].compactMap { $0 }
         }
+        // Cancelled with only reading left: nothing is waiting to start, but it was stopped.
+        let unread = rows.notRead.filter { !$0.readQueued }.count
+        if unread > 0 {
+            line.append(Detail(text: "Stopped before the text of \(QueueByteFormat.count(unread, "file")) was read"))
+            return (.stopped, headline, line)
+        }
         // A switch or redo the person asked for did not happen, so no green tick.
         let noted = mark == .done && rows.files.contains(where: \.hasNote)
         return (noted ? .note : mark, headline, line)
@@ -284,9 +290,7 @@ struct SettledList: Equatable {
 
     private static func unfinished(_ rows: Rows) -> [Detail] {
         let notes = rows.notes.count
-        let stopped = rows.notRead.filter { !$0.readQueued }.count
-        return lines(notes == 0 ? nil : notes == 1 ? "1 has a note" : "\(notes) have a note",
-                       stopped == 0 ? nil : "\(stopped) not searchable yet")
+        return lines(notes == 0 ? nil : notes == 1 ? "1 has a note" : "\(notes) have a note")
     }
 
     private static func took(_ seconds: Double?) -> Detail? {

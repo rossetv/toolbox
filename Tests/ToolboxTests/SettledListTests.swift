@@ -366,7 +366,8 @@ final class SettledListTests: XCTestCase {
         files[0].madeSearchable = false
         let list = SettledList(files: files)
 
-        XCTAssertTrue(texts(list).contains("1 not searchable yet"))
+        XCTAssertEqual(texts(list).last, "Stopped before the text of 1 file was read")
+        XCTAssertEqual(list.mark, .stopped)
         XCTAssertEqual(list.nextStep, .start(title: "Finish Reading"))
         XCTAssertEqual(SettledList(files: files, canStart: false).nextStep, .showInFinder,
                        "no button that would do nothing")
@@ -377,7 +378,7 @@ final class SettledListTests: XCTestCase {
         files[0].standing = .notRead
         files[0].readQueued = true
 
-        XCTAssertFalse(texts(SettledList(files: files)).contains { $0.contains("not searchable") })
+        XCTAssertFalse(texts(SettledList(files: files)).contains { $0.hasPrefix("Stopped") })
     }
 
     func testAWaitingScanQuestionIsAskedFirst() {
@@ -497,7 +498,7 @@ final class SettledListTests: XCTestCase {
         try await finished(env)
 
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .notRead)
-        XCTAssertEqual(env.model.settled.details.map(\.text).contains("1 not searchable yet"), true)
+        XCTAssertEqual(env.model.settled.mark, .stopped)
 
         // With its original gone Start would not read it, so nothing may say that it would.
         try FileManager.default.removeItem(at: env.input)
