@@ -26,9 +26,12 @@ struct QualityRun: Equatable {
 
     let target: CompressPreset
     private(set) var before: [ToolJob.ID: Before]
+    /// Every file in the list when it was asked for, those it was not to change too.
+    let listed: Set<ToolJob.ID>
 
-    init(target: CompressPreset, files: [QualityChange.File]) {
+    init(target: CompressPreset, files: [QualityChange.File], listed: [ToolJob.ID]) {
         self.target = target
+        self.listed = Set(listed)
         before = Dictionary(uniqueKeysWithValues: files.map {
             ($0.id, Before(quality: $0.quality, bytes: $0.currentBytes))
         })
@@ -37,7 +40,7 @@ struct QualityRun: Equatable {
     /// With more files. One it has already stays as it was before the change.
     func adding(_ files: [QualityChange.File]) -> QualityRun {
         var run = self
-        run.before.merge(QualityRun(target: target, files: files).before) { first, _ in first }
+        run.before.merge(QualityRun(target: target, files: files, listed: []).before) { first, _ in first }
         return run
     }
 

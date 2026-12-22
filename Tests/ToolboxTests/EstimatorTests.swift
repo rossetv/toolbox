@@ -487,7 +487,7 @@ final class EstimatorTests: XCTestCase {
     @MainActor
     func testAlwaysRebuildingScansPricesARowAtTheRebuiltVersion() async throws {
         let model = try queue(engine: Self.photographsWin)
-        model.rebuildWithoutAsking = true
+        await model.setScanPreference(.sharpText)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
         model.add([input])
         try await waitUntil(timeout: patience) { model.jobs.first?.estimate != nil }
@@ -795,7 +795,7 @@ final class EstimatorTests: XCTestCase {
             model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
         }
 
-        model.rebuildWithoutAsking = true
+        await model.setScanPreference(.sharpText)
 
         try await waitUntil(timeout: patience) {
             model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())

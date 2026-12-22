@@ -8,6 +8,7 @@
 import CoreGraphics
 import Foundation
 import PDFKit
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -475,4 +476,15 @@ struct HeavyEnv {
         try await waitUntil(timeout: 5) { !model.isRunning }
         return try XCTUnwrap(doneHeavyJob(model))
     }
+}
+
+/// A window that is never shown, which is enough for the view in it to appear and to react.
+@MainActor
+func offScreenWindow(_ view: some View) -> NSWindow {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: view)
+    window.contentView?.layoutSubtreeIfNeeded()
+    return window
 }

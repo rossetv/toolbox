@@ -322,17 +322,14 @@ private struct PinnedHeading: View {
 struct QueueRowsView: View {
     @ObservedObject var model: QueueViewModel
     let state: QueueScreenState
-    /// Answers a finished scan's question. Without it, or `onCompare`, a row does not ask.
-    var onChoose: ((ToolJob.ID) -> Void)? = nil
     /// Opens a finished file's versions side by side, from its versions button and its question.
-    /// Without it the button opens the versions popover.
+    /// Without it a row neither offers the button nor asks.
     var onCompare: ((ToolJob.ID) -> Void)? = nil
     /// Told as the list leaves or reaches its top.
     var onAtTop: (Bool) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var perFileJobID: ToolJob.ID?
-    @State private var versionsJobID: ToolJob.ID?
     /// The file each row was last asked for and that was not there.
     @State private var missing: [ToolJob.ID: URL] = [:]
     @State private var history = ListHistory()
@@ -497,14 +494,13 @@ struct QueueRowsView: View {
     @ViewBuilder
     private func row(for job: ToolJob, isWide: Bool) -> some View {
         let isGone = missing[job.id].map { $0 == Self.urlToOpen(for: job, model: model) } ?? false
-        let described = Self.describe(job: job, model: model, state: state, onChoose: onCompare ?? onChoose)
-        let base = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
-        let descriptor = Self.overlaidForVersionChoice(base, isChoosing: versionsJobID == job.id)
+        let described = Self.describe(job: job, model: model, state: state, onChoose: onCompare)
+        let descriptor = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
         let open: (() -> Void)? = descriptor.canOpen
             ? { use(job) { NSWorkspace.shared.open($0) } } : nil
         let settings: (() -> Void)? = descriptor.canConfigure ? { perFileJobID = job.id } : nil
         let versions: (() -> Void)? = descriptor.capsuleTitle != nil && descriptor.versionsOffReason == nil
-            ? { if let onCompare { onCompare(job.id) } else { versionsJobID = job.id } } : nil
+            ? onCompare.map { compare in { compare(job.id) } } : nil
         let remove: (() -> Void)? = descriptor.canRemove ? { model.remove(job) } : nil
         let hasResult = if case .done = job.state { true } else { false }
         let delivered = model.deliveredURL(for: job)
@@ -536,28 +532,13 @@ struct QueueRowsView: View {
             isWide: isWide,
             onRemove: remove,
             versionsCapsuleTitle: descriptor.capsuleTitle,
-            isVersionsCapsuleOpen: versionsJobID == job.id,
             onVersionsCapsule: versions,
-            versionsOffReason: descriptor.versionsOffReason,
-            // Anchored to the capsule button itself (see `QueueRow`'s doc comment on this param) —
-            // attaching this externally to the whole row, as before, opened it centred in the
-            // window instead of tailed on the capsule.
-            versionsPopoverPresented: descriptor.capsuleTitle != nil
-                ? Binding(get: { versionsJobID == job.id }, set: { if !$0 { versionsJobID = nil } }) : nil,
-            versionsPopoverContent: descriptor.capsuleTitle != nil
-                ? { AnyView(VersionsPopoverContent(model: model, jobID: job.id)) } : nil
+            versionsOffReason: descriptor.versionsOffReason
         ) {
             AnyView(trailing(for: descriptor)
                 .id(descriptor.trailing.shape)
                 // At once: the ×, the buttons and the name move into the old one's place.
                 .transition(.identity))
-        }
-        // A row that loses its capsule — a failed switch drops it to `.failed`, a re-run to
-        // `.running` — takes its popover with it, so the binding above that clears this never
-        // fires. Left set, the id would silently re-enter "choosing" the moment the row finished
-        // and got its capsule back.
-        .onChange(of: descriptor.capsuleTitle == nil || model.isRunning) { _, isOff in
-            if isOff, versionsJobID == job.id { versionsJobID = nil }
         }
     }
 
@@ -861,34 +842,6 @@ struct QueueRowsView: View {
             spoken = "\(number) \(word)\(number == "1" ? "" : "s")"
         }
         return prefix + spoken
-    }
-
-    /// The overlay a row wears while its OWN versions popover is open (DESIGN.md §9 07): the meta
-    /// reads "Choosing a version" in place of whatever the row would otherwise say.
-    ///
-    /// A note survives it. The tap that opened this popover is precisely what writes one —
-    /// `useVersion`/`useOriginalReference` arm their failures through `reportKeptVersion` — so
-    /// blanking it renders a failure the user's own press just caused as nothing at all until they
-    /// dismiss the popover, which is the silent failure R12 forbids. The informational register
-    /// ("Its own settings") still yields: it describes the row's settings, not the outcome of a
-    /// press, and nothing is lost by deferring it to the popover the user is already reading.
-    static func choosingVersion(_ descriptor: RowDescriptor) -> RowDescriptor {
-        var overlaid = descriptor
-        overlaid.meta = "Choosing a version"
-        overlaid.metaLineLimit = 2
-        if descriptor.metaAccent?.colour == Theme.Colors.accent { overlaid.metaAccent = nil }
-        return overlaid
-    }
-
-    /// The overlay, applied ONLY while the row is still a finished row with versions to choose
-    /// between. A switch can fail hard — `reportSwitchFailure` puts the row into `.failed`, whose
-    /// descriptor carries its message as the META with no accent at all — and that row loses its
-    /// versions capsule, so the popover binding that clears `versionsJobID` never fires. Without
-    /// this guard the overlay then blanks the one line naming where the user's file was stranded
-    /// and pins the row to "Choosing a version" for good, with no popover left to close.
-    static func overlaidForVersionChoice(_ descriptor: RowDescriptor, isChoosing: Bool) -> RowDescriptor {
-        guard isChoosing, descriptor.capsuleTitle != nil else { return descriptor }
-        return choosingVersion(descriptor)
     }
 
     /// The row after its file was asked for and was not there.

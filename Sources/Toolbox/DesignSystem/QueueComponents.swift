@@ -338,100 +338,12 @@ private struct CapsuleGlowAndSweep: View {
     .background(Theme.Colors.surface)
 }
 
-// MARK: - OptionCard
-
-/// One of screen 08's equal-width quality cards: name, predicted total, delta caption, selection
-/// ring. NOT screen 04's quality popover (that's `RadioRow` — see the file-top map).
-struct OptionCard: View {
-    enum Tone {
-        case success, muted, plain
-        var color: Color {
-            switch self {
-            case .success: return Theme.Colors.success
-            case .muted: return Theme.Colors.textTertiary
-            case .plain: return Theme.Colors.textTertiary
-            }
-        }
-    }
-
-    let title: String
-    let value: String
-    let caption: String
-    var captionTone: Tone = .plain
-    let isSelected: Bool
-    let action: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
-                HStack(alignment: .lastTextBaseline, spacing: 6) {
-                    Text(value)
-                        .font(.system(size: 16, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
-                    Text(caption)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(captionTone.color)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 10)
-            .padding(.horizontal, 12)
-            // Fill and selection ring live inside the label so `MotionButtonStyle`'s press scale
-            // carries the whole card; `contentShape` stays after the padding.
-            .background(
-                isSelected ? Theme.Colors.accent.opacity(0.08) : (isHovering ? Theme.Colors.background : Theme.Colors.surface),
-                in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-                    .strokeBorder(isSelected ? Theme.Colors.accent : Theme.Colors.stroke, lineWidth: isSelected ? 1.5 : 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MotionButtonStyle())
-        .clearsClickFocus()
-        .continuousHover($isHovering)
-        .pointingHandCursor()
-        .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
-        // Moving the selection ring and tint from one card to the next is the sheet's main event
-        // — it settles on the standard spring rather than cutting.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isSelected)
-        .accessibilityLabel("\(title), \(value), \(caption)")
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-    }
-}
-
-#Preview("OptionCard – every state") {
-    HStack(spacing: 8) {
-        OptionCard(title: "Smallest", value: "6.2 MB", caption: "4.2 MB less", captionTone: .success, isSelected: false, action: {})
-        OptionCard(title: "Balanced", value: "10.4 MB", caption: "what you have", captionTone: .muted, isSelected: false, action: {})
-        OptionCard(title: "High quality", value: "23.0 MB", caption: "for printing", captionTone: .plain, isSelected: true, action: {})
-    }
-    .padding(40)
-    .frame(width: 560)
-    .background(Theme.Colors.surface)
-}
-
 // MARK: - CapsuleBadge
 
-/// The "N versions" capsule embedded in a finished `QueueRow` (screens 06/07/12) — the only
-/// render that actually draws a pill-shaped badge with two tones (closed = muted fill/text2,
-/// open = solid accent/white). Screen 04's RECOMMENDED tag and screen 09's BEST FOR
-/// SCANS/NOTHING REDRAWN labels are NOT this component — the html draws them as plain coloured
-/// text with no capsule background at all (see the file-top map); forcing them through
-/// `CapsuleBadge` would draw an unwanted pill.
+/// The pill on a finished `QueueRow` that names the version in use, and the tag on a quality card.
 struct CapsuleBadge: View {
-    enum Tone { case accent, muted }
-
     let text: String
-    var tone: Tone = .accent
-    /// The small stack glyph accompanying "N versions" — optional so a future plain-text badge
-    /// use isn't forced to carry one.
+    /// The stack glyph beside a version's name.
     var icon: Image? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -442,30 +354,20 @@ struct CapsuleBadge: View {
             icon?.font(.system(size: 10, weight: .semibold))
             Text(text).font(.system(size: 11.5, weight: .semibold))
         }
-        .foregroundStyle(tone == .accent ? .white : Theme.Colors.textSecondary)
+        .foregroundStyle(Theme.Colors.textSecondary)
         .padding(.vertical, 3)
         .padding(.horizontal, 9)
-        .background(background, in: Capsule())
+        // The handoff deepens the fill on hover (`style-hover="background:var(--track)"`).
+        .background(isHovering ? Theme.Colors.track : Theme.Colors.fill, in: Capsule())
         .continuousHover($isHovering)
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
-        .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: tone)
-    }
-
-    /// The handoff deepens the closed capsule's fill to `track` on hover
-    /// (`style-hover="background:var(--track)"`); the open (accent) capsule already reads as
-    /// pressed-in and does not change.
-    private var background: Color {
-        switch tone {
-        case .accent: return Theme.Colors.accent
-        case .muted: return isHovering ? Theme.Colors.track : Theme.Colors.fill
-        }
     }
 }
 
 #Preview("CapsuleBadge") {
     HStack(spacing: 10) {
-        CapsuleBadge(text: "3 versions", tone: .muted, icon: Image(systemName: "square.3.layers.3d"))
-        CapsuleBadge(text: "3 versions", tone: .accent, icon: Image(systemName: "square.3.layers.3d"))
+        CapsuleBadge(text: "Sharp text", icon: Image(systemName: "square.3.layers.3d"))
+        CapsuleBadge(text: "Now")
     }
     .padding(40)
     .background(Theme.Colors.surface)
@@ -529,7 +431,7 @@ struct QueueRowSizeColumn: View {
 /// focus-revealed gear, the versions capsule, problem-row tinting, and the context menu that
 /// mirrors every hover-only affordance for the non-hover/keyboard path (spec §9).
 /// Attaches `.popover` only when both a binding and content are supplied — lets `QueueRow` accept
-/// the versions popover as optional constructor params instead of every caller (including the
+/// the gear's popover as optional constructor params instead of every caller (including the
 /// generic-only previews) having to thread through a real `Binding<Bool>`.
 private struct OptionalPopover: ViewModifier {
     var isPresented: Binding<Bool>?
@@ -682,10 +584,9 @@ struct QueueRow<Trailing: View>: View {
     /// accent, so an overridden row is identifiable without hovering every row in the queue
     /// (DESIGN.md §9 04c). Presentation-only — the row knows nothing about what an override is.
     var gearIsMarked: Bool = false
-    /// Attached directly to the gear button below, not to the whole row: same rationale as
-    /// `versionsPopoverPresented` below — a `.popover` anchors to whichever view carries the
-    /// modifier, so attaching this externally to the whole row opens it centred in the window
-    /// instead of tailed on the gear (DESIGN.md §9 04c).
+    /// Attached directly to the gear button below, not to the whole row: a `.popover` anchors to
+    /// whichever view carries the modifier, so attaching this externally to the whole row opens it
+    /// centred in the window instead of tailed on the gear (DESIGN.md §9 04c).
     var gearPopoverPresented: Binding<Bool>? = nil
     var gearPopoverContent: (() -> AnyView)? = nil
     var controls = Controls.waiting
@@ -697,15 +598,9 @@ struct QueueRow<Trailing: View>: View {
     var isWide = false
     var onRemove: (() -> Void)? = nil
     var versionsCapsuleTitle: String? = nil
-    var isVersionsCapsuleOpen: Bool = false
     var onVersionsCapsule: (() -> Void)? = nil
     /// Why the versions button is off just now; nil when it works.
     var versionsOffReason: String? = nil
-    /// Attached directly to the capsule button below, not to the whole row: a `.popover` anchors
-    /// to whichever view carries the modifier, so putting this on the row (as `QueueRowsView`
-    /// used to) opened it centred in the window instead of tailed on the capsule (DESIGN.md §9 07).
-    var versionsPopoverPresented: Binding<Bool>? = nil
-    var versionsPopoverContent: (() -> AnyView)? = nil
 
     @ViewBuilder var trailing: () -> Trailing
 
@@ -744,7 +639,6 @@ struct QueueRow<Trailing: View>: View {
                 Button(action: { onVersionsCapsule?() }) {
                     CapsuleBadge(
                         text: versionsCapsuleTitle,
-                        tone: isVersionsCapsuleOpen ? .accent : .muted,
                         icon: Image(systemName: "square.3.layers.3d")
                     )
                     .contentShape(Capsule())
@@ -755,10 +649,9 @@ struct QueueRow<Trailing: View>: View {
                 .disabled(versionsOffReason != nil)
                 .help(versionsOffReason ?? "")
                 .accessibilityHint(versionsOffReason ?? "")
-                // The count is already in the row's spoken value; Voice Control still takes it.
-                .accessibilityLabel("Choose a version")
-                .accessibilityInputLabels([versionsCapsuleTitle, "Choose a version"])
-                .modifier(OptionalPopover(isPresented: versionsPopoverPresented, content: versionsPopoverContent))
+                // The words on the button first, so that Voice Control finds it by them.
+                .accessibilityLabel("\(versionsCapsuleTitle), change version")
+                .accessibilityInputLabels([versionsCapsuleTitle, "Change version"])
                 // Fades in with the result, but never out beside the spinner that replaces it.
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
@@ -1079,7 +972,7 @@ private struct QueueRowShimmer: View {
     VStack(spacing: 2) {
         QueueRow(
             name: "Scanned-Contract.pdf", meta: "Rebuilt and searchable · 78% smaller",
-            onOpen: {}, controls: .settled, versionsCapsuleTitle: "3 versions", onVersionsCapsule: {}
+            onOpen: {}, controls: .settled, versionsCapsuleTitle: "Sharp text", onVersionsCapsule: {}
         ) {
             HStack(spacing: 9) {
                 Text("4.1 MB").themeFont(.rowName).foregroundStyle(Theme.Colors.text)
@@ -1213,96 +1106,6 @@ struct BatchCard: View {
     }
     .padding(24)
     .frame(width: 480)
-    .background(Theme.Colors.surface)
-}
-
-// MARK: - VariantCard
-
-/// One of screen 09's two scan-choice cards. The "BEST FOR SCANS"/"NOTHING REDRAWN" label is
-/// plain coloured `Text` (see the file-top map for why this is not `CapsuleBadge`).
-///
-/// Deliberately NOT a button: unlike every other interactive element in
-/// `Toolbox Final.dc.html`, neither card carries `cursor:pointer` nor a hover style — selection
-/// happens exclusively through the footer's two equal-weight buttons ("Keep photographs"/"Keep
-/// rebuilt"), composed by the caller from `SecondaryButton`/`PrimaryButton`. `isSelected` only
-/// drives the accent ring/tint that previews which choice is currently leading.
-struct VariantCard: View {
-    let title: String
-    let badgeText: String
-    var badgeIsAccent: Bool = true
-    let sizeText: String
-    let percentText: String
-    let explanation: String
-    let previewURL: URL?
-    let isSelected: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.Colors.text)
-                Text(badgeText)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(badgeIsAccent ? Theme.Colors.accent : Theme.Colors.textTertiary)
-            }
-            HStack(alignment: .lastTextBaseline, spacing: 8) {
-                Text(sizeText).font(.system(size: 22, weight: .semibold)).monospacedDigit()
-                    .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
-                Text(percentText).font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.Colors.success)
-            }
-            HStack {
-                Spacer(minLength: 0)
-                PDFThumbnail(url: previewURL, width: 76, plain: true)
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .background(Theme.Colors.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-            .padding(.top, 8)
-
-            Text(explanation)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.Colors.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 3)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(
-            isSelected ? Theme.Colors.accent.opacity(0.07) : Theme.Colors.background,
-            in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                .strokeBorder(isSelected ? Theme.Colors.accent : .clear, lineWidth: 1.5)
-        )
-        // The card takes no hover or press — the handoff gives it neither (see the doc comment).
-        // What it does do is show which choice is currently leading, and the ring/tint moving
-        // between the two cards is the only feedback the consent sheet's buttons give.
-        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isSelected)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(sizeText), \(percentText). \(explanation)")
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-    }
-}
-
-#Preview("VariantCard – both choices") {
-    HStack(alignment: .top, spacing: 14) {
-        VariantCard(
-            title: "Rebuilt in layers", badgeText: "BEST FOR SCANS", badgeIsAccent: true,
-            sizeText: "4.1 MB", percentText: "78% smaller",
-            explanation: "Letters are traced and stay crisp at any zoom. The paper behind them is flattened, so grain, shadows and coffee rings disappear.",
-            previewURL: nil, isSelected: true
-        )
-        VariantCard(
-            title: "Left as photographs", badgeText: "NOTHING REDRAWN", badgeIsAccent: false,
-            sizeText: "6.8 MB", percentText: "64% smaller",
-            explanation: "Each page stays a picture of the paper, just lighter. Choose this when the sheet itself is evidence — signatures, stamps, handwriting.",
-            previewURL: nil, isSelected: false
-        )
-    }
-    .padding(24)
-    .frame(width: 640)
     .background(Theme.Colors.surface)
 }
 
@@ -1442,36 +1245,23 @@ struct ToggleRow: View {
 
 // MARK: - RadioRow
 
-/// A single-select row used by two different popovers (screen 04's quality list, screen 07's
-/// versions list) with genuinely different unselected-state chrome, confirmed against
-/// `Toolbox Final.dc.html`: screen 04 draws NO glyph at all on an unselected row; screen 07
-/// draws a hollow radio ring. `showsUnselectedIndicator` (default `true`, matching screen 07 —
-/// the more common "choosing among existing things" case) is the flag; screen 04's popover
-/// passes `false`.
+/// A single-select row of the quality popover (screen 04). Only the selected row has a glyph, and
+/// an unselected one reserves no space for it: its title sits flush with the row's padding.
 struct RadioRow: View {
-    enum Tone { case plain, accent }
-
     let title: String
     let subtitle: String
     let isSelected: Bool
-    var subtitleTone: Tone = .plain
     var trailingValue: String? = nil
     var badge: String? = nil
-    var showsUnselectedIndicator: Bool = true
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
-    /// Whether this row reserves a leading indicator slot at all — screen 04's unselected rows
-    /// have no glyph AND no reserved space (title sits flush with the row's padding); only
-    /// screen 07's hollow-ring rows (and any selected row) get the 14pt slot + gap.
-    private var reservesIndicatorSlot: Bool { isSelected || showsUnselectedIndicator }
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: reservesIndicatorSlot ? 10 : 0) {
-                if reservesIndicatorSlot { indicator }
+            HStack(spacing: isSelected ? 10 : 0) {
+                if isSelected { indicator }
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 7) {
                         Text(title).font(.system(size: 13, weight: isSelected ? .semibold : .regular)).foregroundStyle(Theme.Colors.text)
@@ -1486,7 +1276,7 @@ struct RadioRow: View {
                     }
                     Text(subtitle)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(subtitleTone == .accent ? Theme.Colors.accent : Theme.Colors.textTertiary)
+                        .foregroundStyle(Theme.Colors.textTertiary)
                 }
                 Spacer(minLength: Theme.Spacing.small)
                 if let trailingValue {
@@ -1496,9 +1286,9 @@ struct RadioRow: View {
                         .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
                 }
             }
-            // Where the slot comes and goes the labels must jump with it: sliding, the tick
-            // crosses their first letters.
-            .transaction { if !showsUnselectedIndicator { $0.animation = nil } }
+            // The slot comes and goes, and the labels must jump with it: sliding, the tick crosses
+            // their first letters.
+            .transaction { $0.animation = nil }
             .padding(.vertical, 9)
             .padding(.horizontal, 10)
             // Inside the label so the press scale carries the row (see `MotionButtonStyle`);
@@ -1514,110 +1304,33 @@ struct RadioRow: View {
         .continuousHover($isHovering)
         .pointingHandCursor()
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
-        // Selection moves the accent tint, the title's weight and the dot from one row to the
-        // next — one spring so the whole list settles together.
+        // Selection moves the accent tint and the title's weight from one row to the next — one
+        // spring so the whole list settles together.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isSelected)
         .accessibilityLabel("\(title), \(subtitle)")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
-    /// Both states are drawn at once and cross-scaled, rather than swapped: the accent dot springs
-    /// out of the hollow ring instead of replacing it in one frame. Reduce Motion still gets both
-    /// end states — the animation above is simply `nil`, so the swap is instant.
     private var indicator: some View {
         ZStack {
-            Circle()
-                .stroke(Theme.Colors.stroke, lineWidth: 1.4)
-                .opacity(isSelected ? 0 : 1)
-            ZStack {
-                Circle().fill(Theme.Colors.accent)
-                Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
-            }
-            .scaleEffect(isSelected ? 1 : 0.1)
-            .opacity(isSelected ? 1 : 0)
+            Circle().fill(Theme.Colors.accent)
+            Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
         }
         .frame(width: 14, height: 14)
     }
 }
 
-#Preview("RadioRow – quality popover (no unselected glyph)") {
+#Preview("RadioRow") {
     VStack(spacing: 1) {
         RadioRow(title: "Smallest", subtitle: "For email limits. Photographs soften.", isSelected: false,
-                 trailingValue: "8.4 MB", showsUnselectedIndicator: false, action: {})
+                 trailingValue: "8.4 MB", action: {})
         RadioRow(title: "Balanced", subtitle: "Indistinguishable on screen.", isSelected: true,
-                 trailingValue: "12.6 MB", badge: "RECOMMENDED", showsUnselectedIndicator: false, action: {})
+                 trailingValue: "12.6 MB", badge: "RECOMMENDED", action: {})
         RadioRow(title: "High quality", subtitle: "Safe to print at full size.", isSelected: false,
-                 trailingValue: "24.9 MB", showsUnselectedIndicator: false, action: {})
+                 trailingValue: "24.9 MB", action: {})
     }
     .padding(10)
     .frame(width: 330)
-    .background(Theme.Colors.surface)
-}
-
-#Preview("RadioRow – versions popover (hollow ring)") {
-    VStack(spacing: 1) {
-        RadioRow(title: "Rebuilt · 4.1 MB", subtitle: "In use. Text sharp, paper texture smoothed.",
-                  isSelected: true, subtitleTone: .accent, action: {})
-        RadioRow(title: "Photographs · 6.8 MB", subtitle: "Pages untouched, only lighter.", isSelected: false, action: {})
-        RadioRow(title: "Original · 18.7 MB", subtitle: "Never modified, still in its folder.", isSelected: false, action: {})
-    }
-    .padding(10)
-    .frame(width: 312)
-    .background(Theme.Colors.surface)
-}
-
-// MARK: - CheckRow
-
-/// A plain checkbox row (screen 08's "Choose which files…" file-selection list).
-///
-/// The handoff never draws this box — screen 08 only shows the "Choose which files…" link that
-/// opens the list — so its motion is beyond-handoff polish under the 2026-08-01 mandate
-/// (DESIGN.md §11): the tick is replaced through SF Symbols' own transition rather than cutting
-/// between two glyphs, and the box springs up to full size as it fills.
-struct CheckRow: View {
-    let title: String
-    @Binding var isChecked: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Button {
-            // Outside any animation, or everything that depends on the choice smears as it changes.
-            isChecked.toggle()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 15))
-                    .foregroundStyle(isChecked ? Theme.Colors.accent : Theme.Colors.textTertiary)
-                    .contentTransition(.symbolEffect(.replace))
-                    // A tick that lands slightly over-size and settles reads as a press being
-                    // answered; the empty box sits a hair under, so ticking grows into place.
-                    .scaleEffect(isChecked ? 1 : 0.92)
-                    .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isChecked)
-                // Truncates rather than wraps, like `PopoverFileHeader`'s own filename: this row
-                // sits in a fixed-width popover, so a long name would otherwise push the list
-                // taller line by line.
-                Text(title).themeFont(.body13).foregroundStyle(Theme.Colors.text)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MotionButtonStyle())
-        .clearsClickFocus()
-        .pointingHandCursor()
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isChecked ? [.isSelected] : [])
-    }
-}
-
-#Preview("CheckRow") {
-    VStack(alignment: .leading, spacing: 10) {
-        CheckRow(title: "Annual-Report-2025.pdf", isChecked: .constant(true))
-        CheckRow(title: "Scanned-Contract.pdf", isChecked: .constant(false))
-    }
-    .padding(40)
-    .frame(width: 320)
     .background(Theme.Colors.surface)
 }
 
@@ -1742,12 +1455,7 @@ struct SheetChrome<Content: View>: View {
     }
 }
 
-/// The title/caption row every sheet composes at its own top — retyped identically in
-/// `ChangeQualitySheet`, `RecentBatchesSheet` and `ScanConsentSheet` before this extraction:
-/// `HStack(alignment: .firstTextBaseline)`, `.sheetTitle`/`Theme.Colors.text` on the title,
-/// `.caption`/`Theme.Colors.textTertiary` on the caption. A caller needing a trailing control
-/// beyond the caption (e.g. `ChangeQualitySheet`'s "Choose which files…") composes this alongside
-/// it in its own outer `HStack`.
+/// The title and caption at the top of a sheet.
 struct SheetTitleRow: View {
     let title: String
     let caption: String
@@ -1878,17 +1586,10 @@ struct UpdateBannerChrome<Content: View>: View {
                 StatusIndicator(kind: .warn)
             }
             CapsuleProgressBar(fraction: 0.52).frame(width: 300)
-            HStack(spacing: 8) {
-                OptionCard(title: "Smallest", value: "6.2 MB", caption: "4.2 MB less", captionTone: .success, isSelected: false, action: {})
-                OptionCard(title: "High quality", value: "23.0 MB", caption: "for printing", captionTone: .plain, isSelected: true, action: {})
-            }
-            HStack(spacing: 10) {
-                CapsuleBadge(text: "3 versions", tone: .muted, icon: Image(systemName: "square.3.layers.3d"))
-                CapsuleBadge(text: "3 versions", tone: .accent, icon: Image(systemName: "square.3.layers.3d"))
-            }
+            CapsuleBadge(text: "Sharp text", icon: Image(systemName: "square.3.layers.3d"))
             QueueRow(
-                name: "Scanned-Contract.pdf", meta: "Rebuilt and searchable · 78% smaller",
-                onOpen: {}, versionsCapsuleTitle: "3 versions", onVersionsCapsule: {}
+                name: "Scanned-Contract.pdf", meta: "Sharp text and searchable · 78% smaller",
+                onOpen: {}, versionsCapsuleTitle: "Sharp text", onVersionsCapsule: {}
             ) {
                 HStack(spacing: 9) {
                     Text("4.1 MB").themeFont(.rowName).foregroundStyle(Theme.Colors.text)
@@ -1899,13 +1600,6 @@ struct UpdateBannerChrome<Content: View>: View {
             BatchCard(icon: .warn, title: "4 of 5 files in Invoices", subtitle: "11:05 · one was password-locked",
                       trailingLink: (title: "Open folder", action: {}), action: {})
                 .frame(width: 480)
-            HStack(alignment: .top, spacing: 14) {
-                VariantCard(title: "Rebuilt in layers", badgeText: "BEST FOR SCANS", badgeIsAccent: true,
-                            sizeText: "4.1 MB", percentText: "78% smaller",
-                            explanation: "Letters are traced and stay crisp at any zoom.",
-                            previewURL: nil, isSelected: true)
-            }
-            .frame(width: 300)
             HStack(spacing: 10) {
                 SecondaryButton(title: "Show in Finder", icon: Image(systemName: "folder"), action: {})
                 SecondaryButton(title: "Cancel", action: {})
@@ -1913,9 +1607,8 @@ struct UpdateBannerChrome<Content: View>: View {
             SegmentedRow(options: ["Fast", "Accurate"], selection: .constant(1)).frame(width: 200)
             DropdownRow(label: "Language on the page", options: ["English", "German"], selection: .constant("English")).frame(width: 260)
             ToggleRow(title: "Read the text (OCR)", stateLine: "English · Accurate", isOn: .constant(true)).frame(width: 260)
-            RadioRow(title: "Rebuilt · 4.1 MB", subtitle: "In use. Text sharp, paper texture smoothed.", isSelected: true, subtitleTone: .accent, action: {})
+            RadioRow(title: "Balanced", subtitle: "Indistinguishable on screen.", isSelected: true, action: {})
                 .frame(width: 300)
-            CheckRow(title: "Annual-Report-2025.pdf", isChecked: .constant(true)).frame(width: 260)
         }
         .padding(24)
     }

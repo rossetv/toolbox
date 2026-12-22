@@ -1073,7 +1073,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.pendingConsents, [first, second],
                        "FIFO across files — the sheet surfaces the head")
 
-        await model.resolveConsent(first, keepRebuilt: true)
+        await model.resolveConsent(first, keeping: .mrc)
 
         XCTAssertEqual(model.pendingConsents, [second],
                        "the answered row leaves; the rest keep their order")
@@ -1303,7 +1303,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(before.searchableByCard[.shipped], true)
         XCTAssertEqual(before.searchableByCard[.runnerUp], false)
 
-        await model.resolveConsent(id, keepRebuilt: false)
+        await model.resolveConsent(id, keeping: .plain)
 
         XCTAssertTrue(model.pendingConsents.isEmpty)
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
@@ -1484,7 +1484,7 @@ final class QueuePassTests: XCTestCase {
                        .failed("Toolbox couldn't add the text to this PDF."))
         // Changing the quality again drops the notes, not the reason.
         model.preset = .balanced
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(outcome(model, id)?.ocr,
                        .failed("Toolbox couldn't add the text to this PDF."))
         XCTAssertEqual(model.standing(of: try job(model, id)), .note)
@@ -1572,7 +1572,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.pendingConsents, [id])
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertTrue(model.pendingConsents.isEmpty)
 
         model.preset = .smallestSize
@@ -1728,7 +1728,7 @@ final class QueuePassTests: XCTestCase {
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
         XCTAssertTrue(exists(row.shipped?.url))
         XCTAssertTrue(exists(row.runnerUp?.url), "the other version is still there to choose")
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(model.versions(for: try job(model, id))?.shipped?.variant, .mrc)
     }
 
@@ -2212,7 +2212,7 @@ final class QueuePassTests: XCTestCase {
         updating = true
         let switched = await model.useVersion(.runnerUp, for: try job(model, id))
         await model.useCard(.originalReference, for: try job(model, id))
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
 
         XCTAssertFalse(switched)
         XCTAssertEqual(model.versions(for: try job(model, id))?.shipped, shipped)
@@ -2344,7 +2344,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 15) { ocr.recogniseCallCount == 1 }
 
-        let answer = Task { await model.resolveConsent(id, keepRebuilt: true) }
+        let answer = Task { await model.resolveConsent(id, keeping: .mrc) }
         try await waitUntil(timeout: 5) { model.pendingConsents.isEmpty }
         await reading.open()
         await answer.value
@@ -2376,7 +2376,7 @@ final class QueuePassTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 15) { env.stub.callCount == 2 }
 
-        await model.resolveConsent(id, keepRebuilt: true)
+        await model.resolveConsent(id, keeping: .mrc)
         await gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
 

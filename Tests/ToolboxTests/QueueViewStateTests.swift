@@ -921,81 +921,22 @@ final class QueueViewStateTests: XCTestCase {
                        "2 files have their own settings, so their estimates differ from the batch.")
     }
 
-    // MARK: the versions popover's overlay on its own row (DESIGN.md §9 07, R12)
+    // MARK: a switch that fails
 
-    /// R12: the tap that opens this popover is what produces the failure note, so the note must be
-    /// readable WHILE the popover is open. Blanking it with the "Choosing a version" meta rendered
-    /// a failure the user's own press had just caused as nothing at all until they dismissed the
-    /// popover — an explicit button press failing silently.
-    func testChoosingAVersionKeepsTheFailureNoteTheTapItselfProduced() async throws {
+    /// An explicit press must not fail silently.
+    func testASwitchToTheOriginalThatFailsSaysSoOnTheRow() async throws {
         let env = try HeavyEnv()
         let model = env.model
         let job = try await env.runToDone()
-        // The tap's own failure, from inside the popover: switching to Original copies the
-        // untouched input, and the user has since moved it out from under the row.
+        // Switching to Original copies the untouched input, which has since been moved away.
         try FileManager.default.removeItem(at: job.url)
 
         await model.useCard(.originalReference, for: job)
 
         let message = try XCTUnwrap(model.recompressErrors[job.id])
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .finished)
-        XCTAssertEqual(descriptor.metaAccent?.text, message, "sanity: the row reports it when closed")
-
-        let choosing = QueueRowsView.choosingVersion(descriptor)
-        XCTAssertEqual(choosing.meta, "Choosing a version")
-        XCTAssertEqual(choosing.metaAccent?.text, message,
-                       "the failure must not wait for the popover to close to become visible")
-        XCTAssertEqual(choosing.metaAccent?.colour, Theme.Colors.danger)
-    }
-
-    /// The sibling arm the first pass missed. A hard switch failure (`reportSwitchFailure`) puts
-    /// the row into `.failed`, whose descriptor carries the message as its META with no accent at
-    /// all — and a failed row has no versions capsule, so the popover binding that clears the
-    /// choosing id never fires. The overlay must stand down for such a row: applied, it blanks the
-    /// one line naming where the file was stranded and pins the row to "Choosing a version" with
-    /// no popover left to close. Asserted at the overlay itself, which is where the guard lives.
-    func testAFailedRowIsNotOverlaidByTheVersionChoiceLine() {
-        let stranded = QueueRowsView.RowDescriptor(
-            meta: "The switch failed and the compressed file could not be put back. "
-                + "It is safe at /tmp/parked.pdf.",
-            emphasis: .problemDanger,
-            trailing: .problem(button: nil, link: nil)
-        )
-        XCTAssertNil(stranded.capsuleTitle, "a failed row offers no versions capsule")
-
-        let shown = QueueRowsView.overlaidForVersionChoice(stranded, isChoosing: true)
-
-        XCTAssertEqual(shown.meta, stranded.meta,
-                       "the row must keep saying where the file went, not 'Choosing a version'")
-    }
-
-    /// The overlay still applies to the row it was written for: a finished row that HAS versions
-    /// to choose between.
-    func testAFinishedRowWithVersionsIsStillOverlaid() {
-        let finished = QueueRowsView.RowDescriptor(
-            meta: "87% smaller",
-            trailing: .status(text: "1.2 MB", kind: .finished),
-            capsuleTitle: "3 versions"
-        )
-        XCTAssertEqual(QueueRowsView.overlaidForVersionChoice(finished, isChoosing: true).meta,
-                       "Choosing a version")
-        XCTAssertEqual(QueueRowsView.overlaidForVersionChoice(finished, isChoosing: false).meta,
-                       "87% smaller", "and never when the row is not the one being chosen for")
-    }
-
-    /// The other register still yields: "Its own settings" describes the row's settings, not the
-    /// outcome of a press, and the popover the user is reading already says what the row is doing.
-    func testChoosingAVersionReplacesTheInformationalAccent() throws {
-        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
-        model.add([try Fixtures.bornDigitalPDF()])
-        let job = try XCTUnwrap(model.jobs.first)
-        model.setOverride(RowOverride(rebuildScan: false), for: job.id)
-        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
-        XCTAssertEqual(descriptor.metaAccent?.text, "Its own settings", "sanity")
-
-        let choosing = QueueRowsView.choosingVersion(descriptor)
-        XCTAssertEqual(choosing.meta, "Choosing a version")
-        XCTAssertNil(choosing.metaAccent)
+        XCTAssertEqual(descriptor.metaAccent?.text, message)
+        XCTAssertEqual(descriptor.metaAccent?.colour, Theme.Colors.danger)
     }
 
     // MARK: words on a row
@@ -1050,7 +991,7 @@ final class QueueViewStateTests: XCTestCase {
         let env = try HeavyEnv(ocrEngine: StubOCREngine(document: added))
         env.model.ocrOn = true
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         let first = QueueRowsView.describe(job: job, model: env.model, state: .finished)
         XCTAssertEqual(first.emphasis, .none, "sanity: the first version can be searched")
 
@@ -1076,7 +1017,7 @@ final class QueueViewStateTests: XCTestCase {
         let env = try HeavyEnv(ocrEngine: ocr)
         env.model.ocrOn = true
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         try FileManager.default.removeItem(
             at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
         ocr.throwOnRecogniseCall = 2
@@ -1110,38 +1051,20 @@ final class QueueViewStateTests: XCTestCase {
                        [files[2].id: files[2].url])
     }
 
-    /// A note that is no failure must stay while a version is chosen, as a failure does.
-    func testChoosingAVersionKeepsANeutralNote() {
-        let row = QueueRowsView.RowDescriptor(
-            meta: "Compressed", metaAccent: (text: "You changed a file.", colour: Theme.Colors.textSecondary),
-            trailing: .status(text: "1 MB", kind: .warn), capsuleTitle: "2 versions")
-
-        XCTAssertEqual(QueueRowsView.choosingVersion(row).metaAccent?.text, "You changed a file.")
-    }
-
     // MARK: the scan question on screen
 
-    /// A row can open a question that is not first in line, so its answer does not move the line.
-    func testAnAnsweredQuestionLeavesTheScreenEvenWhenItWasNotFirst() {
-        let a = UUID(), b = UUID()
+    func testANewScanQuestionOpensNothingByItself() async throws {
+        let env = try HeavyEnv()
+        addTeardownBlock { @MainActor in OpenedFiles.shared.sheetOpen = false }
+        let window = offScreenWindow(QueueView(model: env.model, history: env.history,
+                                               showAbout: .constant(false)))
+        defer { window.contentView = nil }
 
-        XCTAssertNil(QueueView.question(open: b, before: [a, b], after: [a]))
-        XCTAssertEqual(QueueView.question(open: a, before: [a, b], after: [b]), b, "the next one follows")
-        XCTAssertEqual(QueueView.question(open: nil, before: [], after: [a]), a)
-        XCTAssertEqual(QueueView.question(open: b, before: [a, b], after: [a, b, UUID()]), b)
-        XCTAssertNil(QueueView.question(open: nil, before: [a], after: [a, b]), "escaped once is not asked again")
-    }
+        _ = try await env.runToDone()
+        XCTAssertEqual(env.model.waitingScans.count, 1, "precondition: a question is waiting")
+        try await Task.sleep(nanoseconds: 300_000_000)
 
-    func testAnEscapedQuestionDoesNotOpenBecauseTheOneAheadOfItWent() {
-        let a = UUID(), b = UUID()
-
-        XCTAssertNil(QueueView.question(open: nil, before: [a, b], after: [b]))
-    }
-
-    func testAnOpenQuestionIsNotReplacedWhenTheFirstOneGoes() {
-        let a = UUID(), b = UUID(), c = UUID()
-
-        XCTAssertEqual(QueueView.question(open: c, before: [a, b, c], after: [b, c]), c)
+        XCTAssertFalse(OpenedFiles.shared.sheetOpen, "something opened over the list")
     }
 
     // MARK: which buttons a row offers

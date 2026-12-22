@@ -43,9 +43,10 @@ final class QuitGuard {
     func watch(_ model: QueueViewModel) {
         filesInProgress = { [weak model] in
             guard let model else { return 0 }
-            // A run is work even in the instant between its last row and its history record.
+            // A run is work even in the instant between its last row and its history record. While
+            // kept versions are put back there is none yet, and the files it is to make count too.
             return model.isRunning ? max(1, model.runIDs.count - model.runFinishedCount)
-                                   : model.switchesInFlight.count
+                                   : model.switchesInFlight.union(model.waitingToBeRemade).count
         }
         stopWork = { [weak model] in model?.cancel() }
     }

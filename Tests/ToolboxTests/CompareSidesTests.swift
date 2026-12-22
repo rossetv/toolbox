@@ -15,11 +15,12 @@ final class CompareSidesTests: XCTestCase {
     private typealias Situation = CompareSides.Situation
 
     private func fact(_ key: VersionCardKey, _ variant: EngineVariant, _ name: String, bytes: Int = 250,
-                      quality: String? = nil, state: VersionFact.State = .held) -> VersionFact {
+                      quality: String? = nil, state: VersionFact.State = .held,
+                      isOutdated: Bool = false) -> VersionFact {
         let version = FileVersion(url: URL(fileURLWithPath: "/nowhere.pdf"), bytes: bytes,
                                   preset: .balanced, variant: variant)
         return VersionFact(key: key, version: version, name: name, quality: quality, state: state,
-                           isFromAnotherOriginal: false)
+                           isFromAnotherOriginal: isOutdated)
     }
 
     /// A scan with real paper in use and sharp text beside it.
@@ -44,6 +45,22 @@ final class CompareSidesTests: XCTestCase {
         XCTAssertEqual([sides.left.change, sides.right.change], ["75% smaller", "60% smaller"])
         XCTAssertEqual(sides.lineLabel, "Line between Sharp text and Real paper")
         XCTAssertTrue(sides.choices.isEmpty)
+    }
+
+    func testAVersionMadeFromAnOlderOriginalSaysSoWhateverItIs() throws {
+        for variant in [EngineVariant.mrc, .plain, .original] {
+            let situation = Situation(isAsking: false, facts: [
+                fact(.shipped, .mrc, "Sharp text", isOutdated: true),
+                fact(.runnerUp, variant, "Other", isOutdated: true),
+            ], originalBytes: 1_000)
+
+            let sides = try sides(situation)
+
+            for side in [sides.left, sides.right] {
+                XCTAssertTrue(side.detail.contains("Made from the original before it changed."),
+                              "\(variant): \(side.detail)")
+            }
+        }
     }
 
     func testAFileThatDidNotShrinkNeverClaimsASaving() {

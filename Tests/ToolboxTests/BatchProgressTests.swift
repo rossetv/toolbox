@@ -306,7 +306,7 @@ final class BatchProgressTests: XCTestCase {
         }
 
         // Publishes afresh, so both figures are of one moment, however late the wait woke.
-        model.setArmedExclusions([])
+        model.stopPricingFinished()
         let header = try XCTUnwrap(model.batchProgress?.etaSeconds)
         XCTAssertGreaterThanOrEqual(header + 1, try XCTUnwrap(model.rowETASeconds(for: slow)))
         await engine.gate.open()

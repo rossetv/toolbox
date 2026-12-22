@@ -662,7 +662,7 @@ final class SettledListTests: XCTestCase {
         let job = try await env.runToDone()
 
         XCTAssertEqual(env.model.standing(of: job), .question)
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         XCTAssertEqual(env.model.standing(of: job), .done)
     }
 
@@ -771,7 +771,7 @@ final class SettledListTests: XCTestCase {
     func testTryAgainLeavesALostSwitchAlone() async throws {
         let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         try FileManager.default.removeItem(at: try XCTUnwrap(env.model.deliveredURL(for: job)))
         await env.model.useVersion(.runnerUp, for: job)
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .blocked)
@@ -785,7 +785,7 @@ final class SettledListTests: XCTestCase {
 
     func testALostSwitchIsLeftAloneEvenWhenTheFirstRunMadeNoFile() async throws {
         let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
-        env.model.rebuildWithoutAsking = true
+        await env.model.setScanPreference(.sharpText)
         env.stub.script = { call, _ in
             guard call > 1 else {
                 return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)

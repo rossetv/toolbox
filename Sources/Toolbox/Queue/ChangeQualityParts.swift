@@ -27,7 +27,7 @@ struct ChangeQualityCard: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 7) {
                     Text(card.quality.title).themeFont(.captionBold).foregroundStyle(Theme.Colors.text)
-                    if let now = card.now { CapsuleBadge(text: now, tone: .muted) }
+                    if let now = card.now { CapsuleBadge(text: now) }
                     Spacer(minLength: 0)
                     if isSelected {
                         Image(systemName: "checkmark")
@@ -136,7 +136,7 @@ struct ChangeQualityRow: View {
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(row.name). \(row.line)")
-        .accessibilityValue(spokenValue)
+        .accessibilityValue(Self.spokenValue(row, isTickable: isTickable))
         .accessibilityAddTraits(isTickable ? [.isToggle] : [])
         .accessibilityAction { if isTickable { toggle() } }
     }
@@ -161,7 +161,7 @@ struct ChangeQualityRow: View {
             .frame(minWidth: 78, alignment: .trailing)
     }
 
-    private var spokenValue: String {
+    static func spokenValue(_ row: QualityChange.Row, isTickable: Bool) -> String {
         var parts = isTickable ? [row.isTicked ? "Ticked" : "Not ticked"] : []
         parts.append(QueueRowsView.spokenSize(row.currentSize))
         if let newSize = row.newSize {

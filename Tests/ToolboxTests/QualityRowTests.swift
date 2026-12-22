@@ -125,6 +125,92 @@ final class QualityRowTests: XCTestCase {
         XCTAssertEqual(row(1, env).meta, "Not reached, still Smallest")
     }
 
+    func testOnlyAFileThatWasCompressedHasAQualityToChange() async throws {
+        let env = try await finished(1)
+        func offers(_ compress: CompressOutcome?) -> Bool {
+            var job = env.model.jobs[0]
+            job.state = .done(RowOutcome(originalBytes: 1_000, finalBytes: 500, compress: compress))
+            return env.model.hasQualityToChange(job)
+        }
+        XCTAssertTrue(offers(.compressed(before: 1_000, after: 500)))
+        XCTAssertTrue(offers(.noGain(bytes: 1_000)))
+        XCTAssertFalse(offers(nil), "only its text was added")
+        XCTAssertFalse(offers(.skipped(problem: .compressFailed)))
+
+        var unrecorded = ToolJob(url: env.input)
+        unrecorded.state = .done(RowOutcome(originalBytes: 1_000, finalBytes: 500,
+                                            compress: .compressed(before: 1_000, after: 500)))
+        XCTAssertFalse(env.model.hasQualityToChange(unrecorded), "no version of it was recorded")
+    }
+
+    /// Both files at Smallest, each with its Balanced version kept but for those at `lost`, and the
+    /// way back to Balanced not yet taken.
+    private func changedOnce(_ count: Int, lost: [Int]) async throws -> HeavyEnv {
+        let env = try await finished(count)
+        try await change(env, Array(0..<count))
+        for index in lost {
+            let version = env.model.versions(for: env.model.jobs[index])?.previous
+            try FileManager.default.removeItem(at: try XCTUnwrap(version?.url))
+        }
+        return env
+    }
+
+    func testTheMenuOffersCancelWhileKeptVersionsArePutBack() async throws {
+        let env = try await changedOnce(2, lost: [])
+        let model = env.model
+
+        let back = Task { await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id))) }
+        while !model.isPuttingKeptVersionsBack { await Task.yield() }
+        XCTAssertTrue(FileMenu(model: model, sheetOpen: false).canCancel)
+        await back.value
+
+        XCTAssertFalse(FileMenu(model: model, sheetOpen: false).canCancel)
+    }
+
+    func testTheQuitQuestionCountsTheFilesStillToBeMadeAgain() async throws {
+        let env = try await changedOnce(3, lost: [1, 2])
+        let model = env.model
+        let guardian = QuitGuard()
+        guardian.watch(model)
+
+        let back = Task { await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id))) }
+        while !model.isPuttingKeptVersionsBack { await Task.yield() }
+        XCTAssertEqual(guardian.filesInProgress(), 3, "one to put back and two to make again")
+        await back.value
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertEqual(guardian.filesInProgress(), 0)
+    }
+
+    func testTheTitleCountsEveryFileOfAChangeAtWork() async throws {
+        let env = try await changedOnce(2, lost: [1])
+        let model = env.model
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id)))
+
+        XCTAssertEqual(QueueHeaderView.workingTitle(model: model), "Working on 2 files")
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+    }
+
+    func testAFileAddedDuringAChangeIsNotSaidToHaveStayed() async throws {
+        let env = try await finished(2)
+        let model = env.model
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.changeQuality(to: .smallestSize, ids: [model.jobs[0].id])
+        try await env.addRow(try Fixtures.bornDigitalPDF(pages: 1, lines: 2))
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertEqual(model.settled.details.map(\.text),
+                       ["1 file changed to Smallest, 3 KB smaller than before. 1 stayed as it was."])
+        XCTAssertNotEqual(row(2, env).meta, "Stayed Smallest")
+    }
+
     func testAFailedChangeSaysWhyAndTriesThatFileAgain() async throws {
         let env = try await finished(2)
         let model = env.model

@@ -267,7 +267,7 @@ final class QueueAdmissionTests: XCTestCase {
         env.model.preset = .smallestSize
         env.model.compress()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         let new = try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
         func note() throws -> (text: String, colour: Color) {
             let now = try XCTUnwrap(env.model.jobs.first)
@@ -312,7 +312,7 @@ final class QueueAdmissionTests: XCTestCase {
 
     func testARowStillOffersItsVersionsAfterSwitchingPastAnEditedFile() async throws {
         let (env, job, _) = try await deliveredThenEdited()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
 
         await env.model.useVersion(.runnerUp, for: job)
 
@@ -672,7 +672,7 @@ final class QueueAdmissionTests: XCTestCase {
         let (env, ocr) = try readingEnv()
         ocr.throwOnAppendCall = 1
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         func row() throws -> QueueRowsView.RowDescriptor {
             let now = try XCTUnwrap(env.model.jobs.first)
             return QueueRowsView.describe(job: now, model: env.model, state: .finished)
@@ -692,7 +692,7 @@ final class QueueAdmissionTests: XCTestCase {
         let (env, ocr) = try readingEnv()
         ocr.throwOnAppendCall = 1
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         _ = try await addOne(env, try Fixtures.imagePDF())
 
         env.model.retryRead(job.id)
@@ -716,7 +716,7 @@ final class QueueAdmissionTests: XCTestCase {
         let (env, ocr) = try readingEnv(isUpdating: { updating })
         ocr.throwOnAppendCall = 1
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         _ = try await addOne(env, try Fixtures.imagePDF())
         env.model.retryRead(job.id)
 
@@ -764,7 +764,7 @@ final class QueueAdmissionTests: XCTestCase {
     func testComingForwardSeesFilesThatHaveComeBack() async throws {
         let (env, _, job) = try await deliveredUnread()
         // A scan's question comes before anything else its row has to say.
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         let aside = env.input.appendingPathExtension("aside")
         try FileManager.default.moveItem(at: env.input, to: aside)
         XCTAssertEqual(env.model.settled.nextStep, .showInFinder)
@@ -1576,26 +1576,6 @@ final class QueueAdmissionTests: XCTestCase {
 
         XCTAssertEqual(model.inspections[id]?.problem, .missing)
         XCTAssertEqual(model.inspections[id]?.metaLine, "Moved or renamed since you added it")
-    }
-
-    // MARK: the arming exclusion (spec §7's "Choose which files…")
-
-    func testArmedExclusionRemovesTheRowFromTheArmedSet() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        let job = try await env.runToDone()
-        model.preset = .smallestSize
-        XCTAssertEqual(model.armedCount, 1)
-
-        model.setArmedExclusion(true, for: job.id)
-
-        XCTAssertTrue(model.armedExclusions.contains(job.id))
-        XCTAssertEqual(model.recompressState(for: try XCTUnwrap(model.jobs.first)), .none)
-        XCTAssertEqual(model.armedCount, 0, "an excluded row is not re-run")
-
-        model.setArmedExclusion(false, for: job.id)
-        XCTAssertEqual(model.armedCount, 1)
     }
 
     // MARK: the mid-run reservation switch (the ledger surface F5a's rescue drives)

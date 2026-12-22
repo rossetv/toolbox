@@ -323,8 +323,10 @@ struct CompareView: View {
             let both = [sides.left, sides.right]
             if both.allSatisfy({ $0.pageProblem == nil }) {
                 LinkButton(title: "Open both in Preview") {
-                    let versions = loaded.facts.filter { fact in both.contains { $0.key == fact.key } }
-                        .map { (key: $0.key, version: $0.version) }
+                    // Each copy takes the name its side has on the page.
+                    let versions = loaded.facts.compactMap { fact in
+                        both.first { $0.key == fact.key }.map { (key: fact.key, version: fact.version, name: $0.tag) }
+                    }
                     Task { couldNotOpen = !(await VersionPreview.open(versions, of: loaded.originalURL)) }
                 }
             }

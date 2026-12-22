@@ -24,6 +24,19 @@ final class ChangeQualityViewTests: XCTestCase {
         return list.shown(change.rows).map(\.name)
     }
 
+    @MainActor
+    func testARowSpeaksItsSizes() {
+        func spoken(_ newSize: String?) -> String {
+            var row = QualityChange.Row(id: UUID(), name: "Lease.pdf", line: "", currentBytes: 0,
+                                        currentSize: "12.3 MB", outcome: .redo, isTicked: true)
+            row.newSize = newSize
+            row.hasNewFigure = newSize != nil
+            return ChangeQualityRow.spokenValue(row, isTickable: false)
+        }
+        XCTAssertEqual(spoken("2 MB"), "12.3 megabytes, 2 megabytes after")
+        XCTAssertEqual(spoken(nil), "12.3 megabytes")
+    }
+
     private func ticked(_ list: ChangeQualityList) -> [Int] {
         ids.indices.filter { list.ticked(of: ids).contains(ids[$0]) }
     }

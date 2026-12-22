@@ -39,7 +39,7 @@ enum VersionSlot: Equatable {
     case previous
 }
 
-/// A row's DISPLAY identity, deliberately distinct from `VersionSlot`: the popover's radio list also
+/// A row's DISPLAY identity, deliberately distinct from `VersionSlot`: what is offered also
 /// names the delivered file and the untouched original, neither of which is ever parked, so the
 /// parked cap stays at two slots (spec §5's version-cap ruling).
 enum VersionCardKey: Hashable {
@@ -63,14 +63,14 @@ struct RowVersions: Equatable {
     var shipped: FileVersion?
     var runnerUp: FileVersion?
     var previous: FileVersion?
-    /// The untouched input, behind the popover's Original reference row. The file is referenced in
+    /// The untouched input, offered as Original. The file is referenced in
     /// its own folder — never parked, never appended to, never discarded by this store.
     var originalURL: URL?
     /// An edited file was left where it was, so a parked version moved out of its slot to a new
     /// name. The row still offers its versions, the untouched original among them.
     var leftAnEditedFile = false
     /// Per-card searchability, populated ONLY when the OCR leg ran for this row. Empty therefore
-    /// means "no OCR happened here", and the popover shows no searchability subtitle in either
+    /// means "no OCR happened here", and the compare screen says nothing about searching in either
     /// direction (spec §6.4) — reading this map with a `?? false` default would manufacture a claim
     /// the row has no evidence for.
     var searchableByCard: [VersionCardKey: Bool] = [:]
@@ -240,7 +240,7 @@ final class VersionStore {
         rows[id] = row
     }
 
-    /// Record the untouched input, so the popover can offer it as the Original reference row.
+    /// Record the untouched input, so it can be offered as Original.
     func setOriginalURL(_ url: URL, for id: ToolJob.ID) {
         guard var row = rows[id] else { return }
         row.originalURL = url
