@@ -1311,6 +1311,43 @@ final class QueueViewModelTests: XCTestCase {
                           "quoting the rebuild's own ratio here is the defect this pins")
     }
 
+    /// The shipped quality's own figure is what turns an estimate into a prediction.
+    func testNoPredictionUntilTheShippedQualityHasBeenMeasuredToo() async throws {
+        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
+                               sampleEngine: PartialEngine { preset, _ in preset == .smallestSize })
+        let model = env.model
+        defer { model.jobs.forEach(model.remove) }
+        model.preset = .smallestSize
+        try await env.addRow()
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
+        model.preset = .balanced
+        model.compress()
+        try await waitUntil(timeout: 5) { env.doneHeavyJob(model) != nil }
+
+        model.preset = .smallestSize
+        let job = try XCTUnwrap(model.jobs.first)
+
+        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
+        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
+    }
+
+    func testNoPredictionAfterTheRebuildIsSwitchedOffUntilTheRowIsMeasuredAgain() async throws {
+        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
+                               sampleEngine: PartialEngine { _, rebuildScan in rebuildScan != false })
+        let model = env.model
+        defer { model.jobs.forEach(model.remove) }
+        model.preset = .balanced
+        let id = try await env.runToDone().id
+        try await env.waitForEveryEstimate()
+        model.preset = .smallestSize
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize))
+
+        model.setOverride(RowOverride(rebuildScan: false), for: id)
+
+        XCTAssertNil(model.recompressPrediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
+    }
+
     // MARK: recompress commit protocol (R10–R13)
 
     /// The happy path: the fresh result takes the row's existing output path, the version it
@@ -2720,4 +2757,17 @@ final class QueueViewModelTests: XCTestCase {
     }
 
 
+}
+
+/// Halves what it is asked to measure, and never finishes anything else.
+private struct PartialEngine: Compressing {
+    let measures: @Sendable (CompressPreset, _ rebuildScan: Bool?) -> Bool
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        if !measures(preset, rebuildScan) { try await Task.sleep(nanoseconds: 3_600_000_000_000) }
+        return .compressed(before: 1000, after: 500)
+    }
 }

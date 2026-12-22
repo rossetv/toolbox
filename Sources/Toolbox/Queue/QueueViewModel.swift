@@ -971,6 +971,8 @@ final class QueueViewModel: ObservableObject {
         // for the armed re-run, and a stale rebuild-path figure there is exactly the over-promise
         // the calibration exists to remove.
         if rebuildChanged, !isRunning, let job = queue.jobs.first(where: { $0.id == id }) {
+            // A finished row's figures only predict its re-run, so the other path's must not stay.
+            if case .done = job.state { analyses[id] = nil }
             scheduleEstimate(for: job)
         }
         publishJobs()
@@ -2436,7 +2438,6 @@ final class QueueViewModel: ObservableObject {
            // A shipped `.original` is the untouched input, not an engine result — there is no
            // observed ratio in it to calibrate with.
            shipped.variant != .original,
-           let baseline = analysis.estimates[shipped.preset]?.predictedBytes, baseline > 0,
            // `contentType` is nil when the analysis timed out or failed — `Analysis`'s own doc
            // says a caller reasoning about the engine path (R16) must not assume one. A shipped
            // `.mrc` variant is only ever produced on a `.scanColour` row, so that gives an
@@ -2447,6 +2448,9 @@ final class QueueViewModel: ObservableObject {
                 && classification == .scanColour && target != .maximumQuality
             let shippedWasMRC = shipped.variant == .mrc
             if targetWantsMRC == shippedWasMRC {
+                // Qualities are measured one at a time: the shipped one's figure may still be coming.
+                guard let baseline = analysis.estimates[shipped.preset]?.predictedBytes,
+                      baseline > 0 else { return nil }
                 predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
             }
         }

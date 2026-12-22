@@ -378,6 +378,7 @@ struct HeavyEnv {
     /// into the next run and make a later test order-dependent.
     init(before: Int = 9000, contentType: PDFContentType? = nil,
          timeBudget: TimeInterval = 5,
+         sampleEngine: any Compressing = RatioEngine(),
          ocrEngine: (any OCRing)? = nil,
          defaults: UserDefaults = .standard,
          isUpdating: @escaping () -> Bool = { false }) throws {
@@ -405,8 +406,8 @@ struct HeavyEnv {
         // analysis gives no estimate, so no amount of waiting would recover it.
         let estimator = contentType.map {
             CompressEstimator(analyser: FixedAnalyser(contentType: $0), timeBudget: timeBudget,
-                              engine: RatioEngine())
-        } ?? CompressEstimator(timeBudget: timeBudget, engine: RatioEngine())
+                              engine: sampleEngine)
+        } ?? CompressEstimator(timeBudget: timeBudget, engine: sampleEngine)
         model = QueueViewModel(engine: stub, ocrEngine: ocrEngine ?? OCREngine(),
                                estimator: estimator,
                                store: RunnerUpStore(rootOverride: storeRoot),
