@@ -2190,10 +2190,10 @@ final class QueueViewModel: ObservableObject {
         let retainedKind = outcome.runnerUp?.kind
 
         // Nothing to append, for three reasons the row must not confuse: every page already reads,
-        // nothing usable was found, or every recognised run would be destroyed by the WinAnsi text
-        // layer this writer emits — a page of `?` that passes every validation and misrepresents
-        // the user's document.
-        let layerIsUnwritable = Self.layerWouldBeLost(recognised)
+        // nothing usable was found, or the WinAnsi text layer this writer emits would lose most of
+        // the letters — a page of `?` that passes every validation and misrepresents the user's
+        // document.
+        let layerIsUnwritable = recognised.textLayerWouldBeLost
         if layerIsUnwritable { outcome.ocr = .failed(Self.unwritableAlphabet) }
         guard case .added = recognised.outcome, !layerIsUnwritable else {
             if delivers {
@@ -2361,17 +2361,6 @@ final class QueueViewModel: ObservableObject {
             throw MissingOutputReservationError()
         }
         return url
-    }
-
-    /// True when EVERY recognised run would be destroyed by the WinAnsi encoding `PDFWriter`'s text
-    /// layer uses — a CJK, Cyrillic or Greek document, whose layer would land as a page of `?` that
-    /// passes every validation while misrepresenting the user's text. Partial loss is deliberately
-    /// NOT this: a mixed Latin/CJK page keeps its Latin runs honest, and dropping the layer there
-    /// would cost the user real text.
-    private static func layerWouldBeLost(_ recognised: RecognisedDocument) -> Bool {
-        let runs = recognised.pageText.values.flatMap { $0 }.filter { !$0.text.isEmpty }
-        guard !runs.isEmpty else { return false }
-        return runs.allSatisfy { PDFWriter.winAnsiWouldLose($0.text) }
     }
 
     /// A file's size on disk, or nil when it cannot be measured — never a fabricated zero, which

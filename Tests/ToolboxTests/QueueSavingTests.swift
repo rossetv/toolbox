@@ -536,6 +536,17 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(try desk.shipped().preset, .smallestSize)
     }
 
+    // MARK: text that cannot be written
+
+    func testAPageNumberDoesNotCarryAPageOfLostLettersPast() async throws {
+        let desk = try desk(text: true, runs: ["page", "СПРАВКА О ДОХОДАХ", "中文文档"])
+
+        try await desk.run()
+
+        XCTAssertEqual(desk.reader.appendCallCount, 0)
+        XCTAssertEqual(desk.row?.searchableByCard[.shipped], false)
+    }
+
     // MARK: a locked original
 
     private struct Refusing: GhostscriptRunning {
