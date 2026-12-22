@@ -217,6 +217,48 @@ final class PDFWriterTests: XCTestCase {
         XCTAssertFalse(text.contains("/Attacker"), "an object planted inside a stream body must not win")
     }
 
+    /// Ghostscript writes `endstream` straight after the data and keeps the length in another
+    /// object, often one packed in an object stream. Data that itself holds a whole finished
+    /// stream, as an attached PDF does, must still be skipped to the length's end.
+    func testPlantedObjectDoesNotWinWhenTheLengthIsInAnotherObject() throws {
+        let payload = Data("attached\nendstream\nendobj\n4 0 obj\n<< /Type /Page /Attacker true >>\nendobj\nend".utf8)
+        let packedLength = try Fixtures.zlibCompress(Data("6 0 \(payload.count)".utf8))
+        let holders = [
+            Fixtures.rawObject(6, "\(payload.count)"),
+            gluedStream(7, body: packedLength,
+                        keys: "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /Length \(packedLength.count)"),
+        ]
+        for holder in holders {
+            let input = try Fixtures.rawPDF([
+                Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 4 0 R ] /Count 1 >>"),
+                Fixtures.rawObject(4, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Resources << >> >>"),
+                gluedStream(5, body: payload, keys: "/Length 6 0 R"),
+                holder,
+            ], root: 1, name: "planted-indirect.pdf")
+
+            let page = try supersededPageDict(in: input, objNum: 4)
+            XCTAssertTrue(page.contains("/MediaBox"), "length in object \(holder.num): got \(page)")
+        }
+    }
+
+    /// With no usable `/Length`, an `endstream` that runs on from the data ends the stream only
+    /// where the object ends too. Anywhere else it is data.
+    func testEndstreamWithoutALineBreakNeedsTheObjectToEndThere() throws {
+        let payload = Data("dataendstream\n4 0 obj\n<< /Type /Page /Attacker true >>\nmore".utf8)
+        let input = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 4 0 R ] /Count 1 >>"),
+            Fixtures.rawObject(4, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Resources << >> >>"),
+            gluedStream(5, body: payload, keys: "/Length 99 0 R"),
+            Fixtures.rawObject(6, "<< /After true >>"),
+        ], root: 1, name: "glued.pdf")
+
+        let index = try fullIndex([UInt8](try Data(contentsOf: input)))
+        XCTAssertEqual(Set(index.topLevel.keys), [1, 2, 4, 5, 6], "every object is found")
+        XCTAssertTrue(try supersededPageDict(in: input, objNum: 4).contains("/MediaBox"))
+    }
+
     /// S5: a `>>` inside a legal literal string truncated the extracted dictionary, and the
     /// truncated fragment was then appended to the user's document as the superseding page.
     func testAngleBracketsInsideAStringDoNotTruncateThePageDict() throws {
@@ -826,9 +868,12 @@ final class PDFWriterTests: XCTestCase {
     }
 
     private func fullIndex(_ bytes: [UInt8]) throws -> PDFWriter.ObjectIndex {
-        let topLevel = try PDFWriter.indexTopLevelObjects(bytes)
-        return PDFWriter.ObjectIndex(topLevel: topLevel,
-                                     packed: PDFWriter.indexObjectStreams(bytes, topLevel: topLevel))
+        try PDFWriter.indexObjects(bytes)
+    }
+
+    /// A stream object whose `endstream` follows the data with nothing between.
+    private func gluedStream(_ num: Int, body: Data, keys: String) -> (num: Int, body: Data) {
+        (num, Data("<< \(keys) >>\nstream\n".utf8) + body + Data("endstream".utf8))
     }
 
     /// Run the writer over `input`, putting one text run on page 0.
