@@ -292,6 +292,8 @@ final class QueueViewModel: ObservableObject {
     private var runRedoFailed: Set<ToolJob.ID> = []
     /// Redone and resumed rows that fell short: the queue's outcome is the first pass's.
     private var runRedoDegraded: Set<ToolJob.ID> = []
+    /// The waiting rows this run leaves out, until one is dropped again.
+    private var runSkipped: Set<ToolJob.ID> = []
     /// Rows whose read was refused because their files are no longer what it needs.
     private var refusedReads: Set<ToolJob.ID> = []
 
@@ -1334,23 +1336,23 @@ final class QueueViewModel: ObservableObject {
         let added = queue.jobs.filter { !beforeIDs.contains($0.id) }
         reserve(added)
         for job in added {
-            if isRunning {
-                // The row joins the run in flight, so it needs everything `compress()` seeds for
-                // the rows that started with it — its provenance and its place in the progress
-                // bar's denominator — or it would ingest with no recorded preset and stall the
-                // bar one row short of 1.
-                pendingPresets[job.id] = effectivePreset(for: job.id)
-                runIDs.append(job.id)
-                runQueuedIDs.insert(job.id)
-                batchRowIDs.insert(job.id)
-                runWeights[job.id] = weight(of: job)
-                // More work: the time left may rise, so the countdown starts over.
-                etaSmoothedRate = nil
-                lastDisplayedETASeconds = nil
-            }
+            if isRunning { joinRun(job) }
             scheduleEstimate(for: job)
             inspect(job)
         }
+    }
+
+    /// A row joining the run in flight needs everything `compress()` seeds for the rows that
+    /// started with it, or it would ingest with no recorded preset and stall the progress bar.
+    private func joinRun(_ job: ToolJob) {
+        pendingPresets[job.id] = effectivePreset(for: job.id)
+        runIDs.append(job.id)
+        runQueuedIDs.insert(job.id)
+        batchRowIDs.insert(job.id)
+        runWeights[job.id] = weight(of: job)
+        // More work: the time left may rise, so the countdown starts over.
+        etaSmoothedRate = nil
+        lastDisplayedETASeconds = nil
     }
 
     /// A waiting file with a problem, or a skipped one, dropped again: it may have been repaired or
@@ -1359,6 +1361,10 @@ final class QueueViewModel: ObservableObject {
         guard isStillQueued(job),
               skippedRows.contains(job.id) || inspections[job.id]?.problem != nil else { return }
         skippedRows.remove(job.id)
+        if runSkipped.remove(job.id) != nil {
+            joinRun(job)
+            queue.include(job.id)
+        }
         scheduleEstimate(for: job)
         inspect(job)
     }
@@ -1576,9 +1582,9 @@ final class QueueViewModel: ObservableObject {
         let alternates = Dictionary(uniqueKeysWithValues: queuedIDs.compactMap { id in
             reservations[id]?.alternate.map { (id, $0) }
         })
-        let skipped = skippedRows
         // Only those this run would have worked on: not ones that failed or finished before.
-        let skippedWaiting = queue.jobs.filter { isStillQueued($0) && skipped.contains($0.id) }.count
+        runSkipped = Set(queue.jobs.filter { isStillQueued($0) && skippedRows.contains($0.id) }
+            .map(\.id))
         runIDs = queuedIDs + plans.map(\.id) + unread
         // The queued subset is tracked separately: see `runQueuedIDs`. An armed row is `.done`
         // throughout, so only `recompress` may mark one finished.
@@ -1615,7 +1621,7 @@ final class QueueViewModel: ObservableObject {
             let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = {
                 try await self.runPass($0, engine: engine, report: $1)
             }
-            await queue.run(pass, skipping: skipped)
+            await queue.run(pass, skipping: runSkipped)
             // Phase 2 — the armed rows, through the engine directly. SERIALISED after phase 1, not
             // alongside it: running both mechanisms at once would put 2 × the batch width of gs
             // processes on the machine, and the spec bounds the total to one normal batch. One
@@ -1629,8 +1635,8 @@ final class QueueViewModel: ObservableObject {
             // delivered.
             while true {
                 if !runCancelled,
-                   queue.jobs.contains(where: { isStillQueued($0) && !skipped.contains($0.id) }) {
-                    await queue.run(pass, skipping: skipped)
+                   queue.jobs.contains(where: { isStillQueued($0) && !runSkipped.contains($0.id) }) {
+                    await queue.run(pass, skipping: runSkipped)
                 } else if let id = runIDs.first(where: switchesInFlight.contains) {
                     await waitToSwitch(id)
                     endSwitch(id)
@@ -1656,12 +1662,13 @@ final class QueueViewModel: ObservableObject {
             // Read `lockedRun`/`runQueuedIDs` for the history entry BEFORE the resets below clear
             // them (spec §6.9) — this is the batch's one true "end", reached whether it ran to
             // completion or was cut short by `cancel()`.
-            recordBatchHistory(skipped: skippedWaiting)
+            recordBatchHistory(skipped: runSkipped.count)
             heldNames = []
             lockedRun = nil
             runIDs = []
             runQueuedIDs = []
             runWeights = [:]
+            runSkipped = []
             // Matches the reset above: left uncleared here, `runCompleted` would keep the finished
             // run's ids until the NEXT `compress()` zeroes it at its own start — a stale collection
             // outliving the run it was scoped to.

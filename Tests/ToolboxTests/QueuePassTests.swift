@@ -1823,6 +1823,27 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(recorded.problem)
     }
 
+    func testASkippedFileDroppedAgainDuringARunIsProcessedByIt() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let skipped = try await env.addRow()
+        model.setSkipped(true, for: skipped)
+        _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
+        let gate = Gate()
+        env.stub.gate = gate
+        model.compress()
+        try await waitUntil(timeout: 15) { env.stub.callCount == 1 }
+
+        model.add([env.input])
+
+        XCTAssertEqual(model.runTotalCount, 2)
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+        XCTAssertNotNil(outcome(model, skipped))
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.fileCount, 2)
+        XCTAssertNil(recorded.failureNote)
+    }
 
     func testRowsSayWaitingToReadUntilTheyHaveASlot() async throws {
         try XCTSkipIf(SystemInfo.performanceCoreCount < 3, "needs more rows running than slots")

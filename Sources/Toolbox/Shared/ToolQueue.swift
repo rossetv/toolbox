@@ -43,6 +43,8 @@ final class ToolQueue: ObservableObject {
     @Published private(set) var jobs: [ToolJob] = []
 
     private var runTask: Task<Void, Never>?
+    /// Rows the live batch leaves out.
+    private var excluded: Set<ToolJob.ID> = []
     /// Wakes the live batch's launch loop: `true` when a job ends, `false` when rows are added.
     private var wake: AsyncStream<Bool>.Continuation?
 
@@ -57,6 +59,12 @@ final class ToolQueue: ObservableObject {
     /// guard.
     func add(_ urls: [URL]) {
         jobs.append(contentsOf: urls.map(ToolJob.init(url:)))
+        wake?.yield(false)
+    }
+
+    /// Take a row the live batch was told to skip back into it.
+    func include(_ id: ToolJob.ID) {
+        excluded.remove(id)
         wake?.yield(false)
     }
 
@@ -109,9 +117,10 @@ final class ToolQueue: ObservableObject {
              maxConcurrent: Int = SystemInfo.performanceCoreCount,
              skipping: Set<ToolJob.ID> = []) async {
         guard runTask == nil else { return }
+        excluded = skipping
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.execute(body: body, maxConcurrent: max(1, maxConcurrent), skipping: skipping)
+            await self.execute(body: body, maxConcurrent: max(1, maxConcurrent))
         }
         runTask = task
         // Cleared on the way out so a later `cancel()` can't cancel a finished task, and the next
@@ -127,7 +136,7 @@ final class ToolQueue: ObservableObject {
     // MARK: private
 
     private func execute(body: @escaping (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult,
-                         maxConcurrent: Int, skipping: Set<ToolJob.ID>) async {
+                         maxConcurrent: Int) async {
         // Re-polled rather than snapshotted, which is what lets a row added mid-batch join it
         // (spec §6.5). `launched` is the memory a snapshot used to provide: a job cancelled
         // mid-flight goes back to `.queued` by design, and without this it would be picked up
@@ -145,7 +154,7 @@ final class ToolQueue: ObservableObject {
             var iterator = events.makeAsyncIterator()
             while true {
                 while running < maxConcurrent, !Task.isCancelled,
-                      let id = self.nextQueuedID(excluding: launched, skipping: skipping) {
+                      let id = self.nextQueuedID(excluding: launched) {
                     launched.insert(id)
                     running += 1
                     group.addTask { [weak self] in
@@ -162,11 +171,10 @@ final class ToolQueue: ObservableObject {
     /// The next job this batch may launch: still `.queued`, not already launched by this batch,
     /// and not excluded by the caller. Re-read from `jobs` on every call — that read is the whole
     /// mechanism behind mid-run admission.
-    private func nextQueuedID(excluding launched: Set<ToolJob.ID>,
-                              skipping: Set<ToolJob.ID>) -> ToolJob.ID? {
+    private func nextQueuedID(excluding launched: Set<ToolJob.ID>) -> ToolJob.ID? {
         jobs.first { job in
             guard case .queued = job.state else { return false }
-            return !launched.contains(job.id) && !skipping.contains(job.id)
+            return !launched.contains(job.id) && !excluded.contains(job.id)
         }?.id
     }
 
