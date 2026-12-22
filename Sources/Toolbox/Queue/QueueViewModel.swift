@@ -3291,8 +3291,13 @@ final class QueueViewModel: ObservableObject {
     }
 
     private func noteKept(_ id: ToolJob.ID, _ message: String) {
-        let moved = movedNotes[id].flatMap { recompressErrors[id]?.hasPrefix($0) == true ? $0 : nil }
-        recompressErrors[id] = [moved, message].compactMap { $0 }.joined(separator: " ")
+        var said = recompressErrors[id] ?? ""
+        let moved = movedNotes[id].flatMap { said.hasPrefix($0) ? $0 : nil }
+        if let earlier = keptVersionNotes[id] { said = said.replacingOccurrences(of: earlier, with: "") }
+        let unsearchable = said.range(of: Self.notSearchablePrefix).map {
+            said[$0.lowerBound...].trimmingCharacters(in: .whitespaces)
+        }
+        recompressErrors[id] = [moved, unsearchable, message].compactMap { $0 }.joined(separator: " ")
         keptVersionNotes[id] = message
     }
 

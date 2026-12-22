@@ -690,7 +690,8 @@ final class QueueAdmissionTests: XCTestCase {
 
     // MARK: two things to say about one row
 
-    func testARedoThatMovesOnAndCannotAddTextSaysBoth() async throws {
+    /// A redo that left an edited file alone, delivered under a new name and could not add text.
+    private func redoneBesideAnEditWithoutText() async throws -> (env: HeavyEnv, job: ToolJob) {
         let (env, ocr) = try readingEnv()
         let job = try await env.runToDone()
         try notes.write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
@@ -700,10 +701,29 @@ final class QueueAdmissionTests: XCTestCase {
         env.model.preset = .smallestSize
         env.model.compress()
         try await waitUntil(timeout: 5) { !env.model.isRunning }
+        return (env, job)
+    }
+
+    func testARedoThatMovesOnAndCannotAddTextSaysBoth() async throws {
+        let (env, job) = try await redoneBesideAnEditWithoutText()
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
         XCTAssertTrue(note.contains("Not searchable"), note)
+    }
+
+    func testAFailedSwitchKeepsWhatWasAlreadySaid() async throws {
+        let (env, job) = try await redoneBesideAnEditWithoutText()
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+
+        await env.model.useVersion(.runnerUp, for: job)
+
+        let note = env.model.recompressErrors[job.id] ?? ""
+        XCTAssertTrue(note.contains("You changed"), note)
+        XCTAssertTrue(note.contains("Not searchable"), note)
+        XCTAssertTrue(note.contains("Switch failed"), note)
     }
 
     func testAnUnavailableVersionDoesNotHideWhereTheNewFileIs() async throws {
