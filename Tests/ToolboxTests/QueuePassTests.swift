@@ -60,6 +60,16 @@ final class QueuePassTests: XCTestCase {
     // MARK: environment
 
     /// A queue with both verbs on, the shared heavy-pair compress stub, and a scripted OCR double.
+    /// Separate files with the same content: a file still waiting is not listed twice.
+    private func copies(of input: URL, count: Int) throws -> [URL] {
+        try (0..<count).map { _ in
+            let copy = input.deletingLastPathComponent()
+                .appendingPathComponent("\(UUID().uuidString).pdf")
+            try FileManager.default.copyItem(at: input, to: copy)
+            return copy
+        }
+    }
+
     private func env(_ document: RecognisedDocument,
                      before: Int = 9000) throws -> (env: HeavyEnv, ocr: StubOCREngine) {
         let ocr = StubOCREngine(document: document)
@@ -638,7 +648,7 @@ final class QueuePassTests: XCTestCase {
         let gate = Gate()
         env.stub.gate = gate
         let model = env.model
-        model.add(Array(repeating: env.input, count: width + 2))
+        model.add(try copies(of: env.input, count: width + 2))
         try await waitUntil(timeout: 10) { model.jobs.count == width + 2 }
 
         model.compress()
@@ -671,7 +681,7 @@ final class QueuePassTests: XCTestCase {
         let gate = Gate()
         ocr.gate = gate
         let model = env.model
-        model.add(Array(repeating: env.input, count: 4))
+        model.add(try copies(of: env.input, count: 4))
         try await waitUntil(timeout: 10) { model.jobs.count == 4 }
 
         model.compress()
@@ -1029,9 +1039,7 @@ final class QueuePassTests: XCTestCase {
         XCTAssertTrue(model.pendingConsents.isEmpty,
                       "a consent must not outlive the row it is about")
 
-        // `⊗ Clear` is the OTHER lifecycle path and a different line of code: `remove` purges
-        // explicitly because `queue.remove` is a no-op on a finished row, while Clear goes through
-        // the queue's republish and the live-rows sweep.
+        // `⊗ Clear` is the OTHER lifecycle path: it takes every finished row at once.
         let third = try await env.addRow(try Fixtures.blankPDF())
         model.compress()
         try await waitUntil(timeout: 5) { self.outcome(model, third) != nil }
@@ -1641,7 +1649,7 @@ final class QueuePassTests: XCTestCase {
         let gate = Gate()
         env.stub.gate = gate
         let model = env.model
-        model.add(Array(repeating: env.input, count: width + 2))
+        model.add(try copies(of: env.input, count: width + 2))
         try await waitUntil(timeout: 10) { model.jobs.count == width + 2 }
 
         model.compress()
@@ -1659,7 +1667,7 @@ final class QueuePassTests: XCTestCase {
         let gate = Gate()
         ocr.gate = gate
         let model = env.model
-        model.add(Array(repeating: env.input, count: 3))
+        model.add(try copies(of: env.input, count: 3))
         try await waitUntil(timeout: 10) {
             model.jobs.count == 3 && model.jobs.allSatisfy { model.pageCount(for: $0) != nil }
         }
