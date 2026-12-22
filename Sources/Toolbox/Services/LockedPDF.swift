@@ -34,6 +34,13 @@ struct LockedPDF {
         enum Cipher: Equatable {
             case rc4(bits: Int)
             case aes(bits: Int)
+
+            fileprivate var strength: Int {
+                switch self {
+                case .rc4(let bits): return bits
+                case .aes(let bits): return 1000 + bits
+                }
+            }
         }
 
         /// Nil when unknown.
@@ -42,18 +49,15 @@ struct LockedPDF {
         /// `accessPermissions` misses some limits, such as "no changes" on its own.
         var allowed: CGPDFAccessPermissions?
 
-        /// Whether a file from `seal` has a weaker lock than this one, or nil when unknown. PDFKit
-        /// writes nothing stronger than RC4 with 128 bits.
+        /// Whether a file from `seal` has a weaker lock than this one, or nil when unknown.
         var sealIsWeaker: Bool? {
-            switch cipher {
-            case .aes: return true
-            case .rc4: return false
-            case nil: return nil
-            }
+            guard let cipher, let written = LockedPDF.writtenCipher else { return nil }
+            return cipher.strength > written.strength
         }
     }
 
-    /// Something of the document that a copy made page by page leaves behind.
+    /// Something of the document that PDFKit may leave behind when it writes a copy. Up to macOS 26
+    /// it draws every page anew, and drops much of what lies beside them.
     enum Part: String, CaseIterable {
         case form
         case attachments
@@ -77,6 +81,7 @@ struct LockedPDF {
         /// anyone when asked to lock with one.
         case unusablePassword
         case cannotCopy
+        /// This system's PDFKit cannot copy or lock the file without dropping these.
         case wouldLose([Part])
         case cannotLock
 
@@ -97,7 +102,7 @@ struct LockedPDF {
                 return "Toolbox couldn't make a complete copy of this file to work on. "
                     + "It hasn't been changed."
             case .wouldLose(let parts):
-                return "Toolbox can't add text to this file without losing its "
+                return "Toolbox can't work on this file without losing its "
                     + "\(parts.map(\.rawValue).formatted(.list(type: .and).locale(Locale(identifier: "en_GB")))). "
                     + "It hasn't been changed."
             case .cannotLock:
@@ -150,12 +155,12 @@ struct LockedPDF {
 
     // MARK: - Copies
 
-    /// A new file in `folder` that opens for anyone and keeps the whole document. It is still
-    /// encrypted, behind an owner password nobody knows, so nothing can be appended to it.
+    /// A new file in `folder` that opens for anyone and keeps the whole document, or `.wouldLose`.
+    /// It is still encrypted, behind an owner password nobody knows, so nothing can be appended to it.
     func openedCopy(in folder: URL) throws -> URL {
         try Self.write(document, in: folder, options: Self.options(allowing: Self.everything),
                        otherwise: .cannotCopy) { copy in
-            Self.isSame(try Self.open(copy, password: nil), as: document)
+            try Self.compare(try Self.open(copy, password: nil), with: document)
         }
     }
 
@@ -163,11 +168,11 @@ struct LockedPDF {
     ///
     /// Throws `.wouldLose` when it could only be made page by page and the document has parts that
     /// would not survive that. Not counted: how the file asks to be shown, its XMP metadata and
-    /// custom properties, page thumbnails, the exact outline of a web link, and a transparency group
-    /// around a whole page.
+    /// custom properties, page thumbnails, the exact outline of a web link, a transparency group around
+    /// a whole page, and the order the Tab key follows.
     func plainCopy(in folder: URL) throws -> URL {
         // PDFKit drops an AES-256 lock opened with the user password, and keeps every other.
-        if let whole = try? writePlain(document, in: folder, redrawn: false) { return whole }
+        if let whole = try? writePlain(document, in: folder) { return whole }
 
         let parts = Self.parts(of: document)
         guard parts.isEmpty else { throw Failure.wouldLose(parts) }
@@ -177,13 +182,13 @@ struct LockedPDF {
             pages.insert(page, at: index)
         }
         pages.documentAttributes = document.documentAttributes
-        return try writePlain(pages, in: folder, redrawn: true)
+        return try writePlain(pages, in: folder)
     }
 
-    private func writePlain(_ plain: PDFDocument, in folder: URL, redrawn: Bool) throws -> URL {
+    private func writePlain(_ plain: PDFDocument, in folder: URL) throws -> URL {
         try Self.write(plain, in: folder, options: [:], otherwise: .cannotCopy) { copy in
-            guard Self.protection(of: copy) == .open else { return false }
-            return Self.isSame(try Self.open(copy, password: nil), as: document, redrawn: redrawn)
+            guard Self.protection(of: copy) == .open else { throw Failure.cannotCopy }
+            try Self.compare(try Self.open(copy, password: nil), with: document)
         }
     }
 
@@ -191,7 +196,8 @@ struct LockedPDF {
 
     /// A new file in `folder` with the content of `finished`, locked with the password and limits
     /// this file was opened with. It is read back from disk first: when anything about it is in
-    /// doubt it is deleted, and this throws. It also throws when the limits of this file are unknown.
+    /// doubt it is deleted, and this throws: `.wouldLose` when PDFKit dropped something of `finished`,
+    /// else `.cannotLock`, also when the limits of this file are unknown.
     func seal(_ finished: URL, in folder: URL) throws -> URL {
         guard isProtected, let allowed else { throw Failure.cannotLock }
         let content = try Self.open(finished, password: nil)
@@ -201,13 +207,14 @@ struct LockedPDF {
             guard let closed = PDFDocument(url: sealed), closed.isEncrypted,
                   closed.isLocked == (password != nil),
                   password == nil || !closed.unlock(withPassword: ""),
-                  case .found(let lock) = Self.lock(of: sealed), lock.allowed == allowed else { return false }
+                  case .found(let lock) = Self.lock(of: sealed), lock.allowed == allowed else { throw Failure.cannotLock }
             switch lock.cipher {
-            case .rc4(let bits), .aes(let bits): guard bits >= 128 else { return false }
-            case nil: return false
+            case .rc4(let bits), .aes(let bits): guard bits >= 128 else { throw Failure.cannotLock }
+            case nil: throw Failure.cannotLock
             }
             let opened = try Self.open(sealed, password: password)
-            return opened.permissionsStatus == .user && Self.isSame(opened, as: content)
+            guard opened.permissionsStatus == .user else { throw Failure.cannotLock }
+            try Self.compare(opened, with: content)
         }
     }
 
@@ -216,6 +223,17 @@ struct LockedPDF {
         .allowsDocumentAssembly, .allowsContentCopying, .allowsContentAccessibility,
         .allowsCommenting, .allowsFormFieldEntry,
     ]
+
+    /// The lock PDFKit writes on this system: AES with 128 bits up to macOS 26, but RC4 on macOS 27.
+    private static let writtenCipher: Lock.Cipher? = {
+        let blank = PDFDocument()
+        blank.insert(PDFPage(), at: 0)
+        // A document made here may be written with another lock than one read from a file.
+        guard let file = blank.dataRepresentation(), let read = PDFDocument(data: file),
+              let data = read.dataRepresentation(options: options(allowing: everything)),
+              case .found(let lock) = lock(in: data) else { return nil }
+        return lock.cipher
+    }()
 
     /// `allowed` without the rights that Core Graphics only writes together with one that is
     /// forbidden: a limit may become tighter, never looser.
@@ -227,7 +245,8 @@ struct LockedPDF {
         return writable
     }
 
-    /// Asks for 128 bits: Core Graphics documents 40 as its default, and answers 256 with 40.
+    /// Asks for 128 bits: Core Graphics documents 40 as its default, and answers 256 with 40 or
+    /// with no file.
     private static func options(allowing allowed: CGPDFAccessPermissions) -> [PDFDocumentWriteOption: Any] {
         [
             .ownerPasswordOption: UUID().uuidString,
@@ -236,17 +255,21 @@ struct LockedPDF {
         ]
     }
 
-    /// Writes `document` to a new file in `folder`, which is left there only if `isRight` says so.
+    /// Writes `document` to a new file in `folder`, which is left there only if `check` does not throw.
     /// PDFKit's own answer is no proof: it is true for a file it failed to lock.
     private static func write(_ document: PDFDocument, in folder: URL,
                               options: [PDFDocumentWriteOption: Any], otherwise failure: Failure,
-                              isRight: (URL) throws -> Bool) throws -> URL {
+                              check: (URL) throws -> Void) throws -> URL {
         let url = folder.appendingPathComponent("\(UUID().uuidString).pdf")
-        guard document.write(to: url, withOptions: options), (try? isRight(url)) == true else {
+        do {
+            guard document.write(to: url, withOptions: options) else { throw failure }
+            try check(url)
+            return url
+        } catch {
             try? FileManager.default.removeItem(at: url)
+            if case Failure.wouldLose = error { throw error }
             throw failure
         }
-        return url
     }
 
     // MARK: - Opening
@@ -273,32 +296,42 @@ struct LockedPDF {
 
     // MARK: - Comparing
 
-    /// Whether `copy` holds the pages of `original`, in the same order and with the same text, and
-    /// everything `original` has beside its pages.
-    ///
-    /// - Parameter redrawn: the copy was made page by page, for which PDFKit writes the drawing
-    ///   instructions anew, so those cannot be compared.
-    static func isSame(_ copy: PDFDocument, as original: PDFDocument, redrawn: Bool = false) -> Bool {
+    /// Throws unless `copy` holds the pages of `original`, in the same order and with the same text
+    /// and looks, and everything `original` has beside its pages. When only the latter is missing it
+    /// throws `.wouldLose`.
+    static func compare(_ copy: PDFDocument, with original: PDFDocument) throws {
         let count = original.pageCount
         guard count > 0, copy.pageCount == count, !original.holdsUncountedPages,
-              !copy.hasMisplacedPages(), copy.keepsAttachedFiles(of: original),
-              Set(parts(of: copy)).isSuperset(of: parts(of: original)) else { return false }
+              !copy.hasMisplacedPages() else { throw Failure.cannotCopy }
+        var lost = Set(entries(of: original).subtracting(entries(of: copy)).map(\.part))
+        if !copy.keepsAttachedFiles(of: original) { lost.insert(.attachments) }
+        if bookmarks(of: copy) != bookmarks(of: original) { lost.insert(.bookmarks) }
+
         let drawn = Set(PDFService.sampleIndices(count: count, sample: 3))
-        return (0..<count).allSatisfy { index in
-            autoreleasepool {
+        for index in 0..<count {
+            try autoreleasepool {
                 guard let new = copy.page(at: index), let old = original.page(at: index),
-                      hasSameLayout(new, old, redrawn: redrawn), characters(of: new) == characters(of: old),
-                      redrawn || instructions(of: new) == instructions(of: old) else { return false }
-                return !drawn.contains(index) || looksSame(new, old)
+                      hasSameLayout(new, old), characters(of: new) == characters(of: old) else {
+                    throw Failure.cannotCopy
+                }
+                // PDFKit may draw a page anew. Its instructions then differ, so its looks must not.
+                let isRedrawn = instructions(of: new) != instructions(of: old)
+                guard hasSameImages(new, old, redrawn: isRedrawn),
+                      !(isRedrawn || drawn.contains(index)) || looksSame(new, old) else {
+                    throw Failure.cannotCopy
+                }
+                lost.formUnion(lostNotes(new, old))
+                if linkedPages(from: new, in: copy) != linkedPages(from: old, in: original) { lost.insert(.links) }
             }
         }
+        guard lost.isEmpty else { throw Failure.wouldLose(Part.allCases.filter(lost.contains)) }
     }
 
     private static func characters(of page: PDFPage) -> String {
         (page.string ?? "").components(separatedBy: .whitespacesAndNewlines).joined()
     }
 
-    private static func hasSameLayout(_ new: PDFPage, _ old: PDFPage, redrawn: Bool) -> Bool {
+    private static func hasSameLayout(_ new: PDFPage, _ old: PDFPage) -> Bool {
         // PDFKit rounds the sizes it writes.
         func isClose(_ a: CGRect, _ b: CGRect) -> Bool {
             zip([a.minX, a.minY, a.width, a.height], [b.minX, b.minY, b.width, b.height])
@@ -307,9 +340,55 @@ struct LockedPDF {
         return isClose(new.bounds(for: .mediaBox), old.bounds(for: .mediaBox))
             && isClose(new.bounds(for: .cropBox), old.bounds(for: .cropBox))
             && new.rotation == old.rotation
-            && noteCount(new) == noteCount(old)
-            && images(on: new, stored: !redrawn) == images(on: old, stored: !redrawn)
     }
+
+    /// The title of each bookmark with its depth and the page it leads to, or nil when there are too
+    /// many to follow.
+    private static func bookmarks(of document: PDFDocument) -> [String]? {
+        guard let root = document.outlineRoot else { return [] }
+        var found: [String] = []
+        var pending = [(bookmark: root, depth: 0)]
+        while let (bookmark, depth) = pending.popLast() {
+            guard found.count < maxBookmarks else { return nil }
+            let page = bookmark.destination?.page.map(document.index(for:)) ?? -1
+            found.append("\(depth) \(page) \(bookmark.label ?? "")")
+            for index in 0..<bookmark.numberOfChildren {
+                if let child = bookmark.child(at: index) { pending.append((child, depth + 1)) }
+            }
+        }
+        return found.count == 1 ? [] : found
+    }
+
+    private static let maxBookmarks = 100_000
+
+    private static func linkedPages(from page: PDFPage, in document: PDFDocument) -> [Int] {
+        guard noteCount(page) > 0 else { return [] }
+        return page.annotations.compactMap { $0.destination?.page.map(document.index(for:)) }
+    }
+
+    /// The parts of which a note on `old` is missing on `new`, or has lost an entry.
+    private static func lostNotes(_ new: PDFPage, _ old: PDFPage) -> Set<Part> {
+        func notes(_ page: PDFPage) -> [CGPDFDictionaryRef] {
+            page.pageRef?.dictionary.flatMap(noteList).map(Self.notes) ?? []
+        }
+        let newNotes = notes(new), oldNotes = notes(old)
+        guard newNotes.count == oldNotes.count else { return Set(oldNotes.map(part)) }
+        return Set(zip(newNotes, oldNotes).filter { new, old in
+            guard name("Subtype", in: new) == name("Subtype", in: old),
+                  Set(keys(of: new)).union(ignoredNoteKeys).isSuperset(of: keys(of: old)) else { return true }
+            var newAction: CGPDFDictionaryRef?
+            var oldAction: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(old, "A", &oldAction), let oldAction else { return false }
+            guard CGPDFDictionaryGetDictionary(new, "A", &newAction), let newAction else { return true }
+            return name("S", in: newAction) != name("S", in: oldAction)
+                || !Set(keys(of: newAction)).isSuperset(of: keys(of: oldAction))
+        }.map { part(of: $1) })
+    }
+
+    /// How a note is stored, dated and outlined, but not what it says or does.
+    private static let ignoredNoteKeys: Set<String> = [
+        "P", "M", "NM", "StructParent", "BS", "H", "QuadPoints", "Popup",
+    ]
 
     /// Whether two pages come out the same when drawn, but for traces of rounding.
     private static func looksSame(_ new: PDFPage, _ old: PDFPage) -> Bool {
@@ -317,6 +396,7 @@ struct LockedPDF {
             (try? PDFService().render(page, maxDimension: 200))?.dataProvider?.data as Data?
         }
         guard let new = drawing(of: new), let old = drawing(of: old), new.count == old.count else { return false }
+        guard new != old else { return true }
         let difference = zip(new, old).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
         return Double(difference) <= Double(new.count) * maxMeanDifference
     }
@@ -348,29 +428,47 @@ struct LockedPDF {
         return Data(hash.finalize())
     }
 
-    /// The size of each image the page itself names, with its length as `stored`, which PDFKit
-    /// changes for some when it redraws. Scanned pages are often drawn by the same instructions,
-    /// down to the name of their one image.
-    private static func images(on page: PDFPage, stored: Bool) -> [[Int]] {
+    /// Whether two pages name the same images. Scanned pages are often drawn by the same
+    /// instructions, down to the name of their one image.
+    private static func hasSameImages(_ new: PDFPage, _ old: PDFPage, redrawn: Bool) -> Bool {
+        let new = images(on: new), old = images(on: old)
+        guard redrawn else { return new == old }
+        // PDFKit stores some anew, but copies a JPEG as it is or not at all.
+        return new.map(\.size) == old.map(\.size)
+            && Set(new.filter(\.isEncoded).map(\.digest)).isSubset(of: old.map(\.digest))
+    }
+
+    private struct Image: Equatable {
+        let size: [Int]
+        let digest: Data
+        let isEncoded: Bool
+    }
+
+    private static func images(on page: PDFPage) -> [Image] {
         var resources: CGPDFDictionaryRef?
         var objects: CGPDFDictionaryRef?
         guard let page = page.pageRef?.dictionary,
               CGPDFDictionaryGetDictionary(page, "Resources", &resources), let resources,
               CGPDFDictionaryGetDictionary(resources, "XObject", &objects), let objects else { return [] }
-        var images: [[Int]] = []
+        var images: [Image] = []
         CGPDFDictionaryApplyBlock(objects, { _, value, _ in
             var stream: CGPDFStreamRef?
             guard CGPDFObjectGetValue(value, .stream, &stream), let stream,
                   let dictionary = CGPDFStreamGetDictionary(stream),
                   name("Subtype", in: dictionary) == "Image" else { return true }
-            images.append((["Width", "Height"] + (stored ? ["Length"] : [])).map { key in
-                var number: CGPDFInteger = 0
-                CGPDFDictionaryGetInteger(dictionary, key, &number)
-                return number
-            })
+            autoreleasepool {
+                var format = CGPDFDataFormat.raw
+                let data = (CGPDFStreamCopyData(stream, &format) as Data?) ?? Data("undecoded".utf8)
+                let size = ["Width", "Height"].map { key in
+                    var number: CGPDFInteger = 0
+                    CGPDFDictionaryGetInteger(dictionary, key, &number)
+                    return number
+                }
+                images.append(Image(size: size, digest: Data(SHA256.hash(data: data)), isEncoded: format != .raw))
+            }
             return true
         }, nil)
-        return images.sorted { $0.lexicographicallyPrecedes($1) }
+        return images.sorted { ($0.size + $0.digest.map(Int.init)).lexicographicallyPrecedes($1.size + $1.digest.map(Int.init)) }
     }
 
     private static func noteCount(_ page: PDFPage) -> Int {
@@ -402,73 +500,93 @@ extension LockedPDF {
 
     /// What in `document` copying it page by page would leave behind, or break.
     private static func parts(of document: PDFDocument) -> [Part] {
-        guard let catalog = document.documentRef?.catalog else { return [.other] }
-        var parts: [Part] = []
-        for key in keys(of: catalog) {
-            var value: CGPDFDictionaryRef?
-            CGPDFDictionaryGetDictionary(catalog, key, &value)
-            switch key {
-            case "AcroForm":
-                // Many files carry the empty shell of a form.
-                var fields: CGPDFArrayRef?
-                if let value, CGPDFDictionaryGetArray(value, "Fields", &fields), let fields,
-                   CGPDFArrayGetCount(fields) == 0, !keys(of: value).contains("XFA") { continue }
-                parts.append(.form)
-            case "Outlines":
-                if let value, !keys(of: value).contains("First") { continue }
-                parts.append(.bookmarks)
-            case "Names":
-                for name in value.map(keys) ?? [] {
-                    switch name {
-                    case "EmbeddedFiles": parts.append(.attachments)
-                    case "Dests": parts.append(.links)
-                    default: parts.append(.other)
-                    }
-                }
-            case "Collection", "AF": parts.append(.attachments)
-            case "Dests": parts.append(.links)
-            case "PageLabels": parts.append(.pageNumbers)
-            case "StructTreeRoot": parts.append(.tags)
-            case "OCProperties": parts.append(.layers)
-            case "OpenAction":
-                // A place to open at, unless it is an action, which may be a script.
-                if value != nil { parts.append(.other) }
-            case "Type", "Pages", "Version", "Extensions", "PageMode", "PageLayout",
-                 "ViewerPreferences", "Metadata": continue
-            default: parts.append(.other)
-            }
-        }
+        var parts = Set(entries(of: document).map(\.part))
         // Pages may share one list of notes, so that reading it for each would never end.
         var seen: Set<CGPDFArrayRef> = []
         for index in 0..<document.pageCount {
             autoreleasepool {
-                guard let page = document.page(at: index)?.pageRef?.dictionary else { return parts.append(.other) }
-                if !keptPageKeys.isSuperset(of: keys(of: page)) { parts.append(.other) }
-                if let list = noteList(of: page), seen.insert(list).inserted {
-                    parts += Set(notes(in: list).compactMap(partLost))
+                if let list = document.page(at: index)?.pageRef?.dictionary.flatMap(noteList),
+                   seen.insert(list).inserted {
+                    parts.formUnion(notes(in: list).filter { !isPlainWebLink($0) }.map(part))
                 }
             }
         }
         return Part.allCases.filter(parts.contains)
     }
 
+    /// An entry of the catalog or of a page that PDFKit may drop.
+    private struct Entry: Hashable {
+        let part: Part
+        let name: String
+    }
+
+    private static func entries(of document: PDFDocument) -> Set<Entry> {
+        guard let catalog = document.documentRef?.catalog else { return [Entry(part: .other, name: "")] }
+        var entries: Set<Entry> = []
+        for key in keys(of: catalog) {
+            var value: CGPDFDictionaryRef?
+            CGPDFDictionaryGetDictionary(catalog, key, &value)
+            let within = value.map(keys) ?? []
+            switch key {
+            case "AcroForm":
+                // Many files carry the empty shell of a form.
+                var fields: CGPDFArrayRef?
+                if let value, CGPDFDictionaryGetArray(value, "Fields", &fields), let fields,
+                   CGPDFArrayGetCount(fields) == 0, !within.contains("XFA") { continue }
+                let count = fields.map(CGPDFArrayGetCount) ?? 0
+                entries.insert(Entry(part: .form, name: "\(count) fields"))
+                for entry in within { entries.insert(Entry(part: .form, name: entry)) }
+            case "Outlines":
+                if value != nil, !within.contains("First") { continue }
+                entries.insert(Entry(part: .bookmarks, name: key))
+            case "Names":
+                for name in within {
+                    let part: Part = name == "EmbeddedFiles" ? .attachments : name == "Dests" ? .links : .other
+                    entries.insert(Entry(part: part, name: "Names/\(name)"))
+                }
+            case "Collection", "AF": entries.insert(Entry(part: .attachments, name: key))
+            case "Dests": entries.insert(Entry(part: .links, name: key))
+            case "PageLabels": entries.insert(Entry(part: .pageNumbers, name: key))
+            case "StructTreeRoot": entries.insert(Entry(part: .tags, name: key))
+            case "OCProperties": entries.insert(Entry(part: .layers, name: key))
+            case "OpenAction":
+                // A place to open at, unless it is an action, which may be a script.
+                if value != nil { entries.insert(Entry(part: .other, name: key)) }
+            case "Type", "Pages", "Version", "Extensions", "PageMode", "PageLayout",
+                 "ViewerPreferences", "Metadata": continue
+            default: entries.insert(Entry(part: .other, name: key))
+            }
+        }
+        for index in 0..<document.pageCount {
+            autoreleasepool {
+                let page = document.page(at: index)?.pageRef?.dictionary
+                for key in page.map(keys) ?? ["unreadable"] where !keptPageKeys.contains(key) {
+                    entries.insert(Entry(part: .other, name: "\(index)/\(key)"))
+                }
+            }
+        }
+        return entries
+    }
+
     private static let keptPageKeys: Set<String> = [
         "Type", "Parent", "Resources", "Contents", "Annots", "Rotate", "LastModified", "Thumb",
-        "Metadata", "Group", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox",
+        "Metadata", "Group", "StructParents", "Tabs", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox",
     ]
 
-    /// What goes with a note on a page. Only a plain web link is known to survive; PDFKit writes the
-    /// others anew without all they had.
-    private static func partLost(with note: CGPDFDictionaryRef) -> Part? {
+    /// The only note known to survive a copy page by page: PDFKit writes the others anew without all
+    /// they had.
+    private static func isPlainWebLink(_ note: CGPDFDictionaryRef) -> Bool {
+        let entries = keys(of: note)
+        guard name("Subtype", in: note) == "Link", !entries.contains("Dest"), !entries.contains("AA") else { return false }
+        guard entries.contains("A") else { return true }
+        var action: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(note, "A", &action), let action else { return false }
+        return name("S", in: action) == "URI" && !keys(of: action).contains("Next")
+    }
+
+    private static func part(of note: CGPDFDictionaryRef) -> Part {
         switch name("Subtype", in: note) {
-        case "Link":
-            let entries = keys(of: note)
-            guard entries.contains("A") || entries.contains("Dest") || entries.contains("AA") else { return nil }
-            var action: CGPDFDictionaryRef?
-            guard !entries.contains("Dest"), !entries.contains("AA"),
-                  CGPDFDictionaryGetDictionary(note, "A", &action), let action,
-                  name("S", in: action) == "URI", !keys(of: action).contains("Next") else { return .links }
-            return nil
+        case "Link": return .links
         case "Widget": return .form
         case "FileAttachment": return .attachments
         default: return .notes
@@ -493,7 +611,11 @@ extension LockedPDF {
     /// The lock named by the file's last trailer, from the bytes: PDFKit does not tell its strength.
     private static func lock(of url: URL) -> LockLookup {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return .unreadable }
-        return data.withUnsafeBytes { bytes in
+        return lock(in: data)
+    }
+
+    private static func lock(in data: Data) -> LockLookup {
+        data.withUnsafeBytes { bytes in
             guard let trailer = lastTrailer(of: data, bytes) else { return .unreadable }
             switch PDFSyntax.dictLookup(of: "Encrypt", in: bytes, dictAt: trailer) {
             case .absent: return .absent

@@ -70,8 +70,8 @@ enum LockedFixtures {
             Data("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".utf8),
             Data(page(5, notes: hasParts ? "/Annots [10 0 R 14 0 R]" : "").utf8),
             Data(page(6, notes: "").utf8),
-            lock.stream("BT /F 24 Tf 40 200 Td (Page one) Tj ET"),
-            lock.stream("BT /F 24 Tf 40 200 Td (Page two) Tj ET"),
+            lock.stream(Data("BT /F 24 Tf 40 200 Td (Page one) Tj ET".utf8)),
+            lock.stream(Data("BT /F 24 Tf 40 200 Td (Page two) Tj ET".utf8)),
             Data("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".utf8),
         ]
         if hasParts {
@@ -82,12 +82,29 @@ enum LockedFixtures {
                     + "/V \(lock.string("typed")) /Rect [40 40 140 60] /P 3 0 R >>").utf8),
                 Data(("<< /Type /Filespec /F \(lock.string("note.txt")) /UF \(lock.string("note.txt")) "
                     + "/EF << /F 12 0 R >> >>").utf8),
-                lock.stream("made-up attachment"),
+                lock.stream(Data("made-up attachment".utf8)),
                 Data("<< /Type /StructTreeRoot >>".utf8),
                 Data("<< /Type /Annot /Subtype /Link /Rect [40 80 140 100] /Dest [4 0 R /Fit] >>".utf8),
             ]
         }
         return try file(objects, encryption: lock.dictionary, crossReferenceStream: crossReferenceStream)
+    }
+
+    /// `objects`, numbered from 1 with a catalog first, locked with AES-256. The strings in them must not
+    /// matter, as they are not encrypted.
+    static func aes256PDF(_ objects: [Object]) throws -> URL {
+        let lock = AES256Lock(user: password, owner: ownerPassword, flags: -4)
+        return try file(objects.map { object in
+            switch object {
+            case .plain(let text): return Data(text.utf8)
+            case .stream(let body, let entries): return lock.stream(body, entries: entries)
+            }
+        }, encryption: lock.dictionary, crossReferenceStream: false)
+    }
+
+    enum Object {
+        case plain(String)
+        case stream(Data, entries: String)
     }
 
     /// One empty page whose lock is described by `encryption`. No password opens it.
@@ -154,15 +171,15 @@ private struct AES256Lock {
             + "/OE \(Self.hex(oe)) /UE \(Self.hex(ue)) /Perms \(Self.hex(perms)) /P \(flags) >>"
     }
 
-    func string(_ text: String) -> String { Self.hex(sealed(text)) }
+    func string(_ text: String) -> String { Self.hex(sealed(Data(text.utf8))) }
 
-    func stream(_ text: String) -> Data {
-        let body = sealed(text)
-        return Data("<< /Length \(body.count) >>\nstream\n".utf8) + body + Data("\nendstream".utf8)
+    func stream(_ body: Data, entries: String = "") -> Data {
+        let body = sealed(body)
+        return Data("<< /Length \(body.count) \(entries) >>\nstream\n".utf8) + body + Data("\nendstream".utf8)
     }
 
-    private func sealed(_ text: String) -> Data {
-        vector + Self.aes(Data(text.utf8), key: fileKey, vector: vector, options: kCCOptionPKCS7Padding)
+    private func sealed(_ data: Data) -> Data {
+        vector + Self.aes(data, key: fileKey, vector: vector, options: kCCOptionPKCS7Padding)
     }
 
     /// Algorithm 2.B.
