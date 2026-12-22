@@ -275,6 +275,47 @@ final class ToolQueueTests: XCTestCase {
         watcher.cancel()
     }
 
+    func testRowAddedMidRunFillsAFreeSlotWhileOthersStillRun() async {
+        let queue = ToolQueue()
+        queue.add(urls(1, "free-slot"))
+        let gate = Gate()
+        let firstStarted = XCTestExpectation(description: "first job started")
+        let lateStarted = XCTestExpectation(description: "latecomer started")
+        let first = queue.jobs[0].id
+
+        let handle = Task {
+            await queue.run({ job, _ in
+                (job.id == first ? firstStarted : lateStarted).fulfill()
+                await gate.wait()
+                return JobResult(.compressed(before: 10, after: 5))
+            }, maxConcurrent: 2)
+        }
+
+        await fulfillment(of: [firstStarted], timeout: 5)
+        queue.add(urls(1, "latecomer"))
+        await fulfillment(of: [lateStarted], timeout: 2)
+
+        await gate.open()
+        await handle.value
+    }
+
+    func testRemoveTakesQueuedDoneAndFailedRowsButNeverARunningOne() async {
+        let queue = ToolQueue()
+        queue.add(urls(2, "remove"))
+        let failing = queue.jobs[1].id
+
+        await queue.run({ job, _ in
+            if job.id == failing { throw CocoaError(.fileNoSuchFile) }
+            await queue.remove(job.id)
+            return JobResult(.compressed(before: 10, after: 5))
+        }, maxConcurrent: 1)
+        XCTAssertEqual(queue.jobs.count, 2, "a running row must survive removal")
+
+        queue.add(urls(1, "still-queued"))
+        for job in queue.jobs { queue.remove(job.id) }
+        XCTAssertTrue(queue.jobs.isEmpty)
+    }
+
     /// A skipped row is excluded from the run by the type that owns the state: it is never
     /// launched, so it never flashes `.running` and stays exactly as the user left it.
     func testSkippedJobsAreNeverLaunched() async {

@@ -43,10 +43,14 @@ final class ToolQueue: ObservableObject {
     @Published private(set) var jobs: [ToolJob] = []
 
     private var runTask: Task<Void, Never>?
+    /// Rows the live batch leaves out.
+    private var excluded: Set<ToolJob.ID> = []
+    /// Wakes the live batch's launch loop: `true` when a job ends, `false` when rows are added.
+    private var wake: AsyncStream<Bool>.Continuation?
 
     /// Accepted at any time, a live batch included (spec §6.5). `execute`'s launch loop re-polls
-    /// the queue as each job finishes rather than working from a snapshot taken at `run`'s start,
-    /// so a row added mid-batch is picked up by the batch it landed in. The one window this cannot
+    /// the queue on every add and as each job finishes rather than working from a snapshot taken
+    /// at `run`'s start, so a row added mid-batch fills a free slot at once. The one window this cannot
     /// reach is an add that lands after the last running job has already completed: the batch is
     /// over by then, and the row simply stays `.queued` as pending work for the next Start.
     ///
@@ -55,6 +59,13 @@ final class ToolQueue: ObservableObject {
     /// guard.
     func add(_ urls: [URL]) {
         jobs.append(contentsOf: urls.map(ToolJob.init(url:)))
+        wake?.yield(false)
+    }
+
+    /// Take a row the live batch was told to skip back into it.
+    func include(_ id: ToolJob.ID) {
+        excluded.remove(id)
+        wake?.yield(false)
     }
 
     /// Point a row at a different file and return it to the start of its life — the "Find it…"
@@ -75,11 +86,12 @@ final class ToolQueue: ObservableObject {
         jobs[index].mrcReport = nil
     }
 
-    /// Remove one job. Only a job that has not started is removable — pulling a running job out
-    /// from under its engine would orphan the work in flight.
+    /// Remove one job, finished or not yet started. Never a running one — pulling it out from
+    /// under its engine would orphan the work in flight.
     func remove(_ id: ToolJob.ID) {
         guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
-        if case .queued = jobs[i].state { jobs.remove(at: i) }
+        if case .running = jobs[i].state { return }
+        jobs.remove(at: i)
     }
 
     func removeCompleted() {
@@ -105,9 +117,10 @@ final class ToolQueue: ObservableObject {
              maxConcurrent: Int = SystemInfo.performanceCoreCount,
              skipping: Set<ToolJob.ID> = []) async {
         guard runTask == nil else { return }
+        excluded = skipping
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.execute(body: body, maxConcurrent: max(1, maxConcurrent), skipping: skipping)
+            await self.execute(body: body, maxConcurrent: max(1, maxConcurrent))
         }
         runTask = task
         // Cleared on the way out so a later `cancel()` can't cancel a finished task, and the next
@@ -123,28 +136,34 @@ final class ToolQueue: ObservableObject {
     // MARK: private
 
     private func execute(body: @escaping (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult,
-                         maxConcurrent: Int, skipping: Set<ToolJob.ID>) async {
+                         maxConcurrent: Int) async {
         // Re-polled rather than snapshotted, which is what lets a row added mid-batch join it
         // (spec §6.5). `launched` is the memory a snapshot used to provide: a job cancelled
         // mid-flight goes back to `.queued` by design, and without this it would be picked up
         // again by the very batch that was cancelling it.
         var launched: Set<ToolJob.ID> = []
-        var free = maxConcurrent
+        var running = 0
+        let (events, signal) = AsyncStream.makeStream(of: Bool.self)
+        wake = signal
+        defer { wake = nil }
 
-        await withTaskGroup(of: Void.self) { group in
-            // Sliding window: keep at most `maxConcurrent` in flight; launch the next as each
-            // finishes (NOT add-all, which would ignore the cap).
+        await withDiscardingTaskGroup { group in
+            // Sliding window: keep at most `maxConcurrent` in flight (NOT add-all, which would
+            // ignore the cap). Waiting on the events, not on the group, lets an add fill an idle
+            // slot while other jobs are still running. Cancellation ends the stream.
+            var iterator = events.makeAsyncIterator()
             while true {
-                while free > 0, !Task.isCancelled,
-                      let id = self.nextQueuedID(excluding: launched, skipping: skipping) {
+                while running < maxConcurrent, !Task.isCancelled,
+                      let id = self.nextQueuedID(excluding: launched) {
                     launched.insert(id)
-                    free -= 1
+                    running += 1
                     group.addTask { [weak self] in
                         await self?.process(id: id, body: body)
+                        signal.yield(true)
                     }
                 }
-                guard await group.next() != nil else { break }
-                free += 1
+                guard running > 0, let slotFreed = await iterator.next() else { break }
+                if slotFreed { running -= 1 }
             }
         }
     }
@@ -152,11 +171,10 @@ final class ToolQueue: ObservableObject {
     /// The next job this batch may launch: still `.queued`, not already launched by this batch,
     /// and not excluded by the caller. Re-read from `jobs` on every call — that read is the whole
     /// mechanism behind mid-run admission.
-    private func nextQueuedID(excluding launched: Set<ToolJob.ID>,
-                              skipping: Set<ToolJob.ID>) -> ToolJob.ID? {
+    private func nextQueuedID(excluding launched: Set<ToolJob.ID>) -> ToolJob.ID? {
         jobs.first { job in
             guard case .queued = job.state else { return false }
-            return !launched.contains(job.id) && !skipping.contains(job.id)
+            return !launched.contains(job.id) && !excluded.contains(job.id)
         }?.id
     }
 
