@@ -1019,10 +1019,10 @@ final class QueuePassTests: XCTestCase {
         let model = env.model
         let first = try await env.addRow()
         model.compress()
-        try await waitUntil(timeout: 5) { self.outcome(model, first) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
         let second = try await env.addRow(try Fixtures.blankPDF())
         model.compress()
-        try await waitUntil(timeout: 5) { self.outcome(model, second) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
 
         XCTAssertEqual(model.pendingConsents, [first, second],
                        "FIFO across files — the sheet surfaces the head")
@@ -1042,7 +1042,7 @@ final class QueuePassTests: XCTestCase {
         // `⊗ Clear` is the OTHER lifecycle path: it takes every finished row at once.
         let third = try await env.addRow(try Fixtures.blankPDF())
         model.compress()
-        try await waitUntil(timeout: 5) { self.outcome(model, third) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.pendingConsents, [third])
 
         model.clearFinished()
@@ -1298,7 +1298,7 @@ final class QueuePassTests: XCTestCase {
         let id = try await env.addRow()
 
         model.compress()
-        try await waitUntil(timeout: 5) { self.outcome(model, id) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
         let row = try XCTUnwrap(model.versions(for: try job(model, id)))
         XCTAssertEqual(row.shipped?.variant, .plain, "sanity: the gs output won the gate")
         let shippedURL = try XCTUnwrap(row.shipped?.url)

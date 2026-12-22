@@ -1326,7 +1326,7 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
         model.preset = .balanced
         model.compress()
-        try await waitUntil(timeout: 5) { env.doneHeavyJob(model) != nil }
+        try await waitUntil(timeout: 5) { !model.isRunning }
 
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
