@@ -1087,7 +1087,7 @@ struct SegmentedRow: View {
             ForEach(options.indices, id: \.self) { index in
                 let isSelected = index == selection
                 Button {
-                    withAnimation(Theme.Motion.standardCurve(reduceMotion: reduceMotion)) { selection = index }
+                    selection = index
                 } label: {
                     Text(options[index])
                         .themeFont(.bodyStrong)
@@ -1116,6 +1116,9 @@ struct SegmentedRow: View {
         .padding(2)
         .background(Theme.Colors.fill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .pointingHandCursor()
+        // Scoped here, not `withAnimation` on the write: figures elsewhere that follow the choice
+        // must change at once, not cross-fade into each other.
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: selection)
     }
 }
 
