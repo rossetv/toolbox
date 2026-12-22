@@ -458,16 +458,15 @@ struct CapsuleBadge: View {
 
 // MARK: - QueueRowSizeColumn
 
-/// The 70pt right-aligned trailing size column (README §Screens 03: "predicted size … in a 70px
-/// right-aligned column") used by every "current → target size" `QueueRow.trailing`
+/// The right-aligned trailing size column used by every "current → target size" `QueueRow.trailing`
 /// composition — screen 03's ready rows, screen 08's per-file mechanism lines. One definition so
 /// every screen sharing this shape uses the same column width rather than three tracks each
-/// re-deriving the 70pt magic number independently.
+/// re-deriving the width independently.
 struct QueueRowSizeColumn: View {
     let current: String
     let target: String
     /// Screen 08's nothing-to-change row (html: `only-08.html` 649-655): the arrow collapses to
-    /// a same-width spacer (keeping the 70pt column aligned with changed rows) and `target`
+    /// a same-width spacer (keeping the column aligned with changed rows) and `target`
     /// drops to the SAME grey/small styling as `current`.
     var sameSize: Bool = false
     /// The arrow + target's colour when something actually changes: `textSecondary` (screen 03's
@@ -487,8 +486,12 @@ struct QueueRowSizeColumn: View {
             Text(target)
                 .themeFont(sameSize ? .body13 : .rowName)
                 .foregroundStyle(sameSize ? Theme.Colors.textTertiary : changedColor)
-                .frame(width: 70, alignment: .trailing)
+                // Wide enough for "≈888.8 MB", so the columns stay aligned.
+                .frame(minWidth: 80, alignment: .trailing)
         }
+        .lineLimit(1)
+        // A long file name gives way, never the sizes.
+        .fixedSize()
     }
 }
 
