@@ -1460,12 +1460,26 @@ final class QueueViewModel: ObservableObject {
                                 }
                                     .map { ($0.url.canonical.path, $0) },
                                 uniquingKeysWith: { first, _ in first })
+        // A failed row made nothing, so the same file starts it afresh rather than sit beside it.
+        let failed = isRunning ? [:] : Dictionary(queue.jobs.filter {
+                                                      if case .failed = $0.state { return true }
+                                                      return false
+                                                  }
+                                                      .map { ($0.url.canonical.path, $0.id) },
+                                                  uniquingKeysWith: { first, _ in first })
         var seen: Set<String> = []
         var pdfs: [URL] = []
         for url in dropped {
             let path = url.canonical.path
             guard seen.insert(path).inserted else { continue }
-            if let job = listed[path] { lookAgain(at: job) } else { pdfs.append(url) }
+            if let job = listed[path] {
+                lookAgain(at: job)
+            } else if let id = failed[path] {
+                QueueByteFormat.forgetSize(of: id)
+                rebind(id, to: url)
+            } else {
+                pdfs.append(url)
+            }
         }
         // Rows looked at again show it even when nothing new was dropped with them.
         defer { publishJobs() }

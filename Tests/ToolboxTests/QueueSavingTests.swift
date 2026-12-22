@@ -328,6 +328,18 @@ final class QueueSavingTests: XCTestCase {
         XCTAssertEqual(why, "This took too long.")
     }
 
+    func testAddingAFailedFileAgainStartsItsRowAfresh() async throws {
+        let desk = try desk()
+        desk.engine.throwOnCall = 1
+        try await desk.run()
+
+        desk.model.add([desk.input])
+
+        XCTAssertEqual(desk.model.jobs.count, 1)
+        try await desk.run()
+        XCTAssertEqual(try desk.shipped().bytes, 1_200)
+    }
+
     // MARK: no room for the version taken away
 
     /// A disk of its own, small enough to fill.
