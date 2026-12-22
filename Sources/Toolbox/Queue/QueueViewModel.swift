@@ -793,6 +793,8 @@ final class QueueViewModel: ObservableObject {
         var searchable: Bool
         var partial: Bool
         var unread: Bool
+        /// The most of this file's saving the lifetime total holds.
+        var credited = 0
     }
     private var counted: [ToolJob.ID: Counted] = [:]
     /// Entries with files left unfinished, which finishing a read cannot complete.
@@ -819,7 +821,9 @@ final class QueueViewModel: ObservableObject {
         guard let old = counted[id], var batch = history.batches.first(where: { $0.id == old.entry }),
               let job = queue.jobs.first(where: { $0.id == id }),
               let outcome = latestOutcome(for: id) else { return }
-        let new = count(job, outcome, in: old.entry)
+        var new = count(job, outcome, in: old.entry)
+        // The total follows a correction, but never takes the same saving twice.
+        new.credited = old.credited > old.saved ? max(old.credited, new.saved) : new.saved
         counted[id] = new
         batch.savedBytes += new.saved - old.saved
         batch.searchableCount += (new.searchable ? 1 : 0) - (old.searchable ? 1 : 0)
@@ -832,7 +836,7 @@ final class QueueViewModel: ObservableObject {
             let rest = batch.failureNote?.components(separatedBy: ", ").filter { $0 != "cancelled" }
             batch.failureNote = rest.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
         }
-        history.amend(batch)
+        history.amend(batch, lifetimeChange: new.credited - old.credited)
     }
 
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
@@ -878,8 +882,10 @@ final class QueueViewModel: ObservableObject {
             var row = count(job, latestOutcome(for: id) ?? outcome, in: entry)
             let isNew = runQueuedIDs.contains(id)
             if !isNew { row.partial = runRedoDegraded.contains(id) }
+            let credited = counted[id]?.credited
+            gain += isNew ? row.saved : max(0, row.saved - (credited ?? row.saved))
+            row.credited = max(row.saved, credited ?? 0)
             rows[id] = row
-            gain += isNew ? row.saved : max(0, row.saved - (counted[id]?.saved ?? row.saved))
             if row.searchable { searchableCount += 1 }
             if row.partial { partial = true }
         }

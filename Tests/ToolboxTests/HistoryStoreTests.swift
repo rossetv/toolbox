@@ -354,6 +354,57 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(env.history.lifetimeSavedBytes, 16_000, "the first file's saving counted once")
     }
 
+    func testASavingLostAndWonBackIsCountedOnce() async throws {
+        let env = try HeavyEnv()
+        compresses(env) { [1: 1_000, 3: 5_000, 5: 1_000][$0] ?? 9_000 }
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        let first = env.model.jobs[0].id
+
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+        // Only the first file is redone, so the calls come in a known order.
+        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
+        env.model.preset = .balanced
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
+        XCTAssertEqual(env.model.displayedSizes(for: env.model.jobs[0])?.after, 1_000)
+        XCTAssertEqual(env.model.jobs[0].id, first)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+    }
+
+    func testAnAnswerNeverAddsASavingTheTotalAlreadyHolds() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { call, _ in
+            // The second call is the added file, which has nothing to gain.
+            guard call != 2 else {
+                return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)
+            }
+            let (plain, rebuilt) = call == 1 ? (1_000, 5_000) : (5_000, 1_000)
+            return .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: plain,
+                                             compress: .compressed(before: 9_000, after: plain),
+                                             shippedVariant: .plain,
+                                             runnerUp: RetainedVariant(kind: .mrc, bytes: rebuilt,
+                                                                       searchable: false)),
+                         shippedBytes: plain, runnerUpBytes: rebuilt)
+        }
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+
+        await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 8_000)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
+    }
+
     func testAnAnswerGivenAfterTheRunCorrectsTheSaving() async throws {
         let env = try HeavyEnv()
         env.stub.script = { _, _ in

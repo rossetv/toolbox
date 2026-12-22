@@ -202,11 +202,11 @@ final class HistoryStore: ObservableObject {
         persist()
     }
 
-    /// Puts a corrected entry in place of the one with its id. The lifetime total moves by the
-    /// difference in their savings.
-    func amend(_ batch: HistoryBatch) {
+    /// Puts a corrected entry in place of the one with its id. The lifetime total moves by
+    /// `lifetimeChange`, which differs from the entry's own change when some was counted before.
+    func amend(_ batch: HistoryBatch, lifetimeChange: Int) {
         guard let index = batches.firstIndex(where: { $0.id == batch.id }) else { return }
-        lifetimeSavedBytes = max(0, lifetimeSavedBytes + batch.savedBytes - batches[index].savedBytes)
+        lifetimeSavedBytes = max(0, lifetimeSavedBytes + lifetimeChange)
         batches[index] = batch
         persist()
     }
