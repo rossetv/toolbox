@@ -434,9 +434,15 @@ final class QueueViewStateTests: XCTestCase {
 
     // MARK: a long save-folder name
 
-    func testLongFolderNameIsCutInTheMiddle() {
-        XCTAssertEqual(QueueHeaderView.shortFolderName("Contracts", limit: 12), "Contracts")
-        XCTAssertEqual(QueueHeaderView.shortFolderName("Scanned contracts 2026", limit: 12), "Scanne… 2026")
+    func testLongFolderNameIsCutInTheMiddleByWidth() {
+        XCTAssertEqual(QueueHeaderView.shortFolderName("Contracts"), "Contracts")
+        let latin = QueueHeaderView.shortFolderName("Scanned contracts and signed invoices of 2026")
+        XCTAssertTrue(latin.hasPrefix("Scanned") && latin.hasSuffix("2026") && latin.contains("…"), latin)
+        // Under 32 characters, yet far wider than the room the header has for it.
+        let wide = String(repeating: "契約書", count: 10)
+        let cut = QueueHeaderView.shortFolderName(wide)
+        XCTAssertTrue(cut.contains("…"), cut)
+        XCTAssertLessThan(cut.count, latin.count)
     }
 
     // MARK: noGain composite copy (spec §6.5, DESIGN.md §11)

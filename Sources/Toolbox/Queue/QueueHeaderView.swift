@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import AppKit
 import SwiftUI
 
 /// The window's top strip across every non-empty screen state: screen 03's title + verb chips +
@@ -153,11 +154,20 @@ struct QueueHeaderView: View {
         .help(model.outputFolder?.path ?? "")
     }
 
-    /// Cut in the middle, so both the start and the telling end of a long name survive.
-    static func shortFolderName(_ name: String, limit: Int = 32) -> String {
-        guard name.count > limit else { return name }
-        let kept = limit - 1
-        return "\(name.prefix(kept - kept / 2))…\(name.suffix(kept / 2))"
+    /// Cut in the middle, so both the start and the telling end of a long name survive. By width,
+    /// not length: CJK and wide capitals take far more room per character.
+    static func shortFolderName(_ name: String, maxWidth: CGFloat = 220) -> String {
+        // The size of `.body13`.
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13)]
+        func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: attributes).width <= maxWidth }
+        guard !fits(name) else { return name }
+        var cut = "…"
+        for kept in 1..<max(1, name.count) {
+            let longer = "\(name.prefix(kept - kept / 2))…\(name.suffix(kept / 2))"
+            guard fits(longer) else { break }
+            cut = longer
+        }
+        return cut
     }
 
     // MARK: Working (screen 05)
