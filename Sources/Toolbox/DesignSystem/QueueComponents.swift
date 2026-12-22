@@ -88,9 +88,6 @@ struct VerbChip: View {
         .continuousHover($isHoveringToggle)
         .pointingHandCursor()
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringToggle)
-        // Only turning on animates. The neighbouring chip moves to its new place at once, so a
-        // pill still shrinking would sit on top of it.
-        .animation(isOn ? Theme.Motion.standardCurve(reduceMotion: reduceMotion) : nil, value: isOn)
     }
 }
 

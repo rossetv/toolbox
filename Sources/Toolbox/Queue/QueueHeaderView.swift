@@ -60,6 +60,10 @@ struct QueueHeaderView: View {
                     Spacer(minLength: Theme.Spacing.small)
                     saveDestinationMenu
                 }
+                // On the pair, not each chip: a neighbour has to move in step with a pill that is
+                // growing or shrinking, or the two overlap.
+                .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+                           value: [model.compressOn, model.ocrOn])
                 .transition(.swapping(.opacity.combined(with: .offset(y: -6)), reduceMotion: reduceMotion))
             }
             if state == .working, let progress = model.batchProgress {
