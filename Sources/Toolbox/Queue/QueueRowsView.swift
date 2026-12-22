@@ -378,7 +378,11 @@ struct QueueRowsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
             .onAppear { keep(place, in: height, with: scroller) }
             .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
-            .onChange(of: history.tops) { scroller.scrollTo(Self.topID, anchor: .top) }
+            // A turn later, once the new lines are laid out: asked at once, the list may keep its old
+            // first row in place, under the pinned name.
+            .onChange(of: history.tops) {
+                DispatchQueue.main.async { scroller.scrollTo(Self.topID, anchor: .top) }
+            }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
