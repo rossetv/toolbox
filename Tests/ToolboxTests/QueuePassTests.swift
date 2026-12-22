@@ -448,8 +448,7 @@ final class QueuePassTests: XCTestCase {
         guard case .failed(let message) = try job(model, id).state else {
             return XCTFail("a compress failure with no OCR leg fails the row")
         }
-        XCTAssertFalse(message.contains("gs died"), message)
-        XCTAssertTrue(message.contains("Your file is unchanged"), message)
+        XCTAssertEqual(message, "Couldn’t compress this PDF safely. Your file is unchanged.")
 
         // A problem batch still records — spec §6.9's "history/problem rows remain the frequency
         // signal for systemic gs failures" — with `problem` true and no savings claim, distinct
