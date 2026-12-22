@@ -79,14 +79,17 @@ struct VersionsPopoverContent: View {
     /// name is keyed to what the FILE actually is, not which slot holds it, so a `previous` card
     /// reads the same name a `runnerUp` card of the same variant would.
     static func cardTitle(bytes: Int, variant: EngineVariant) -> String {
-        let name: String
-        switch variant {
-        case .mrc: name = "Rebuilt"
-        case .plain: name = "Photographs"
-        case .original: name = "Original"
-        }
         let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-        return "\(name) · \(size)"
+        return "\(name(of: variant)) · \(size)"
+    }
+
+    /// What the menu calls a version, which a note about that version calls it too.
+    static func name(of variant: EngineVariant) -> String {
+        switch variant {
+        case .mrc: return "Rebuilt"
+        case .plain: return "Photographs"
+        case .original: return "Original"
+        }
     }
 
     /// The row's fixed per-variant meaning, verbatim from the handoff (screen 07) for the two

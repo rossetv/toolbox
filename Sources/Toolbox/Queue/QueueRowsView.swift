@@ -31,7 +31,7 @@ private struct RowPoof: ViewModifier {
 /// differently two lines apart.
 enum QueueByteFormat {
     /// Views ask on every redraw, so each file is read once. The URL is part of the key because
-    /// "Find it…" points a row at another file; a failed read is not remembered.
+    /// "Locate…" points a row at another file; a failed read is not remembered.
     @MainActor private static var sizes: [ToolJob.ID: (url: URL, bytes: Int)] = [:]
 
     /// For a row pointed at another file that may sit at the same path.
@@ -59,6 +59,246 @@ enum QueueByteFormat {
     }
 }
 
+/// One line of the list: the name of a group, or a file. A file has the same id under every group,
+/// so its row travels instead of being taken out and built again.
+enum QueueListItem: Identifiable {
+    case heading(SettledList.Group)
+    case row(ToolJob)
+
+    enum ID: Hashable {
+        case heading(SettledList.Kind)
+        case row(ToolJob.ID)
+    }
+
+    var id: ID {
+        switch self {
+        case .heading(let group): return .heading(group.kind)
+        case .row(let job): return .row(job.id)
+        }
+    }
+
+    /// `groups` is nil while a run works. The files then keep `order`, the one they had when it
+    /// started, so nothing changes places until the results are in; files added since follow.
+    static func list(jobs: [ToolJob], groups: [SettledList.Group]?, order: [ToolJob.ID] = []) -> [QueueListItem] {
+        let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        guard let groups else {
+            let known = Set(order)
+            return (order.compactMap { byID[$0] } + jobs.filter { !known.contains($0.id) }).map(QueueListItem.row)
+        }
+        return groups.flatMap { group in
+            (group.title == nil ? [] : [.heading(group)]) + group.ids.compactMap { byID[$0].map(QueueListItem.row) }
+        }
+    }
+
+    /// The space between two lines.
+    static let spacing: CGFloat = 2
+
+    /// The first line below the top edge, of those drawn, by the height of their tops.
+    static func next(_ tops: [ID: CGFloat]) -> ID? {
+        tops.filter { $0.value > -0.25 }.min { $0.value < $1.value }?.key
+    }
+
+    /// The group under the top edge: that of the line before `next`. Told by the order and not by
+    /// that line itself, which a lazy list drops as it leaves.
+    static func group(in items: [QueueListItem], before next: ID?) -> SettledList.Group? {
+        var current: SettledList.Group?
+        for item in items {
+            if item.id == next { return current }
+            if case .heading(let group) = item { current = group }
+        }
+        return nil
+    }
+
+    /// Whether lines changed places, rather than some files only coming or going. A group's name
+    /// coming or going moves every line after it.
+    static func reorders(_ old: [ID], _ new: [ID]) -> Bool {
+        func isHeading(_ id: ID) -> Bool { if case .heading = id { true } else { false } }
+        let before = Set(old), after = Set(new)
+        return old.filter(isHeading) != new.filter(isHeading)
+            || old.filter(after.contains) != new.filter(before.contains)
+    }
+
+    /// Files that need a look when a run ends, and new files, are at the top: go there to show
+    /// them. Nil stands for a run at work.
+    static func returnsToTop(from old: SettledList.Kind?, to new: SettledList.Kind?) -> Bool {
+        old != new && (old == nil ? new == .needsLook : new == .ready)
+    }
+
+    /// Whether the new list takes the old one's place in a fade instead of its rows travelling:
+    /// with Reduce Motion when rows change places during a run or at rest, and otherwise only when
+    /// it is shown from the top and the old one was not.
+    static func fades(from old: Shown, to new: Shown, isAtTop: Bool, reduceMotion: Bool) -> Bool {
+        guard !new.ids.isEmpty, !changesAtOnce(from: old, to: new, reduceMotion: reduceMotion) else { return false }
+        if reduceMotion, reorders(old.ids, new.ids) { return true }
+        return !isAtTop && returnsToTop(from: old.top, to: new.top)
+    }
+
+    /// Whether group names come or go. A list at its top is then scrolled back to it, or it would
+    /// keep its first row in place and leave that row under the pinned name.
+    static func staysAtTop(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
+        func headings(_ ids: [ID]) -> [ID] { ids.filter { if case .heading = $0 { true } else { false } } }
+        return isAtTop && headings(old.ids) != headings(new.ids)
+    }
+
+    /// Whether the list changes at once, with no travel and no fade: with Reduce Motion as a run
+    /// starts or ends, or the old rows and the new would show through each other.
+    static func changesAtOnce(from old: Shown, to new: Shown, reduceMotion: Bool) -> Bool {
+        reduceMotion && !new.ids.isEmpty && (old.top == nil) != (new.top == nil)
+    }
+
+    /// Whether a scrolled list takes its new lines at once, held where it is, as a run starts or
+    /// ends: names coming or going above would throw the rows in view about.
+    static func holds(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
+        !isAtTop && (old.top == nil) != (new.top == nil) && reorders(old.ids, new.ids)
+    }
+
+    /// A row in view when the list changed.
+    struct Place: Equatable {
+        let id: ID
+        let minY: CGFloat
+        let height: CGFloat
+        /// The list's height then.
+        let listHeight: CGFloat
+
+        /// Where to scroll the row to, as a share of the list's height, so that it stays where it is
+        /// in the window. The list's lower edge never moves, so a taller list starts higher up.
+        func anchor(in newHeight: CGFloat) -> CGFloat {
+            guard newHeight > height else { return 0 }
+            return min(1, max(0, (minY + newHeight - listHeight) / (newHeight - height)))
+        }
+    }
+
+    /// What the list showed: its lines, and its first group, nil for a run at work.
+    struct Shown: Equatable {
+        let ids: [ID]
+        let top: SettledList.Kind?
+    }
+}
+
+/// Where the list is scrolled to. On its own, so scrolling redraws only the pinned name and not the
+/// rows.
+@Observable
+private final class TopEdge {
+    /// The first line below the edge.
+    private(set) var next: QueueListItem.ID?
+    @ObservationIgnored var isAtTop = true
+    @ObservationIgnored var listHeight: CGFloat = 0
+    /// The lines drawn.
+    @ObservationIgnored private(set) var frames: [QueueListItem.ID: CGRect] = [:]
+
+    func move(_ id: QueueListItem.ID, to frame: CGRect?) {
+        frames[id] = frame
+        // With none below the edge, the last one known still tells the group.
+        if let found = QueueListItem.next(frames.mapValues(\.minY)), found != next { next = found }
+    }
+
+    /// The first whole row in view that is also in `ids`.
+    func place(in ids: [QueueListItem.ID]) -> QueueListItem.Place? {
+        let kept = Set(ids)
+        let rows = frames.filter { id, frame in
+            if case .row = id { frame.minY >= 0 && kept.contains(id) } else { false }
+        }
+        return rows.min { $0.value.minY < $1.value.minY }.map {
+            .init(id: $0.key, minY: $0.value.minY, height: $0.value.height, listHeight: listHeight)
+        }
+    }
+}
+
+/// What the list showed last. Kept up while the list is drawn, not after it, so a fade starts in
+/// the same frame as the change it covers.
+@MainActor
+private final class ListHistory {
+    /// The files' order when no run was at work.
+    private(set) var order: [ToolJob.ID] = []
+    private(set) var turn = 0
+    /// Of the list of this turn. The one fading out keeps its own.
+    private(set) var edge = TopEdge()
+    /// Counts the changes that hold the list where it is.
+    private(set) var holds = 0
+    /// Whether the last change of lines was one of them.
+    private(set) var isHeld = false
+    /// The row to keep in place, in a new list or a held one; nil for the top.
+    private(set) var place: QueueListItem.Place?
+    /// Counts the changes after which the list is scrolled to its top.
+    private(set) var tops = 0
+    private var shown: QueueListItem.Shown?
+
+    func items(jobs: [ToolJob], groups: [SettledList.Group]?) -> [QueueListItem] {
+        if let groups { order = groups.flatMap(\.ids) }
+        return QueueListItem.list(jobs: jobs, groups: groups, order: order)
+    }
+
+    func show(_ new: QueueListItem.Shown, reduceMotion: Bool) {
+        defer { shown = new }
+        guard let old = shown, old != new else { return }
+        isHeld = false
+        if QueueListItem.changesAtOnce(from: old, to: new, reduceMotion: reduceMotion) {
+            isHeld = true
+            if edge.isAtTop || QueueListItem.returnsToTop(from: old.top, to: new.top) {
+                tops += 1
+            } else {
+                place = edge.place(in: new.ids)
+                holds += 1
+            }
+        } else if QueueListItem.fades(from: old, to: new, isAtTop: edge.isAtTop, reduceMotion: reduceMotion) {
+            let startsAtTop = edge.isAtTop || QueueListItem.returnsToTop(from: old.top, to: new.top)
+            place = startsAtTop ? nil : edge.place(in: new.ids)
+            edge = TopEdge()
+            turn += 1
+        } else if QueueListItem.holds(from: old, to: new, isAtTop: edge.isAtTop) {
+            place = edge.place(in: new.ids)
+            isHeld = true
+            holds += 1
+        } else if QueueListItem.staysAtTop(from: old, to: new, isAtTop: edge.isAtTop) {
+            tops += 1
+        }
+    }
+}
+
+private struct GroupHeading: View {
+    let group: SettledList.Group
+    let isWide: Bool
+    let onSkipAll: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            SectionLabel(group.title ?? "")
+                .accessibilityLabel(group.title ?? "")
+                .accessibilityAddTraits(.isHeader)
+            if !isWide { Spacer(minLength: 0) }
+            if group.offersSkipAll {
+                LinkButton(title: "Skip All", action: onSkipAll)
+            }
+            if isWide { Spacer(minLength: 0) }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 8)
+    }
+}
+
+/// The current group's name, held at the top edge while its rows scroll by. The name in the list
+/// is the one VoiceOver and the keyboard reach.
+private struct PinnedHeading: View {
+    let items: [QueueListItem]
+    let edge: TopEdge
+    let isWide: Bool
+    let onSkipAll: () -> Void
+
+    var body: some View {
+        if let group = QueueListItem.group(in: items, before: edge.next) {
+            GroupHeading(group: group, isWide: isWide, onSkipAll: onSkipAll)
+                .focusable(false)
+                .padding(.horizontal, Theme.Spacing.large)
+                .background(Theme.Colors.surface)
+                // One element first: hiding the group alone left the labelled name inside it.
+                .accessibilityElement(children: .ignore)
+                .accessibilityHidden(true)
+                .transaction { $0.animation = nil }
+        }
+    }
+}
+
 /// The scrollable queue list: every row across screens 03 (ready)/05 (working)/06 (finished)/10
 /// (problems), one shape (`QueueRow`) whose trailing content and copy this view composes per row
 /// from the model (`displayedSizes`/`searchableByCard[.shipped]`, never `job.state`'s
@@ -67,43 +307,136 @@ enum QueueByteFormat {
 struct QueueRowsView: View {
     @ObservedObject var model: QueueViewModel
     let state: QueueScreenState
+    /// Answers a finished scan's question. Without it a row does not ask.
+    var onChoose: ((ToolJob.ID) -> Void)? = nil
+    /// Told as the list leaves or reaches its top.
+    var onAtTop: (Bool) -> Void = { _ in }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var perFileJobID: ToolJob.ID?
     @State private var versionsJobID: ToolJob.ID?
+    /// The file each row was last asked for and that was not there.
+    @State private var missing: [ToolJob.ID: URL] = [:]
+    @State private var history = ListHistory()
 
     var body: some View {
-        ScrollView {
-            // Lazy, so a long queue builds and animates only the rows on screen.
-            LazyVStack(spacing: 2) {
-                ForEach(model.jobs) { job in
-                    row(for: job)
-                        // The handoff lands dropped rows rising into place; a removed row puffs
-                        // out (see `RowPoof`) rather than the list snapping shut under the pointer.
-                        .transition(.asymmetric(
-                            insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
-                            removal: rowRemoval
-                        ))
+        let groups = state == .working ? nil : model.settled.groups
+        let items = history.items(jobs: model.jobs, groups: groups)
+        let _ = history.show(.init(ids: items.map(\.id), top: groups?.first?.kind), reduceMotion: reduceMotion)
+        let turn = history.turn, edge = history.edge
+        let risen = Set(groups?.first { $0.kind == .needsLook }?.ids ?? [])
+        let stillMissing = Self.stillMissing(missing, jobs: model.jobs, switching: model.switchesInFlight)
+        GeometryReader { area in
+            CrossFade(turn: turn) {
+                list(items, risen: risen, edge: edge, height: area.size.height,
+                     isWide: area.size.width - 2 * Theme.Spacing.large >= 1100)
+                    .frame(width: area.size.width, height: area.size.height)
+            }
+            // The header above may change height in the same frame. A list fading out keeps its
+            // size, so held at the bottom it stays where it was.
+            .frame(width: area.size.width, height: area.size.height, alignment: .bottom)
+        }
+        .onChange(of: stillMissing) { _, new in missing = new }
+    }
+
+    private func list(_ items: [QueueListItem], risen: Set<ToolJob.ID>, edge: TopEdge,
+                      height: CGFloat, isWide: Bool) -> some View {
+        let ids = items.map(\.id)
+        let place = history.place
+        let hasHeadings = if case .heading = items.first { true } else { false }
+        return ScrollViewReader { scroller in
+            ScrollView {
+                // Lazy, so a long queue builds and animates only the rows on screen. One flat
+                // `ForEach`: a row changing `Section` would be removed and built again.
+                LazyVStack(spacing: QueueListItem.spacing) {
+                    ForEach(items) { item in
+                        line(item, isFirst: item.id == ids.first, isWide: isWide)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
+                                edge.move(item.id, to: $0)
+                            }
+                            .onDisappear { edge.move(item.id, to: nil) }
+                            .zIndex(Self.depth(of: item, risen: risen))
+                    }
+                    if state == .ready || (state != .working && model.jobs.count <= 5) {
+                        dropHint
+                            .transition(.swapping(reduceMotion: reduceMotion))
+                    }
                 }
-                if state == .ready {
-                    dropHint
-                        .transition(.swapping(reduceMotion: reduceMotion))
+                .padding(.horizontal, Theme.Spacing.large)
+                .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
+                .padding(.bottom, Theme.Spacing.medium)
+                .id(Self.topID)
+                .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
+                    edge.isAtTop = $0
+                    onAtTop($0)
                 }
             }
-            .padding(.horizontal, Theme.Spacing.large)
-            .padding(.vertical, Theme.Spacing.medium)
+            .overlay(alignment: .top) {
+                PinnedHeading(items: items, edge: edge, isWide: isWide, onSkipAll: model.skipAllBlocked)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
+            .onAppear { keep(place, in: height, with: scroller) }
+            .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
+            .onChange(of: history.tops) { scroller.scrollTo(Self.topID, anchor: .top) }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
-        // Keyed on the row identities rather than on `model.jobs` itself: the queue mutates
-        // from a dozen places across the view model (add, remove, skip, clearFinished, the
-        // run's own state writes), and animating in the view layer keeps every one of them
+        // Keyed on the identities and their order rather than on `model.jobs` itself: the queue
+        // mutates from a dozen places across the view model (add, remove, skip, clearList,
+        // the run's own state writes), and animating in the view layer keeps every one of them
         // from having to remember a `withAnimation`. Progress writes don't change the id
         // list, so a running batch doesn't re-trigger this.
         // Under Reduce Motion the other rows jump, and only once a removed row has faded.
-        .animation(reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
+        .animation(history.isHeld ? nil
+                                : reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
                                 : Theme.Motion.standard,
-                   value: model.jobs.map(\.id))
+                   value: ids)
+    }
+
+    /// The whole content, so that scrolling to it shows the space above the first row too.
+    private static let topID = "top"
+
+    private func keep(_ place: QueueListItem.Place?, in height: CGFloat, with scroller: ScrollViewProxy) {
+        guard let place else { return }
+        scroller.scrollTo(place.id, anchor: UnitPoint(x: 0.5, y: place.anchor(in: height)))
+    }
+
+    /// Lines cross while they travel. Rows pass over the groups' names, and the rows that rise over
+    /// the other rows; of two names, the lower group's covers the one it takes the place of.
+    private static func depth(of item: QueueListItem, risen: Set<ToolJob.ID>) -> Double {
+        switch item {
+        case .row(let job): return risen.contains(job.id) ? 2 : 1
+        case .heading(let group):
+            switch group.kind {
+            case .needsLook: return 0.1
+            case .ready: return 0.2
+            case .finished: return 0.3
+            case .notStarted: return 0.4
+            case .skipped: return 0.5
+            }
+        }
+    }
+
+    /// Each line is opaque, so two that cross are never read through each other. At rest the
+    /// backing is the window's own colour.
+    @ViewBuilder
+    private func line(_ item: QueueListItem, isFirst: Bool, isWide: Bool) -> some View {
+        switch item {
+        case .heading(let group):
+            GroupHeading(group: group, isWide: isWide, onSkipAll: model.skipAllBlocked)
+                .padding(.top, isFirst ? 0 : 8)
+                .background(Theme.Colors.surface)
+                .transition(.opacity)
+        case .row(let job):
+            row(for: job, isWide: isWide)
+                .background(Theme.Colors.surface)
+                // The handoff lands dropped rows rising into place; a removed row puffs
+                // out (see `RowPoof`) rather than the list snapping shut under the pointer.
+                .transition(.asymmetric(
+                    insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 26)),
+                    removal: rowRemoval
+                ))
+        }
     }
 
     /// `RowPoof` on its own fast ease-out, deliberately shorter than the standard spring the rows
@@ -119,6 +452,7 @@ struct QueueRowsView: View {
     private var dropHint: some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.down.to.line").font(.system(size: 11))
+                .accessibilityHidden(true)
             Text("Drop more PDFs anywhere in this window").themeFont(.meta)
         }
         .foregroundStyle(Theme.Colors.textTertiary)
@@ -129,15 +463,21 @@ struct QueueRowsView: View {
     // MARK: row composition
 
     @ViewBuilder
-    private func row(for job: ToolJob) -> some View {
-        let base = Self.describe(job: job, model: model, state: state)
+    private func row(for job: ToolJob, isWide: Bool) -> some View {
+        let isGone = missing[job.id].map { $0 == Self.urlToOpen(for: job, model: model) } ?? false
+        let described = Self.describe(job: job, model: model, state: state, onChoose: onChoose)
+        let base = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
         let descriptor = Self.overlaidForVersionChoice(base, isChoosing: versionsJobID == job.id)
         let open: (() -> Void)? = descriptor.canOpen
-            ? { NSWorkspace.shared.open(Self.urlToOpen(for: job, model: model)) } : nil
+            ? { use(job) { NSWorkspace.shared.open($0) } } : nil
         let settings: (() -> Void)? = descriptor.canConfigure ? { perFileJobID = job.id } : nil
-        let versions: (() -> Void)? = descriptor.capsuleTitle != nil ? { versionsJobID = job.id } : nil
+        let versions: (() -> Void)? = descriptor.capsuleTitle != nil && descriptor.versionsOffReason == nil
+            ? { versionsJobID = job.id } : nil
         let remove: (() -> Void)? = descriptor.canRemove ? { model.remove(job) } : nil
         let hasResult = if case .done = job.state { true } else { false }
+        let delivered = model.deliveredURL(for: job)
+        let reveal: (() -> Void)? = descriptor.canOpen && delivered != nil
+            ? { use(job) { NSWorkspace.shared.activateFileViewerSelecting([$0]) } } : nil
         QueueRow(
             name: job.url.lastPathComponent,
             meta: descriptor.meta,
@@ -145,7 +485,7 @@ struct QueueRowsView: View {
             fileURL: job.url,
             emphasis: descriptor.emphasis,
             metaLineLimit: descriptor.metaLineLimit,
-            speech: Self.speech(for: descriptor, hasResult: hasResult, open: open,
+            speech: Self.speech(for: descriptor, hasResult: hasResult, open: open, reveal: reveal,
                                 settings: settings, versions: versions, remove: remove),
             onOpen: open,
             onGear: settings,
@@ -157,10 +497,16 @@ struct QueueRowsView: View {
                 ? Binding(get: { perFileJobID == job.id }, set: { if !$0 { perFileJobID = nil } }) : nil,
             gearPopoverContent: descriptor.canConfigure
                 ? { AnyView(PerFileSettingsPopover(model: model, jobID: job.id)) } : nil,
+            controls: descriptor.controls,
+            menu: Self.menu(for: descriptor, savedAs: delivered?.lastPathComponent, open: open,
+                            reveal: reveal, settings: settings, versions: versions, remove: remove),
+            actions: actions(for: descriptor),
+            isWide: isWide,
             onRemove: remove,
             versionsCapsuleTitle: descriptor.capsuleTitle,
             isVersionsCapsuleOpen: versionsJobID == job.id,
             onVersionsCapsule: versions,
+            versionsOffReason: descriptor.versionsOffReason,
             // Anchored to the capsule button itself (see `QueueRow`'s doc comment on this param) —
             // attaching this externally to the whole row, as before, opened it centred in the
             // window instead of tailed on the capsule.
@@ -169,86 +515,88 @@ struct QueueRowsView: View {
             versionsPopoverContent: descriptor.capsuleTitle != nil
                 ? { AnyView(VersionsPopoverContent(model: model, jobID: job.id)) } : nil
         ) {
-            AnyView(trailing(for: job, descriptor: descriptor)
+            AnyView(trailing(for: descriptor)
                 .id(descriptor.trailing.shape)
-                .transition(.swapping(reduceMotion: reduceMotion)))
+                // At once: the ×, the buttons and the name move into the old one's place.
+                .transition(.identity))
         }
         // A row that loses its capsule — a failed switch drops it to `.failed`, a re-run to
         // `.running` — takes its popover with it, so the binding above that clears this never
         // fires. Left set, the id would silently re-enter "choosing" the moment the row finished
         // and got its capsule back.
-        .onChange(of: descriptor.capsuleTitle == nil) { _, lostCapsule in
-            if lostCapsule, versionsJobID == job.id { versionsJobID = nil }
+        .onChange(of: descriptor.capsuleTitle == nil || model.isRunning) { _, isOff in
+            if isOff, versionsJobID == job.id { versionsJobID = nil }
         }
     }
 
-    /// `.active`'s live ETA reads as a plain figure (`.body13`); every other slot's size figure
-    /// is the row-name weight (matches the component's own preview gallery).
-    private func statusTextFont(_ kind: StatusIndicator.Kind) -> Theme.Typography {
-        if case .active = kind { return .body13 }
-        return .rowName
+    /// Without the rows whose file is being written again.
+    static func stillMissing(_ missing: [ToolJob.ID: URL], jobs: [ToolJob],
+                             switching: Set<ToolJob.ID>) -> [ToolJob.ID: URL] {
+        guard !missing.isEmpty else { return missing }
+        let running = Set(jobs.filter { if case .running = $0.state { true } else { false } }.map(\.id))
+        return missing.filter { !running.contains($0.key) && !switching.contains($0.key) }
     }
 
-    private func statusTextColor(_ kind: StatusIndicator.Kind) -> Color {
-        switch kind {
-        case .queued, .active, .unchanged: return Theme.Colors.textTertiary
-        case .finished, .warn: return Theme.Colors.text
+    /// Hands the row's file to `action`, or has the row say that the file is not there.
+    private func use(_ job: ToolJob, _ action: (URL) -> Void) {
+        let url = Self.urlToOpen(for: job, model: model)
+        if FileManager.default.fileExists(atPath: url.path) {
+            missing[job.id] = nil
+            action(url)
+        } else {
+            missing[job.id] = url
+            AccessibilityNotification.Announcement(
+                Self.goneMessage(hasResult: model.deliveredURL(for: job) != nil)).post()
         }
     }
 
-    /// Explicit `AnyView`, not an opaque `some View`: the five branches are genuinely
-    /// heterogeneous view types, and erasing here — once, at this one seam — is what lets
-    /// `QueueRow<Trailing>`'s generic parameter resolve cleanly instead of the whole call chain
-    /// (this method's callers, `QueueRow`'s own modifier chain) fighting over a single opaque type.
-    private func trailing(for job: ToolJob, descriptor: RowDescriptor) -> AnyView {
-        switch descriptor.trailing {
-        case .sizeColumn(let current, let target, let kind, let sameSize):
-            let column = QueueRowSizeColumn(current: current, target: target, sameSize: sameSize)
-            if let kind {
-                return AnyView(HStack(spacing: 9) {
-                    column
-                    StatusIndicator(kind: kind)
-                }
-                .accessibilityHidden(true))
-            } else {
-                return AnyView(column.accessibilityHidden(true))
+    /// A size, or the time left, beside the status mark. The time is a plain figure; a size has the
+    /// weight of the row's name.
+    private func status(_ text: String?, _ kind: StatusIndicator.Kind) -> some View {
+        let isTime = if case .active = kind { true } else { false }
+        let isStrong = kind == .finished || kind == .warn
+        return HStack(spacing: 9) {
+            if let text {
+                Text(text).themeFont(isTime ? .body13 : .rowName)
+                    .foregroundStyle(isStrong ? Theme.Colors.text : Theme.Colors.textTertiary)
+                    .lineLimit(1).fixedSize()
             }
-        case .status(let text, let kind):
-            return AnyView(HStack(spacing: 9) {
-                if let text {
-                    Text(text).themeFont(statusTextFont(kind)).foregroundStyle(statusTextColor(kind))
-                        .lineLimit(1).fixedSize()
-                }
-                StatusIndicator(kind: kind)
-            }
-            .accessibilityHidden(true))
-        case .problem(let primary, let link):
-            return AnyView(HStack(spacing: 10) {
-                if let primary {
-                    SecondaryButton(title: primary.title, action: primary.action)
-                }
-                if let link {
-                    LinkButton(title: link.title, action: link.action)
-                }
-            })
-        case .problemPair(let first, let second):
-            return AnyView(HStack(spacing: 10) {
-                if let first {
-                    LinkButton(title: first.title, action: first.action)
-                }
-                if let second {
-                    LinkButton(title: second.title, action: second.action)
-                }
-            })
-        case .skipped(let onUndo):
-            return AnyView(HStack(spacing: 10) {
-                Text("Skipped").themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
-                    .accessibilityHidden(true)
-                if let onUndo {
-                    LinkButton(title: onUndo.title, action: onUndo.action)
-                }
-            })
+            StatusIndicator(kind: kind)
         }
+    }
+
+    /// The figures and mark at the row's end. Hidden from VoiceOver: the row's value says them.
+    @ViewBuilder
+    private func trailing(for descriptor: RowDescriptor) -> some View {
+        Group {
+            switch descriptor.trailing {
+            case .sizeColumn(let current, let target, let kind, let sameSize):
+                HStack(spacing: 9) {
+                    QueueRowSizeColumn(current: current, target: target, sameSize: sameSize)
+                    if let kind { StatusIndicator(kind: kind) }
+                }
+            case .status(let text, let kind):
+                status(text, kind)
+            case .working(let fraction, let secondsLeft):
+                status(secondsLeft.map { "\(DurationText.short($0)) left" }, .active(fraction))
+            case .problem:
+                StatusIndicator(kind: .problem)
+            case .skipped, .question:
+                Color.clear.frame(width: 18, height: 18)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func actions(for descriptor: RowDescriptor) -> AnyView? {
+        let (button, link) = descriptor.actions
+        guard button != nil || link != nil else { return nil }
+        return AnyView(HStack(spacing: 14) {
+            if let button { SecondaryButton(title: button.title, action: button.action) }
+            if let link { LinkButton(title: link.title, action: link.action) }
+        }
+        .id(descriptor.trailing.shape)
+        .transition(.identity))
     }
 
     // MARK: pure, testable derivation
@@ -259,8 +607,10 @@ struct QueueRowsView: View {
         enum Trailing: Equatable {
             case sizeColumn(current: String, target: String, kind: StatusIndicator.Kind? = nil, sameSize: Bool = false)
             case status(text: String?, kind: StatusIndicator.Kind)
-            case problem(primary: RowAction?, link: RowAction?)
-            case problemPair(RowAction?, RowAction?)
+            case working(Double, secondsLeft: Int?)
+            /// `button` puts the problem right; `link` leaves the file out.
+            case problem(button: RowAction?, link: RowAction?)
+            case question(RowAction)
             case skipped(onUndo: RowAction?)
 
             /// Which controls the slot holds: a change of these replaces the slot, while a change
@@ -268,10 +618,19 @@ struct QueueRowsView: View {
             var shape: Int {
                 switch self {
                 case .sizeColumn(_, _, let kind, _): return kind == nil ? 0 : 1
-                case .status: return 2
+                case .status, .working: return 2
                 case .problem: return 3
-                case .problemPair: return 4
+                case .question: return 4
                 case .skipped: return 5
+                }
+            }
+
+            var actions: (button: RowAction?, link: RowAction?) {
+                switch self {
+                case .problem(let button, let link): return (button, link)
+                case .question(let choose): return (choose, nil)
+                case .skipped(let undo): return (nil, undo)
+                case .sizeColumn, .status, .working: return (nil, nil)
                 }
             }
 
@@ -281,12 +640,11 @@ struct QueueRowsView: View {
                     return a == e && b == f && d == h && i == j
                 case (.status(let a, let b), .status(let c, let d)):
                     return a == c && b == d
-                case (.problem(let a, let b), .problem(let c, let d)):
-                    return a?.title == c?.title && b?.title == d?.title
-                case (.problemPair(let a, let b), .problemPair(let c, let d)):
-                    return a?.title == c?.title && b?.title == d?.title
-                case (.skipped(let a), .skipped(let b)):
-                    return a?.title == b?.title
+                case (.working(let a, let b), .working(let c, let d)):
+                    return a == c && b == d
+                case (.problem, .problem), (.question, .question), (.skipped, .skipped):
+                    return lhs.actions.button?.title == rhs.actions.button?.title
+                        && lhs.actions.link?.title == rhs.actions.link?.title
                 default:
                     return false
                 }
@@ -301,45 +659,48 @@ struct QueueRowsView: View {
         }
 
         var meta: String
-        var metaLineLimit = 2
-        /// `.danger` for a `recompressErrors` note (R12); `.accent` (the `QueueRow` default) for
-        /// every other use — e.g. "Its own settings". Nil when the row has no accent text at all.
-        /// The colour is the register: `choosingVersion` reads it to tell a failure from a remark.
+        var metaLineLimit: Int? = 2
+        /// The colour is the register: `.accent` for a remark such as "Its own settings"; any other
+        /// is a note about what happened (red for a failure), which gets lines of its own and stays
+        /// while a version is being chosen. Nil when the row has no such text.
         var metaAccent: (text: String, colour: Color)? = nil
         var emphasis: QueueRow<AnyView>.Emphasis = .none
         var trailing: Trailing
+        /// Another try at the text of a finished file.
+        var retry: RowAction? = nil
         var canOpen = false
         var canConfigure = false
         var canRemove = false
+        var controls = QueueRow<AnyView>.Controls.waiting
         /// This row carries per-file settings — the gear goes accent and stops hiding until hover
         /// (spec §7, DESIGN.md §9 04c), so the queue shows which rows have left the batch without
         /// the user sweeping the pointer down the list.
         var isOverridden = false
         var capsuleTitle: String? = nil
+        /// Why the versions cannot be changed just now; nil when they can.
+        var versionsOffReason: String? = nil
+        /// Said in place of "Ready", for a row that has no status mark.
+        var spokenState = "Ready"
+
+        /// The row's own buttons, which stay on screen.
+        var actions: (button: RowAction?, link: RowAction?) {
+            (trailing.actions.button ?? retry, trailing.actions.link)
+        }
 
         static func == (lhs: RowDescriptor, rhs: RowDescriptor) -> Bool {
             lhs.meta == rhs.meta
                 && lhs.metaLineLimit == rhs.metaLineLimit
                 && lhs.metaAccent?.text == rhs.metaAccent?.text
                 && lhs.metaAccent?.colour == rhs.metaAccent?.colour
-                && emphasisEqual(lhs.emphasis, rhs.emphasis)
-                && lhs.trailing == rhs.trailing && lhs.canOpen == rhs.canOpen
+                && lhs.emphasis == rhs.emphasis
+                && lhs.trailing == rhs.trailing && lhs.retry?.title == rhs.retry?.title
+                && lhs.canOpen == rhs.canOpen
                 && lhs.canConfigure == rhs.canConfigure && lhs.canRemove == rhs.canRemove
+                && lhs.controls == rhs.controls
                 && lhs.isOverridden == rhs.isOverridden
                 && lhs.capsuleTitle == rhs.capsuleTitle
-        }
-
-        /// `QueueRow.Emphasis` (`QueueComponents.swift`) has no associated values but was
-        /// never declared `Equatable` there — this file cannot add the conformance (out of
-        /// scope), so a plain case-by-case comparison stands in for it.
-        private static func emphasisEqual(_ a: QueueRow<AnyView>.Emphasis, _ b: QueueRow<AnyView>.Emphasis) -> Bool {
-            switch (a, b) {
-            case (.none, .none), (.degraded, .degraded),
-                 (.problemDanger, .problemDanger), (.problemWarn, .problemWarn):
-                return true
-            default:
-                return false
-            }
+                && lhs.versionsOffReason == rhs.versionsOffReason
+                && lhs.spokenState == rhs.spokenState
         }
     }
 
@@ -353,12 +714,23 @@ struct QueueRowsView: View {
 
     /// Builds one row's descriptor. `model` methods only — never `job.state`'s `RowOutcome` for a
     /// size or a searchability word (the model's values are never stale; the job state's can be).
-    static func describe(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
+    /// A finished scan with a question asks it only when `onChoose` can answer it.
+    static func describe(job: ToolJob, model: QueueViewModel, state: QueueScreenState,
+                         onChoose: ((ToolJob.ID) -> Void)? = nil) -> RowDescriptor {
+        let standing = model.standing(of: job)
+        if standing == .skipped { return describeSkipped(job: job, model: model) }
+        if standing == .question, state != .working, let onChoose {
+            return RowDescriptor(
+                meta: "Compressed. This scan could look sharper or be smaller: which do you want?",
+                emphasis: .question,
+                trailing: .question(.init(title: "Choose…", action: { onChoose(job.id) })),
+                canOpen: true, canRemove: isRemovable(job, model: model), controls: .none)
+        }
         switch job.state {
         case .queued, .analysing:
             return describeQueued(job: job, model: model, state: state)
         case .running(let fraction):
-            return describeRunning(job: job, model: model, fraction: fraction)
+            return describeRunning(job: job, model: model, state: state, fraction: fraction)
         case .done:
             return describeDone(job: job, model: model, state: state)
         case .failed(let message):
@@ -369,9 +741,10 @@ struct QueueRowsView: View {
     /// Pressing a row only ever opens a result. Everything that changes the queue is a named
     /// action, offered when its control applies.
     static func speech(for descriptor: RowDescriptor, hasResult: Bool,
-                       open: (() -> Void)? = nil, settings: (() -> Void)? = nil,
+                       open: (() -> Void)? = nil, reveal: (() -> Void)? = nil,
+                       settings: (() -> Void)? = nil,
                        versions: (() -> Void)? = nil, remove: (() -> Void)? = nil) -> RowSpeech {
-        var speech = RowSpeech(value: spokenValue(descriptor.trailing))
+        var speech = RowSpeech(value: spokenValue(descriptor))
         func offer(_ title: String, _ run: (() -> Void)?) {
             if let run { speech.actions.append(RowSpeech.Action(title: title, run: run)) }
         }
@@ -379,41 +752,52 @@ struct QueueRowsView: View {
             if let action { offer(action.title, action.action) }
         }
         if hasResult { speech.open = open } else { offer("Open", open) }
+        offer("Show in Finder", reveal)
         offer("Settings", settings)
         offer("Versions", versions)
-        switch descriptor.trailing {
-        case .problem(let first, let second), .problemPair(let first, let second):
-            offer(first)
-            offer(second)
-        case .skipped(let undo):
-            offer(undo)
-        case .sizeColumn, .status:
-            break
-        }
+        offer(descriptor.actions.button)
+        offer(descriptor.actions.link)
         offer("Remove", remove)
         if let versions = descriptor.capsuleTitle { speech.value += ", \(versions)" }
         return speech
     }
 
-    private static func spokenValue(_ trailing: RowDescriptor.Trailing) -> String {
+    /// What a right-click, Space and the row's … button offer.
+    static func menu(for descriptor: RowDescriptor, savedAs: String? = nil,
+                     open: (() -> Void)? = nil, reveal: (() -> Void)? = nil,
+                     settings: (() -> Void)? = nil, versions: (() -> Void)? = nil,
+                     remove: (() -> Void)? = nil) -> [PopUpMenu.Item] {
+        func item(_ title: String, detail: String? = nil, _ run: (() -> Void)?) -> PopUpMenu.Item? {
+            run.map { .action(title: title, detail: detail, run: $0) }
+        }
+        let (button, link) = descriptor.actions
+        let sections: [[PopUpMenu.Item]] = [
+            [savedAs.map { .heading("Saved as \($0)") }].compactMap { $0 },
+            [item("Open", open), item("Show in Finder", reveal)].compactMap { $0 },
+            [button, link].compactMap { $0.map { .action(title: $0.title, run: $0.action) } },
+            [item("Settings…", settings), item("Versions…", versions)].compactMap { $0 },
+            [item("Remove from List", detail: "Files on your Mac stay where they are.", remove)].compactMap { $0 },
+        ].filter { !$0.isEmpty }
+        return Array(sections.joined(separator: [.divider]))
+    }
+
+    private static func spokenValue(_ descriptor: RowDescriptor) -> String {
         var parts: [String] = []
-        switch trailing {
+        switch descriptor.trailing {
         case .sizeColumn(let current, let target, let kind, let sameSize):
             parts += spokenSizes(current: current, target: target, sameSize: sameSize)
             // Only a row in a run is waiting; a kindless one has not been started.
-            parts.append(kind.map(StatusIndicator.spokenStatus) ?? "Ready")
+            parts.append(kind.map(StatusIndicator.spokenStatus) ?? descriptor.spokenState)
         case .status(let text, let kind):
-            if case .active = kind {
-                parts.append(StatusIndicator.spokenStatus(kind))
-                if let text, let seconds = Int(text.dropLast("s left".count)) {
-                    parts.append("\(QueueByteFormat.count(seconds, "second")) left")
-                }
-            } else {
-                if let text, !text.isEmpty { parts.append(spokenSize(text)) }
-                parts.append(StatusIndicator.spokenStatus(kind))
-            }
-        case .problem, .problemPair:
-            parts.append(StatusIndicator.spokenStatus(.warn))
+            if let text, !text.isEmpty { parts.append(spokenSize(text)) }
+            parts.append(StatusIndicator.spokenStatus(kind))
+        case .working(let fraction, let secondsLeft):
+            parts.append(StatusIndicator.spokenStatus(.active(fraction)))
+            if let secondsLeft { parts.append("\(DurationText.spoken(secondsLeft)) left") }
+        case .problem:
+            parts.append(StatusIndicator.spokenStatus(.problem))
+        case .question:
+            parts.append("Has a question")
         case .skipped:
             parts.append("Skipped")
         }
@@ -431,7 +815,7 @@ struct QueueRowsView: View {
     static func spokenSize(_ text: String) -> String {
         var spoken = text
         var prefix = ""
-        if let first = spoken.first, first == "\u{2248}" || first == "~" {
+        if spoken.first == "\u{2248}" {
             spoken.removeFirst()
             prefix = "about "
         }
@@ -446,18 +830,17 @@ struct QueueRowsView: View {
     /// The overlay a row wears while its OWN versions popover is open (DESIGN.md §9 07): the meta
     /// reads "Choosing a version" in place of whatever the row would otherwise say.
     ///
-    /// The danger accent survives it. That accent is the `recompressErrors` note, and the tap that
-    /// opened this popover is precisely what writes one — `useVersion`/`useOriginalReference` arm
-    /// their failures through `reportKeptVersion` — so blanking it renders a failure the user's own
-    /// press just caused as nothing at all until they dismiss the popover, which is the silent
-    /// failure R12 forbids. The informational register ("Its own settings") still yields: it
-    /// describes the row's settings, not the outcome of a press, and nothing is lost by deferring
-    /// it to the popover the user is already reading.
+    /// A note survives it. The tap that opened this popover is precisely what writes one —
+    /// `useVersion`/`useOriginalReference` arm their failures through `reportKeptVersion` — so
+    /// blanking it renders a failure the user's own press just caused as nothing at all until they
+    /// dismiss the popover, which is the silent failure R12 forbids. The informational register
+    /// ("Its own settings") still yields: it describes the row's settings, not the outcome of a
+    /// press, and nothing is lost by deferring it to the popover the user is already reading.
     static func choosingVersion(_ descriptor: RowDescriptor) -> RowDescriptor {
         var overlaid = descriptor
         overlaid.meta = "Choosing a version"
         overlaid.metaLineLimit = 2
-        if descriptor.metaAccent?.colour != Theme.Colors.danger { overlaid.metaAccent = nil }
+        if descriptor.metaAccent?.colour == Theme.Colors.accent { overlaid.metaAccent = nil }
         return overlaid
     }
 
@@ -472,6 +855,21 @@ struct QueueRowsView: View {
         return choosingVersion(descriptor)
     }
 
+    /// The row after its file was asked for and was not there.
+    static func gone(_ descriptor: RowDescriptor, hasResult: Bool) -> RowDescriptor {
+        var overlaid = descriptor
+        overlaid.meta = goneMessage(hasResult: hasResult)
+        overlaid.metaLineLimit = 2
+        overlaid.emphasis = .degraded
+        // Its size was the size of a file that is no longer there.
+        if hasResult { overlaid.trailing = .status(text: nil, kind: .warn) }
+        return overlaid
+    }
+
+    static func goneMessage(hasResult: Bool) -> String {
+        "\(hasResult ? "The new file" : "This file") has been moved or deleted since."
+    }
+
     // MARK: queued / analysing
 
     private static func describeQueued(job: ToolJob, model: QueueViewModel,
@@ -480,71 +878,73 @@ struct QueueRowsView: View {
         if let problem = inspection?.problem {
             return describeProblem(job: job, model: model, problem: problem, meta: inspection?.metaLine ?? "")
         }
-        let meta = inspection?.metaLine ?? "Queued"
+        let inputBytes = QueueByteFormat.size(of: job)
         if state == .working {
-            // Not yet started while siblings run (screen 05's "Next" queued row).
-            let current = job.estimate.map { QueueByteFormat.string($0.predictedBytes) }
-                ?? QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? ""
-            return RowDescriptor(meta: "Next", trailing: .status(text: current, kind: .queued), canOpen: true)
+            return RowDescriptor(meta: "Waiting its turn",
+                                 trailing: .status(text: inputBytes.map(QueueByteFormat.string), kind: .queued),
+                                 canOpen: true, controls: .none)
         }
         // Per-file override (spec §7, DESIGN.md §9 04c): an overridden row's meta gets the
         // accent "Its own settings" — the popover's own "Reset override" is what clears it.
         let isOverridden = model.differsFromBatch(job.id)
-        let metaAccent: (text: String, colour: Color)? = isOverridden
-            ? (text: "Its own settings", colour: Theme.Colors.accent) : nil
-        guard model.effectiveVerbs(for: job.id).compress else {
+        let current = inputBytes.map(QueueByteFormat.string) ?? "—"
+        let trailing: RowDescriptor.Trailing
+        if !model.effectiveVerbs(for: job.id).compress {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
-            let sizeText = QueueByteFormat.size(of: job).map(QueueByteFormat.string) ?? "—"
-            return RowDescriptor(meta: meta, metaAccent: metaAccent,
-                                  trailing: .sizeColumn(current: sizeText, target: sizeText, sameSize: true),
-                                  canOpen: true, canConfigure: true, canRemove: true,
-                                  isOverridden: isOverridden)
+            trailing = .sizeColumn(current: current, target: current, sameSize: true)
+        } else if let estimate = job.estimate, inputBytes != nil {
+            trailing = .sizeColumn(current: current,
+                                   target: "\u{2248}\(QueueByteFormat.string(estimate.predictedBytes))")
+        } else {
+            trailing = .sizeColumn(current: current, target: "—")
         }
-        let inputBytes = QueueByteFormat.size(of: job)
-        guard let estimate = job.estimate, let inputBytes else {
-            let current = inputBytes.map(QueueByteFormat.string) ?? "—"
-            return RowDescriptor(meta: meta, metaAccent: metaAccent,
-                                  trailing: .sizeColumn(current: current, target: "—"),
-                                  canOpen: true, canConfigure: true, canRemove: true,
-                                  isOverridden: isOverridden)
+        var descriptor = RowDescriptor(
+            meta: inspection?.metaLine ?? "Queued",
+            metaAccent: isOverridden ? (text: "Its own settings", colour: Theme.Colors.accent) : nil,
+            trailing: trailing, canOpen: true, canConfigure: true, canRemove: true, isOverridden: isOverridden)
+        if model.standing(of: job) == .notStarted {
+            descriptor.meta = "Not started"
+            descriptor.spokenState = "Not started"
         }
-        let marker = estimate.isFallback ? "~" : "\u{2248}"
-        return RowDescriptor(
-            meta: meta, metaAccent: metaAccent,
-            trailing: .sizeColumn(current: QueueByteFormat.string(inputBytes),
-                                  target: "\(marker)\(QueueByteFormat.string(estimate.predictedBytes))"),
-            canOpen: true, canConfigure: true, canRemove: true, isOverridden: isOverridden
-        )
+        return descriptor
     }
 
-    /// Locked/moved/unreadable rows (spec §6.6/§7). Password unlock is deferred (D3, non-goal §3):
-    /// the locked row gets Skip/Remove only, never an "Enter password…" affordance. "Unreadable"
-    /// gets the same Skip/Remove treatment as locked (recorded divergence) — it names a file
-    /// that IS present but is not a usable PDF, which "Find it…" (a re-pick for a file that has
-    /// MOVED) does not describe; "Moved or renamed" is the one case with an in-app fix, so it
-    /// alone gets `.problemWarn` + "Find it…".
+    /// Locked/moved/unreadable rows (spec §6.6/§7). Password unlock is deferred (D3, non-goal §3),
+    /// and an unreadable file has no way out here either, so both only offer Skip. "Moved or
+    /// renamed" is the one condition the app can put right.
     private static func describeProblem(job: ToolJob, model: QueueViewModel,
                                         problem: RowProblem, meta: String) -> RowDescriptor {
-        let skip = idleAction("Skip", model: model) { model.setSkipped(true, for: job.id) }
-        let remove = idleAction("Remove", model: model) { model.remove(job) }
-        if model.skippedRows.contains(job.id) {
-            let undo = idleAction("Undo", model: model) { model.setSkipped(false, for: job.id) }
-            return RowDescriptor(meta: meta, emphasis: .degraded, trailing: .skipped(onUndo: undo))
-        }
-        switch problem {
-        case .missing:
-            let findIt = idleAction("Find it…", model: model) { rebindViaOpenPanel(job, model: model) }
-            return RowDescriptor(meta: meta, emphasis: .problemWarn, trailing: .problem(primary: findIt, link: remove))
-        case .locked, .unreadable:
-            return RowDescriptor(meta: meta, emphasis: .problemDanger, trailing: .problemPair(skip, remove))
-        case .compressFailed:
-            // Unreachable from add-time inspection — never produced here.
-            return RowDescriptor(meta: meta, emphasis: .problemDanger, trailing: .problemPair(skip, remove))
-        }
+        let locate = problem != .missing ? nil
+            : idleAction("Locate…", model: model) { locateViaOpenPanel(job, model: model) }
+        return RowDescriptor(meta: meta, emphasis: .problemDanger,
+                             trailing: .problem(button: locate, link: skip(job, model: model)),
+                             canRemove: isRemovable(job, model: model), controls: .none)
     }
 
-    /// Skip/Remove/Undo/"Find it…" all refuse mid-run (`setSkipped`/`remove`/`rebind`'s own
+    private static func describeSkipped(job: ToolJob, model: QueueViewModel) -> RowDescriptor {
+        var descriptor = RowDescriptor(
+            meta: "Skipped. The original hasn't been changed.",
+            trailing: .skipped(onUndo: idleAction("Undo", model: model) { model.setSkipped(false, for: job.id) }),
+            canRemove: isRemovable(job, model: model), controls: .none)
+        // Only this message says where the person's file is.
+        if case .failed(let message) = job.state, model.switchFailures[job.id] != nil {
+            descriptor.meta = message
+            descriptor.metaLineLimit = nil
+        }
+        return descriptor
+    }
+
+    private static func skip(_ job: ToolJob, model: QueueViewModel) -> RowDescriptor.RowAction? {
+        idleAction("Skip", model: model) { model.setSkipped(true, for: job.id) }
+    }
+
+    /// Any row may go, unless something is at work on its files.
+    private static func isRemovable(_ job: ToolJob, model: QueueViewModel) -> Bool {
+        !model.isRunning && !model.switchesInFlight.contains(job.id)
+    }
+
+    /// Everything that changes the queue refuses mid-run (`setSkipped`/`remove`/`rebind`'s own
     /// `!isRunning` guards): the affordance is absent for the run's duration and reappears once
     /// it ends, rather than sitting on screen as a silently-refused no-op button (DESIGN.md §11,
     /// DECISIONS 2026-08-01 "Problem-row affordances hidden mid-run").
@@ -553,167 +953,151 @@ struct QueueRowsView: View {
         model.isRunning ? nil : RowDescriptor.RowAction(title: title, action: action)
     }
 
-    /// "Find it…": an NSOpenPanel restricted to PDFs, rebinding the row to whatever the user
-    /// picks (spec §7 — refused mid-run inside `rebind` itself).
-    private static func rebindViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
+    /// "Locate…": an NSOpenPanel restricted to PDFs, pointing the row at whatever the user picks.
+    private static func locateViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
-        QueueByteFormat.forgetSize(of: job.id)
-        model.rebind(job.id, to: url)
+        model.locate(job.id, at: url)
     }
 
     // MARK: running
 
-    private static func describeRunning(job: ToolJob, model: QueueViewModel, fraction: Double) -> RowDescriptor {
-        let leg = model.legLabel(for: job.id) ?? "Working…"
-        let etaText = model.rowETASeconds(for: job.id).map { "\($0)s left" }
-        return RowDescriptor(meta: leg, metaAccent: nil, emphasis: .active,
-                             trailing: .status(text: etaText, kind: .active(fraction)))
+    private static func describeRunning(job: ToolJob, model: QueueViewModel, state: QueueScreenState,
+                                        fraction: Double) -> RowDescriptor {
+        // Outside a run, the only work on a row is making the version it was asked to switch to.
+        let isSwitching = state != .working && model.switchesInFlight.contains(job.id)
+        return RowDescriptor(meta: isSwitching ? "Switching version…" : model.legLabel(for: job.id) ?? "Working…",
+                             emphasis: .active,
+                             trailing: .working(fraction, secondsLeft: model.rowETASeconds(for: job.id)),
+                             controls: .none)
     }
 
     // MARK: done
 
-    /// `recompressErrors` (`QueueViewModel`) rides beside a `.done` row's own meta rather than
-    /// replacing it (R12: an explicit button press — recompress, change-quality re-run, or a
-    /// versions-popover switch — never fails silently, and the row's result stays displayed and
-    /// openable throughout). `metaAccent` is otherwise unused for a `.done` row, so this is the one
-    /// site that needs to know about the dictionary at all.
+    /// The model's note rides beside a finished row's own line rather than replacing it: the row's
+    /// result stays on screen and openable, and a button press never fails silently.
     private static func describeDone(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
-        var descriptor = describeDoneCore(job: job, model: model, state: state)
-        if let message = model.recompressErrors[job.id] {
-            descriptor.metaAccent = (text: message, colour: Theme.Colors.danger)
-        }
-        return descriptor
-    }
-
-    private static func describeDoneCore(job: ToolJob, model: QueueViewModel, state: QueueScreenState) -> RowDescriptor {
         guard case .done(let outcome) = job.state else { fatalError("describeDone requires a .done job") }
         let row = model.versions(for: job)
-        // Binding carry #1's other edge: a change-quality re-run (`commit()`) never touches
-        // `job.state`, so `outcome` can be arbitrarily stale once the STORE has moved on — a row
-        // whose first pass cancelled before reading stays `outcome.isDegraded == true` forever,
-        // even after a later re-run's OCR leg lands a confirmed-searchable shipped file. A noGain
-        // (or verb-off) row gets a store entry too (`ingestCompletedJobs`'s `.noGain`/`nil` arms)
-        // — only a `.skipped` compress leg never arms one, per that arm's own note — so this guard
-        // does NOT hold because degraded rows lack an entry; it holds because none of the degraded
-        // noGain outcomes ever set `searchableByCard[.shipped]` true. Wherever the store DOES hold
-        // a confirmed-searchable shipped card, that fact is fresher than any `.cancelled`/
-        // `.tooFaint`/`.failed` OCR reading baked into `outcome`, so it wins.
-        if outcome.isDegraded && row?.searchableByCard[.shipped] != true {
-            return describeDegraded(job: job, model: model, outcome: outcome)
+        let hasNewFile = model.deliveredURL(for: job) != nil
+        let sizes = model.displayedSizes(for: job) ?? (before: outcome.originalBytes, after: outcome.finalBytes)
+        let words = doneWords(job: job, model: model, outcome: outcome, hasNewFile: hasNewFile,
+                              sizes: sizes, isWorking: state == .working)
+        let joined = model.recompressErrors[job.id]
+        // Where a new file went is not a failure: it stays on the neutral line, apart from one.
+        let moved = model.movedNotes[job.id].flatMap { moved in
+            joined.flatMap { $0 != moved && $0.hasPrefix(moved) ? moved : nil }
         }
-        guard let sizes = model.displayedSizes(for: job) else {
-            // No shipped version: a compress-only no-gain row (truly nothing changed), or the
-            // noGain+OCR-added sibling (`row` recorded, `shipped` nil — spec §6.5's grey sizes).
-            let isSearchable = row?.searchableByCard[.shipped] == true
-            let meta = isSearchable ? "Already optimised · made searchable" : "Already optimised"
-            // DESIGN.md §9 06 / spec §6.5: a no-op (or OCR-only) finished row shows a grey SIZE
-            // PAIR keyed on its actual bytes, no savings claim — the same arrowless same-size
-            // treatment the change-quality sheet's nothing-to-change rows use
-            // (`QueueRowSizeColumn.sameSize`), not a single figure.
-            let sizeText = row.map { QueueByteFormat.string($0.originalBytes) } ?? "—"
-            return RowDescriptor(meta: meta, emphasis: .none,
-                                 trailing: .sizeColumn(current: sizeText, target: sizeText,
-                                                        kind: .unchanged, sameSize: true),
-                                 canOpen: true, capsuleTitle: capsuleTitle(row))
-        }
-        let isSearchable = row?.searchableByCard[.shipped] == true
-        let meta: String
-        var metaLineLimit = 2
-        if sizes.after > sizes.before {
-            // Spec §6.3's specified divergence: the design has no "grew" state.
-            meta = "Searchable now · grew slightly"
+        let note = moved.map { joined?.dropFirst($0.count).trimmingCharacters(in: .whitespaces) ?? "" } ?? joined
+        let isNote = words.isNote || note != nil
+        let kind: StatusIndicator.Kind = isNote ? .warn : hasNewFile ? .finished : .unchanged
+
+        let before = QueueByteFormat.string(sizes.before), after = QueueByteFormat.string(sizes.after)
+        let trailing: RowDescriptor.Trailing
+        if !hasNewFile {
+            trailing = .status(text: before, kind: kind)
+        } else if before != after, isNote || smaller(sizes) != nil {
+            trailing = .sizeColumn(current: before, target: after, kind: kind)
         } else {
-            let percent = ScanConsentSheet.percentText(bytes: sizes.after, originalBytes: sizes.before)
-            if isSearchable {
-                // The STORE's shipped variant, never `outcome.shippedVariant`:
-                // a change-quality re-run overwrites the store's card but leaves `outcome` as the
-                // FIRST run left it, so a Balanced-MRC row re-run at Maximum quality (a plain gs
-                // file) would otherwise still read "Rebuilt".
-                let verb = row?.shipped?.variant == .mrc ? "Rebuilt" : "Compressed"
-                meta = "\(verb) and searchable · \(percent)"
-            } else if state == .working, let duration = model.rowDuration(for: job.id) {
-                // The honest-progress rule (spec §6.8) floors here too: a sub-second row rounds
-                // to zero, and "finished in 0 seconds" reads as a broken timer rather than a fast one.
-                let seconds = Int(duration.rounded())
-                let durationText = seconds < 1 ? "under a second" : QueueByteFormat.count(seconds, "second")
-                meta = "\(percent) · finished in \(durationText)"
-            } else {
-                // The STORE's shipped file first: it is the authoritative
-                // delivered path, ahead of the reservation ledger or the queue's own `resultURL`.
-                let name = row?.shipped?.url.lastPathComponent
-                    ?? model.reservedDelivery(for: job.id)?.lastPathComponent
-                    ?? job.resultURL?.lastPathComponent ?? job.url.lastPathComponent
-                meta = "\(percent) · saved as \(name)"
-                metaLineLimit = 1
-            }
+            trailing = .status(text: after, kind: kind)
         }
+        let retry = !model.canRetryRead(job.id) ? nil
+            : RowDescriptor.RowAction(title: "Try Again", action: { model.retryRead(job.id) })
         return RowDescriptor(
-            meta: meta, metaLineLimit: metaLineLimit, emphasis: .none,
-            trailing: .sizeColumn(current: QueueByteFormat.string(sizes.before),
-                                  target: QueueByteFormat.string(sizes.after),
-                                  kind: .finished),
-            canOpen: true, capsuleTitle: capsuleTitle(row)
-        )
+            meta: moved.map { "\(words.meta)\n\($0)" } ?? words.meta, metaLineLimit: moved == nil ? 3 : nil,
+            metaAccent: note.map {
+                (text: $0, colour: model.noteIsFailure(job.id) ? Theme.Colors.danger : Theme.Colors.textSecondary)
+            },
+            emphasis: isNote ? .degraded : .none, trailing: trailing, retry: retry, canOpen: true,
+            canRemove: isRemovable(job, model: model), controls: state == .working ? .none : .settled,
+            capsuleTitle: capsuleTitle(row),
+            versionsOffReason: model.isRunning ? "You can change the version when this run has finished."
+                : model.switchesInFlight.contains(job.id) ? "This file is switching version." : nil)
     }
 
-    /// Rescued/tooFaint/cancelled-between-legs/read-failure-after-delivery rows (spec §6.5/§7):
-    /// delivered, but with an honest caveat — `.degraded` emphasis (no tint), `StatusIndicator
-    /// .warn`. Copy per the plan's recorded divergences where one is pinned; composed, with an
-    /// owner note, where none exists.
-    private static func describeDegraded(job: ToolJob, model: QueueViewModel, outcome: RowOutcome) -> RowDescriptor {
-        let sizes = model.displayedSizes(for: job)
-        let meta: String
-        if case .skipped = outcome.compress {
-            // The compress-failure OCR rescue.
-            switch outcome.ocr {
-            case .added: meta = "Couldn't be compressed — made searchable instead"
-            default: meta = "Couldn't be compressed"   // .alreadySearchable/.tooFaint: rescue leg shipped nothing
-            }
-        } else if case .noGain = outcome.compress {
-            // No compression needed, but OCR leg produced a degraded outcome (spec §6.5, DESIGN.md §11).
-            // The spec pins "Already optimised · too faint to read" for `.tooFaint`, the only OCR
-            // outcome a noGain row's `.done` state can actually carry: `.added`/`.alreadySearchable`
-            // aren't degraded at all (`RowOutcome.isDegraded`), and `.cancelled`/`.failed` can't reach
-            // a noGain row here either — its OCR leg always runs with `delivers: true` (a noGain
-            // compress leg never sets `state.delivered`), so a cancellation or read failure aborts the
-            // whole job to `.failed` (`ocrLeg`'s `guard delivers else { return nil }`) before a `.done`
-            // outcome can exist. `default` is defensive only, never a live state.
-            switch outcome.ocr {
-            case .tooFaint:
-                meta = "Already optimised · too faint to read"
-            default:
-                meta = "Already optimised"
-            }
-        } else if outcome.ocr == .cancelled {
-            meta = "Compressed · not searchable — cancelled before reading"
-        } else if outcome.ocr == .tooFaint {
-            // Distinguish: compress-carrying rows say "compressed", OCR-only rows (compress nil)
-            // are honest about having never been compressed (spec §6.5).
-            if outcome.compress != nil {
-                meta = "Too faint to read — compressed, but not searchable"
-            } else {
-                meta = "Too faint to read — not searchable"
-            }
-        } else if case .failed(let reason) = outcome.ocr {
-            // No handoff/spec string for a read that fails AFTER a successful compress delivery
-            // (recorded divergence): names the compress fact plus the OCR failure reason.
-            meta = "Compressed, but not searchable — \(reason)"
-        } else {
-            meta = "Compressed, but not searchable"
+    /// What became of a finished file, and whether that is a note rather than a plain success.
+    private static func doneWords(job: ToolJob, model: QueueViewModel, outcome: RowOutcome, hasNewFile: Bool,
+                                  sizes: (before: Int, after: Int),
+                                  isWorking: Bool) -> (meta: String, isNote: Bool) {
+        let row = model.versions(for: job)
+        // The STORE before `outcome`: a change-quality re-run or a switch never touches
+        // `job.state`, so the outcome keeps saying what the first run did. The store says whether
+        // the file the person has now can be searched; nil when nothing was read here.
+        let searchable = row?.searchableByCard[.shipped]
+        if outcome.isDegraded, searchable != true {
+            let start = if case .start(let title) = model.settled.nextStep { title } else { "Start" }
+            return (degradedWords(outcome, hasNewFile: hasNewFile,
+                                  canStillBeRead: model.standing(of: job) == .notRead,
+                                  readQueued: model.queuedReads.contains(job.id), start: start), true)
         }
-        // `displayedSizes` is nil for the whole rescue family (compress `.skipped` never gets a
-        // `VersionStore` row) — never stale to read `outcome.finalBytes` directly
-        // there, because a row with no store entry can never re-arm and so never disagrees with
-        // this figure later (the one documented exception to the model-vs-outcome staleness rule above).
-        let sizeText = sizes.map { QueueByteFormat.string($0.after) } ?? QueueByteFormat.string(outcome.finalBytes)
-        return RowDescriptor(meta: meta, emphasis: .degraded,
-                             trailing: .status(text: sizeText, kind: .warn),
-                             canOpen: true, capsuleTitle: capsuleTitle(model.versions(for: job)))
+        guard hasNewFile else {
+            let isReadable = outcome.compress == nil && outcome.ocr == .alreadySearchable
+            return (isReadable ? "Already searchable" : "Already as small as it can be", false)
+        }
+        guard let shipped = row?.shipped else {
+            // Only text was added, so there is no saving to speak of.
+            if outcome.compress == nil { return ("Made searchable", false) }
+            return ("Now searchable, but couldn't be made smaller", true)
+        }
+        // Text was wanted and the version in use has none.
+        let lacksText = searchable == false
+        let but = lacksText ? ", but not searchable" : ""
+        if shipped.variant == .original { return ("Original version\(but)", lacksText) }
+        if sizes.after > sizes.before {
+            return (searchable == true ? "Now searchable, but couldn't be made smaller"
+                : "Couldn't be made smaller\(lacksText ? " or searchable" : "")", true)
+        }
+        let verb = shipped.variant == .mrc ? "Rebuilt" : "Compressed"
+        if isWorking, !lacksText, let duration = model.rowDuration(for: job.id) {
+            // The honest-progress rule (spec §6.8) floors here too: "finished in 0 seconds" reads
+            // as a broken timer rather than a fast one.
+            let seconds = Int(duration.rounded())
+            let time = seconds < 1 ? "under a second" : DurationText.spoken(seconds)
+            return ("\(smaller(sizes) ?? verb) · finished in \(time)", false)
+        }
+        let did = verb + (searchable == true ? " and searchable" : but)
+        return ([did, smaller(sizes)].compactMap { $0 }.joined(separator: " · "), lacksText)
     }
 
-    /// The versions capsule renders only when a parked version exists (component doc comment).
+    /// "78% smaller", or nil when the saving is not worth a figure.
+    private static func smaller(_ sizes: (before: Int, after: Int)) -> String? {
+        guard SettledList.saving(before: sizes.before, after: sizes.after) != nil else { return nil }
+        let percent = Int(((1 - Double(sizes.after) / Double(sizes.before)) * 100).rounded())
+        return percent < 1 ? nil : "\(min(percent, 99))% smaller"
+    }
+
+    /// Finished rows where one of the two legs did not do its part (spec §6.5/§7).
+    private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool,
+                                      readQueued: Bool, start: String) -> String {
+        if case .skipped = outcome.compress {
+            switch outcome.ocr {
+            case .added: return "Now searchable, but couldn't be made smaller"
+            case .alreadySearchable: return "Already searchable, but couldn't be made smaller"
+            case .tooFaint: return "Couldn't be made smaller, and too faint to read"
+            default: return "Couldn't be made smaller"
+            }
+        }
+        switch outcome.ocr {
+        case .cancelled where readQueued:
+            // Asked for, so nothing stopped it, even when it can no longer be read.
+            return canStillBeRead ? "Will be read when you press \(start)" : "Not searchable"
+        case .cancelled:
+            return "Not searchable\(canStillBeRead ? " yet" : ""): stopped before reading"
+        case .tooFaint where hasNewFile:
+            return "Too faint to read, so it can't be searched"
+        case .tooFaint:
+            return outcome.compress == nil ? "Too faint to read, so no new file was made"
+                : "Already as small as it can be, but too faint to read"
+        case .failed(let reason):
+            return "Text couldn't be read. \(reason)"
+        default:
+            return "Not searchable"
+        }
+    }
+
+    /// The versions capsule renders only when there is another version to choose.
     private static func capsuleTitle(_ row: RowVersions?) -> String? {
-        guard let row, row.runnerUp != nil || row.previous != nil else { return nil }
+        guard let row, row.count > 1,
+              row.runnerUp != nil || row.previous != nil || row.leftAnEditedFile else { return nil }
         return row.capsuleTitle
     }
 
@@ -723,23 +1107,22 @@ struct QueueRowsView: View {
     /// encrypted/corrupt. `OpenGuard`'s run-time inspection is the "second net" (spec §6.6): a
     /// file that moved, locked, or became unreadable between add and run raises the exact same
     /// condition inspection would have caught, so it renders through `describeProblem` — same
-    /// copy, same tint, same affordances (including "Find it…" on a moved row) as the add-time
+    /// copy, same tint, same affordances (including "Locate…" on a moved row) as the add-time
     /// path, never the raw engine string. A genuine run-time-only failure (Ghostscript,
-    /// validation) has no add-time equivalent: the Global Constraints pin Skip/Remove for exactly
-    /// that family ("Couldn't be compressed" + Skip/Remove), and its message stays as-is.
+    /// validation, the save folder) keeps its own message, and trying again can help.
     private static func describeFailed(job: ToolJob, model: QueueViewModel, message: String) -> RowDescriptor {
         if let problem = RowProblem.fromRunTimeFailure(message) {
             // `fromRunTimeFailure` only ever produces .locked/.missing/.unreadable, so
             // `problemCopy` is never nil here — `message` is a defensive fallback only, never live.
             return describeProblem(job: job, model: model, problem: problem, meta: problem.problemCopy ?? message)
         }
-        if model.skippedRows.contains(job.id) {
-            let undo = idleAction("Undo", model: model) { model.setSkipped(false, for: job.id) }
-            return RowDescriptor(meta: message, emphasis: .degraded, trailing: .skipped(onUndo: undo))
-        }
-        let skip = idleAction("Skip", model: model) { model.setSkipped(true, for: job.id) }
-        let remove = idleAction("Remove", model: model) { model.remove(job) }
-        return RowDescriptor(meta: message, emphasis: .problemDanger, trailing: .problemPair(skip, remove))
+        // A switch that lost its file: the message says where the file is, so it is never cut, and
+        // starting again would discard what it points to.
+        let isLost = model.switchFailures[job.id] != nil
+        let retry = isLost ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
+        return RowDescriptor(meta: message, metaLineLimit: isLost ? nil : 3, emphasis: .problemDanger,
+                             trailing: .problem(button: retry, link: skip(job, model: model)),
+                             canRemove: isRemovable(job, model: model), controls: .none)
     }
 }
 

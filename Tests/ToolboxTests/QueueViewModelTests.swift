@@ -91,7 +91,7 @@ import XCTest
 //                                               own additions live in `QueuePassTests`
 //   testUseVersionIsIgnoredWhileARunIsInFlight .. adapt (body unchanged)
 //   testCompressIsRefusedWhileASwitchIsInFlight . adapt — F4 `canCompress` → `canStart`
-//   testClearFinishedRefusedWhileASwitchIsInFlight ... adapt (body unchanged)
+//   testClearRefusedWhileASwitchIsInFlight ... adapt (body unchanged)
 //   testSwitchFailingAfterRerunLeavesStateCanonical ... adapt (body unchanged)
 //   testRerunSwitchClearsAStaleRecompressErrorOnSuccess ... adapt (body unchanged)
 //   testLaterBatchDoesNotRewriteAFinishedRowsPreset ... adapt (body unchanged) — spec §5 keeps
@@ -777,10 +777,10 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { !model.isRunning }
     }
 
-    /// A mid-switch row still shows/queues as `.done` (ec61602), so `clearFinished()` must refuse
+    /// A mid-switch row still shows/queues as `.done` (ec61602), so `clearList()` must refuse
     /// outright while a switch is in flight — otherwise it would discard the parked file the swap
     /// is mid-copy into.
-    func testClearFinishedRefusedWhileASwitchIsInFlight() async throws {
+    func testClearRefusedWhileASwitchIsInFlight() async throws {
         let env = try HeavyEnv()
         let model = env.model
         try await env.runToDone()
@@ -798,7 +798,7 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
         XCTAssertTrue(model.switchesInFlight.contains(job.id))
 
-        model.clearFinished()
+        model.clearList()
         XCTAssertEqual(model.jobs.count, 1, "the row survives while its switch is in flight")
         XCTAssertNotNil(model.versions(for: job)?.runnerUp,
                          "the parked slot the re-run is regenerating must survive")
@@ -809,8 +809,8 @@ final class QueueViewModelTests: XCTestCase {
         _ = await switching
         try await waitUntil(timeout: 5) { !model.switchesInFlight.contains(job.id) }
 
-        // Now that the switch has landed, clearFinished() must work again.
-        model.clearFinished()
+        // Now that the switch has landed, clearList() must work again.
+        model.clearList()
         XCTAssertTrue(model.jobs.isEmpty)
     }
 
@@ -851,7 +851,7 @@ final class QueueViewModelTests: XCTestCase {
         // The failed switch is an explicit button press that must not fail silently (R12) — the
         // row keeps a note explaining it, exactly like the instant-swap path's own failure message.
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(model.preset.title) version. Try again.")
+                       "Switch failed — kept your Rebuilt version. Try again.")
     }
 
     /// A re-run switch that DOES land must clear any stale failure note left by a previous
@@ -1001,10 +1001,10 @@ final class QueueViewModelTests: XCTestCase {
         let runnerUpURL = try XCTUnwrap(env.doneHeavyJob(model)?.alternateURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: runnerUpURL.path))
 
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertFalse(FileManager.default.fileExists(atPath: runnerUpURL.path),
-                       "clearFinished must discard runner-ups")
+                       "clearing must discard runner-ups")
     }
 
     /// Cancelling the batch reclaims a second version written by a job that then delivered nothing.
@@ -1653,7 +1653,7 @@ final class QueueViewModelTests: XCTestCase {
         // for the run's duration, R9) — the load-bearing check here is `recompressErrors` itself,
         // not the derived arming state.
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "the failed switch's note must survive the SAME press's compress() call")
 
@@ -1662,7 +1662,7 @@ final class QueueViewModelTests: XCTestCase {
         try Fixtures.denyingNewEntries(false, at: outputFolder)
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "and survive to the run's end too")
     }
@@ -2378,7 +2378,7 @@ final class QueueViewModelTests: XCTestCase {
         let previous = try XCTUnwrap(model.versions(for: try XCTUnwrap(model.jobs.first))?.previous?.url)
         XCTAssertTrue(FileManager.default.fileExists(atPath: previous.path))
 
-        model.clearFinished()
+        model.clearList()
         try await waitUntil(timeout: 5) { model.jobs.isEmpty }
         XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path),
                        "the parked previous version must go with the row")
@@ -2654,7 +2654,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.shipped?.bytes, 700, "nothing moved: the row still ships the Smallest result")
         XCTAssertEqual(try fileSize(deliveredURL), 700)
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(CompressPreset.smallestSize.title) version. "
+                       "Switch failed — kept your Photographs version. "
                        + "Try again.",
                        "an honest transient failure, never a claim that the version is gone")
 
@@ -2669,6 +2669,30 @@ final class QueueViewModelTests: XCTestCase {
                        "the retry must swap for real")
         XCTAssertEqual(try fileSize(deliveredURL), HeavyEnv.heavyBytes)
         XCTAssertNil(model.recompressErrors[job.id], "a successful retry clears the failure note")
+    }
+
+    func testAFailedSwitchBetweenVersionsOfOneNameSaysWhichSizeWasKept() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        env.stub.script = { call, _ in
+            .init(outcome: .compressed(before: 9_000, after: call == 1 ? 3_000 : 2_000),
+                  shippedBytes: call == 1 ? 3_000 : 2_000, runnerUpBytes: nil)
+        }
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        let job = try XCTUnwrap(model.jobs.first)
+        let folder = try XCTUnwrap(model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+
+        await model.useVersion(.previous, for: job)
+
+        let kept = VersionsPopoverContent.cardTitle(bytes: 2_000, variant: .plain)
+        XCTAssertEqual(model.recompressErrors[job.id], "Switch failed — kept your \(kept) version. Try again.")
     }
 
     func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
@@ -2718,7 +2742,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.versions(for: job)?.runnerUp?.url, runnerUpURL,
                        "the record must survive too, or the version is unreachable and then swept")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed — kept your \(CompressPreset.balanced.title) version. Try again.",
+                       "Switch failed — kept your Rebuilt version. Try again.",
                        "an honest transient failure, never a claim that the version is gone")
     }
 

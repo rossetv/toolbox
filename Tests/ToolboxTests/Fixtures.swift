@@ -546,14 +546,14 @@ enum Fixtures {
 
     /// One document, first page text-class, second page photo-class — the mixed-eligibility
     /// e2e fixture (spec §2 "4 of 12 documents are mixed").
-    static func mixedColourScanPDF() throws -> URL {
+    static func mixedColourScanPDF(words: Bool = false) throws -> URL {
         let url = try uniqueURL("mixed-colour-scan.pdf")
         var media = letter
         guard let ctx = CGContext(url as CFURL, mediaBox: &media, nil) else {
             throw FixtureError.contextCreation
         }
         var rng = RNG()
-        let textImage = try colourTextScanBitmap(width: 1700, height: 2200, rng: &rng)
+        let textImage = try colourTextScanBitmap(width: 1700, height: 2200, words: words, rng: &rng)
         ctx.beginPDFPage(nil)
         ctx.draw(textImage, in: CGRect(x: 18, y: 18, width: 576, height: 756))
         ctx.endPDFPage()
@@ -569,8 +569,9 @@ enum Fixtures {
     /// dark blue-black bars standing in for text (chromatic enough to fail the near-bilevel gate
     /// — real ink is near-grey, this is deliberately blue-black), 2% grain. `paleStripes` adds
     /// the guilloche stand-in: dense pale-blue vertical stripes in the moderate-chroma band.
+    /// `words` writes real sentences in place of the bars, for a test that has to read the page.
     private static func colourTextScanBitmap(width: Int, height: Int, paleStripes: Bool = false,
-                                             rng: inout RNG) throws -> CGImage {
+                                             words: Bool = false, rng: inout RNG) throws -> CGImage {
         let cs = CGColorSpaceCreateDeviceRGB()
         guard let bmp = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: cs,
@@ -592,6 +593,14 @@ enum Fixtures {
         }
         bmp.setFillColor(CGColor(red: 0.05, green: 0.08, blue: 0.35, alpha: 1))
         var y = Double(height) - 200
+        if words {
+            let font = CTFontCreateWithName("Helvetica" as CFString, 48, nil)
+            while y > 100 {
+                drawText("The quiet river runs past the old stone bridge.", in: bmp,
+                         at: CGPoint(x: 120, y: y), font: font, color: .blueBlack)
+                y -= 84
+            }
+        }
         while y > 100 {
             var x = 120.0
             while x < Double(width) - 60 {
@@ -992,13 +1001,16 @@ enum Fixtures {
 
     // MARK: drawing helpers
 
-    private enum InkColour { case black, white }
+    private enum InkColour { case black, white, blueBlack }
 
     private static func drawText(_ string: String, in ctx: CGContext, at point: CGPoint,
                                  font: CTFont, color: InkColour = .black) {
-        let cg = color == .black
-            ? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-            : CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let cg: CGColor
+        switch color {
+        case .black: cg = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        case .white: cg = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        case .blueBlack: cg = CGColor(red: 0.05, green: 0.08, blue: 0.35, alpha: 1)
+        }
         let attributes: [CFString: Any] = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: cg]
         let attributed = CFAttributedStringCreate(nil, string as CFString, attributes as CFDictionary)!
         let ctLine = CTLineCreateWithAttributedString(attributed)

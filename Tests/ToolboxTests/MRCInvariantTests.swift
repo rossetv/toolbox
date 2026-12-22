@@ -116,7 +116,7 @@ final class MRCInvariantTests: XCTestCase {
     /// verbatim-prefix helper, the idiom `OCREngineTests` uses for the same net).
     func testOCRAcceptsHybridOutput() async throws {
         let compressEngine = makeEngine()
-        let input = try Fixtures.mixedColourScanPDF()
+        let input = try Fixtures.mixedColourScanPDF(words: true)
         let work = try makeWorkDir()
 
         let result = try await compressEngine.mrcCompress(input, preset: .balanced, to: work) { _ in }

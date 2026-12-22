@@ -10,7 +10,7 @@ import Foundation
 /// The Working screen's aggregate figures (spec §6.8/§7), computed by `QueueViewModel` from every
 /// row the current (or most recently run) batch is made of.
 ///
-/// Persists after the batch ends — until the queue is cleared (`QueueViewModel.clearFinished()`
+/// Persists after the batch ends — until the queue is cleared (`QueueViewModel.clearList()`
 /// resets it to `nil`) — because the Finished header (screen 06) reads `savedSoFarBytes` as its
 /// "N MB lighter" headline, the SAME figure the Working header showed as "N MB saved so far".
 /// Everything else on the Finished header — before/after totals, file count, searchable count —

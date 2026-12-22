@@ -57,6 +57,9 @@ struct RowVersions: Equatable {
     /// The untouched input, behind the popover's Original reference row. The file is referenced in
     /// its own folder — never parked, never appended to, never discarded by this store.
     var originalURL: URL?
+    /// An edited file was left where it was, so a parked version moved out of its slot to a new
+    /// name. The row still offers its versions, the untouched original among them.
+    var leftAnEditedFile = false
     /// Per-card searchability, populated ONLY when the OCR leg ran for this row. Empty therefore
     /// means "no OCR happened here", and the popover shows no searchability subtitle in either
     /// direction (spec §6.4) — reading this map with a `?? false` default would manufacture a claim
@@ -164,6 +167,7 @@ final class VersionStore {
         let key: VersionCardKey = slot == .runnerUp ? .runnerUp : .previous
         row.searchableByCard[.shipped] = row.searchableByCard[key]
         row.searchableByCard[key] = nil
+        row.leftAnEditedFile = true
         rows[id] = row
         setSlot(slot, to: nil, for: id)
     }

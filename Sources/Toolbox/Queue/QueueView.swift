@@ -57,6 +57,7 @@ struct QueueView: View {
     /// Counts the lists that have been emptied, so files added while the last list's exit is still
     /// running get a new queue screen instead of reviving the old one with its leaving rows.
     @State private var listsEmptied = 0
+    @State private var isListAtTop = true
 
     var screenState: QueueScreenState {
         Self.screenState(jobs: model.jobs, isRunning: model.isRunning, inspections: model.inspections,
@@ -88,13 +89,16 @@ struct QueueView: View {
         // A string that changes in place cuts; the default cross-fade draws old and new together.
         .contentTransition(.identity)
         // Scopes one spring to everything the screen change touches — the empty↔queue swap above,
-        // and the header/footer swapping their own copy and controls underneath. Deliberately NOT
+        // and the header's height with the list below it. Deliberately NOT
         // `.id(screenState)`: that would also swap the sides, but by tearing the subtree down and
         // rebuilding it, throwing away every `@State` behind it — each row's rendered thumbnail,
         // the chrome views' entrance flags, the sweep offsets — and re-parsing every PDF on the
         // way from ready to working.
         // Nothing animates on the way to empty; the empty screen's transition carries its own fade.
-        .animation(screenState == .empty ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
+        // Nor over a scrolled list after a run: a header gliding taller would leave a blank strip
+        // under it.
+        .animation(screenState == .empty || (!isListAtTop && screenState != .working)
+                   ? nil : Theme.Motion.standardCurve(reduceMotion: reduceMotion),
                    value: screenState)
         .onChange(of: screenState == .empty) { _, isEmpty in
             if isEmpty { listsEmptied += 1 }
@@ -147,17 +151,12 @@ struct QueueView: View {
             }
         }
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: activeSheet)
-        // Drives the FIFO: any change to the queue's head re-targets `activeSheet`. If the head
-        // becomes nil while a consent sheet is up (the user resolved it through the sheet's own
-        // content, which pops the queue), clear it too. A user who dismisses the sheet directly (Escape) —
-        // rather than resolving it — leaves that row's consent unresolved with no forced re-prompt;
-        // the versions capsule remains the undo path per spec §7, so this is accepted, not a gap.
-        .onChange(of: model.pendingConsents.first) { _, newHead in
-            if let newHead {
-                activeSheet = .consent(newHead)
-            } else if case .consent = activeSheet {
-                activeSheet = nil
-            }
+        // A question the person escapes is not put again by itself: its row offers it.
+        .onChange(of: model.pendingConsents) { old, new in
+            var open: ToolJob.ID?
+            if case .consent(let id) = activeSheet { open = id }
+            let asked = Self.question(open: open, before: old, after: new)
+            if asked != open { activeSheet = asked.map(QueueSheet.consent) }
         }
         // Bridges the externally-owned `showAbout` binding (shared with `ToolboxApp`'s app-menu
         // command) onto the single sheet surface, both directions. Each branch only writes when the
@@ -185,6 +184,9 @@ struct QueueView: View {
             AppMenu.shared.follow(sheetOpen: sheet != nil, closeSheet: { activeSheet = nil },
                                   showRecentBatches: { activeSheet = .recentBatches })
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.lookForReturnedFiles()
+        }
     }
 
     /// One presented sheet, plus the Escape path a system sheet used to give for free — including
@@ -203,6 +205,16 @@ struct QueueView: View {
         .escapeToDismiss(depth: .sheet, close)
     }
 
+    /// The scan question to have on screen once the waiting ones have changed: the open one until
+    /// it is answered, else a newly added first one, or the next when the first was just answered.
+    static func question(open: ToolJob.ID?, before: [ToolJob.ID], after: [ToolJob.ID]) -> ToolJob.ID? {
+        if let open, after.contains(open) { return open }
+        guard let first = after.first else { return nil }
+        if !before.contains(first) { return first }
+        // One moved up by a removal was escaped before, and is not put again by itself.
+        return open != nil && open == before.first ? first : nil
+    }
+
     /// Screens 03/05/06/10 — header, rows, footer. One property rather than an inline `else`
     /// branch so the branch can carry a transition without burying it in the body.
     private var queueScreen: some View {
@@ -210,15 +222,19 @@ struct QueueView: View {
             QueueHeaderView(
                 model: model, state: screenState,
                 onAdd: { model.add(FilePicker.choosePDFs()) },
-                onClear: { model.clearFinished() },
+                onClear: { model.clearList() },
                 onChooseFolder: { if let folder = FilePicker.chooseFolder() { model.outputFolder = folder } },
                 onRecentBatches: { activeSheet = .recentBatches },
                 onAbout: { showAbout.wrappedValue = true },
                 onCancel: { model.cancel() },
                 qualityPresented: $qualityPresented, ocrPresented: $ocrPresented
             )
-            Divider()
-            QueueRowsView(model: model, state: screenState)
+            // Over the list, which may take its new place at once while the header is still moving.
+            .background(Theme.Colors.surface)
+            .zIndex(1)
+            Divider().zIndex(1)
+            QueueRowsView(model: model, state: screenState,
+                          onChoose: { activeSheet = .consent($0) }, onAtTop: { isListAtTop = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
             Divider()
@@ -226,20 +242,10 @@ struct QueueView: View {
                 model: model, state: screenState,
                 onStart: { model.compress() },
                 onCancel: { model.cancel() },
-                onShowInFinder: { revealShipped() },
                 onChangeQuality: { activeSheet = .changeQuality },
                 onAddMore: { model.add(FilePicker.choosePDFs()) }
             )
         }
-    }
-
-    /// Reveals every row's delivered file, falling back to the originals when nothing shipped
-    /// (every row was already optimised) — mirrors the pre-redesign `CompressView`'s own fallback.
-    private func revealShipped() {
-        let outputs = model.jobs.compactMap { model.versions(for: $0)?.shipped?.url ?? $0.resultURL }
-        let urls = outputs.isEmpty ? model.jobs.map(\.url) : outputs
-        guard !urls.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     /// Drop is accepted in EVERY screen state, including mid-run (spec §6.5) — a thin, directly
@@ -276,8 +282,8 @@ struct QueueView: View {
     /// problem row (a locked/missing/unreadable file, or a run-time failure, the user has neither
     /// fixed nor skipped past) is left behind once the rest of the batch has finished. Every row
     /// is classified once via `QueueRowPartition.classify` — the one shared predicate
-    /// `QueueViewModel.healthyQueuedCount` and `QueueHeaderView.problemsSubtitle`/
-    /// `problemsHeadline` also derive from, so a skip resolves a row identically everywhere. A
+    /// `QueueViewModel.healthyQueuedCount` also derives from, so a skip resolves a row
+    /// identically everywhere. A
     /// skipped failed row or skipped problem row is resolved-by-skip and excluded from both
     /// `hasFailed` and `hasUnresolvedProblem`.
     ///
@@ -332,6 +338,28 @@ struct QueueView: View {
     /// alike — the handoff's own rows dim carries no transition either.
     static func rowsDimOpacity(qualityOpen: Bool, ocrOpen: Bool) -> Double {
         (qualityOpen || ocrOpen) ? 0.4 : 1.0
+    }
+}
+
+/// Shows `content`. When `turn` goes up, what was there stays on top, as it last looked, and fades
+/// away over the new content, which is complete from the first frame: nothing is ever blank.
+struct CrossFade<Content: View>: View {
+    /// Only ever goes up: the older of two sides is the one on top.
+    let turn: Int
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        // The two sides may differ in height, and share their lower edge.
+        ZStack(alignment: .bottom) {
+            content()
+                .background(Theme.Colors.surface)
+                .id(turn)
+                .zIndex(-Double(turn))
+                // The same with Reduce Motion: nothing moves.
+                .transition(.asymmetric(
+                    insertion: .identity,
+                    removal: .opacity.animation(.easeInOut(duration: 0.25))))
+        }
     }
 }
 

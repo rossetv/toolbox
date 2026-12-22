@@ -28,26 +28,36 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// Bytes saved, summed from compressed rows ONLY (spec §6.5's exclusions: a rescued or
     /// OCR-only-delivery row ships no `shipped` version and contributes nothing here, however many
     /// pages it made searchable — that fact lives in `searchableCount` instead).
-    let savedBytes: Int
+    var savedBytes: Int
     /// Rows OCR made searchable, whatever else happened to them: a plain compressed+OCR row, a
     /// rescue, or a noGain+OCR sibling delivery all count here (spec §6.9's "one made searchable").
-    let searchableCount: Int
+    var searchableCount: Int
     /// Files dealt with, one with nothing to gain included — the "N" in the handoff's "4 of 5
     /// files in Invoices" (screens 01/11). Less than `fileCount` exactly when a file failed or a
     /// cancel stopped it.
     let successCount: Int
     /// What did not go to plan, in a short phrase: cancelled, how many failed and why, skipped,
     /// never started. Nil for a clean run.
-    let failureNote: String?
+    var failureNote: String?
     /// At least one row in the batch was degraded (spec §6.5: rescued, tooFaint, cancelled-between-legs,
     /// a read failure after a compress delivery) — delivered, but not a clean full success.
-    let partial: Bool
+    var partial: Bool
     /// At least one row in the batch failed outright (a problem row) — the frequency signal for
     /// systemic gs failures the spec names.
     let problem: Bool
     /// The user cancelled this run. A cancelled batch is recorded only when it finished at least
     /// one file — see `QueueViewModel`'s recording site.
-    let cancelled: Bool
+    var cancelled: Bool
+
+    /// Whether the saving is worth naming: entries written before could hold a few bytes.
+    var hasSaving: Bool { savedBytes >= 1_000 }
+
+    /// The note without "cancelled", which a line that already says "stopped" must not repeat.
+    var noteBesideStopped: String? {
+        guard cancelled, let failureNote else { return failureNote }
+        let rest = failureNote.components(separatedBy: ", ").filter { $0 != "cancelled" }
+        return rest.isEmpty ? nil : rest.joined(separator: ", ")
+    }
 
     /// "N of M files in <folder>" when the batch delivered fewer files than it set out to
     /// (screens 01/11); plain "M files in <folder>" otherwise. Shared by the empty-state strip
@@ -192,12 +202,26 @@ final class HistoryStore: ObservableObject {
     /// Record a completed (or cancelled-but-banked) batch: prepend (newest-first), trim to the
     /// retention cap, and fold its saving into the lifetime counter — which never shrinks here,
     /// even past the cap, because the counter is a running total, not a sum over `batches`.
-    func record(_ batch: HistoryBatch) {
+    /// `lifetimeChange` is for a caller that keeps the total itself, with `moveTotal(by:)`.
+    func record(_ batch: HistoryBatch, lifetimeChange: Int? = nil) {
         batches.insert(batch, at: 0)
         if batches.count > Self.retentionLimit {
             batches.removeLast(batches.count - Self.retentionLimit)
         }
-        lifetimeSavedBytes += batch.savedBytes
+        lifetimeSavedBytes += lifetimeChange ?? batch.savedBytes
+        persist()
+    }
+
+    func moveTotal(by change: Int) {
+        guard change != 0 else { return }
+        lifetimeSavedBytes = max(0, lifetimeSavedBytes + change)
+        persist()
+    }
+
+    /// Puts a corrected entry in place of the one with its id. The lifetime total is not touched.
+    func amend(_ batch: HistoryBatch) {
+        guard let index = batches.firstIndex(where: { $0.id == batch.id }) else { return }
+        batches[index] = batch
         persist()
     }
 

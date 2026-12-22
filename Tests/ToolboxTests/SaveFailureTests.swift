@@ -98,6 +98,15 @@ final class SaveFailureTests: XCTestCase {
         }
     }
 
+    /// The failed row offers "Try Again", so the file need not be added a second time.
+    func testAFailureAsksToTryAgainNotToAddTheFileAgain() {
+        let message = SaveFailure(CocoaError(.fileWriteNoPermission),
+                                  saving: URL(fileURLWithPath: "/nowhere/out.pdf")).localizedDescription
+
+        XCTAssertFalse(message.contains("add the file"), message)
+        XCTAssertTrue(message.contains("try again"), message)
+    }
+
     func testMessageNamesTheFolderAndNeverTheTemporaryFile() {
         let destination = URL(fileURLWithPath: "/nowhere/Invoices/.toolbox-1234.pdf")
         let error = CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: destination.path])
@@ -105,7 +114,7 @@ final class SaveFailureTests: XCTestCase {
         let message = SaveFailure(error, saving: destination).localizedDescription
 
         XCTAssertEqual(message,
-                       "The folder “Invoices” no longer exists. Choose another, then add the file again.")
+                       "The folder “Invoices” no longer exists. Choose another, then try again.")
     }
 
     func testSummaryIsFreeOfTheTemporaryFileAndTheAdviceToAddAgain() throws {
