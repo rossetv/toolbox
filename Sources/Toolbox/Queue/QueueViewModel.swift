@@ -290,6 +290,10 @@ final class QueueViewModel: ObservableObject {
     /// `recompressErrors` cannot say: it also carries notes about files that were delivered.
     private var runRedoStarted: Set<ToolJob.ID> = []
     private var runRedoFailed: Set<ToolJob.ID> = []
+    /// Redone and resumed rows that fell short: the queue's outcome is the first pass's.
+    private var runRedoDegraded: Set<ToolJob.ID> = []
+    /// Rows whose read was refused because their files are no longer what it needs.
+    private var refusedReads: Set<ToolJob.ID> = []
 
     /// The rows of the run currently in flight — queued and armed alike. The progress bar's
     /// denominator: a recompress of 2 rows among 5 finished ones must open at 0%, not 60%.
@@ -810,7 +814,9 @@ final class QueueViewModel: ObservableObject {
                 // dragging the rest of the batch's genuine savings negative.
                 savedBytes += max(0, sizes.before - sizes.after)
             }
-            if outcome.isDegraded { partial = true }
+            if runQueuedIDs.contains(id) ? outcome.isDegraded : runRedoDegraded.contains(id) {
+                partial = true
+            }
             if let row = versionStore.versions(for: id) {
                 if Self.madeSearchable(row) { searchableCount += 1 }
             } else if case .added = outcome.ocr {
@@ -1269,7 +1275,7 @@ final class QueueViewModel: ObservableObject {
     private var unreadJobs: [ToolJob] {
         jobs.filter { job in
             guard case .done(let outcome) = job.state, outcome.ocr == .cancelled,
-                  effectiveVerbs(for: job.id).ocr,
+                  effectiveVerbs(for: job.id).ocr, !refusedReads.contains(job.id),
                   let row = versions(for: job), let shipped = row.shipped,
                   // Set back to the untouched input, which is never written to.
                   shipped.variant != .original,
@@ -1399,6 +1405,7 @@ final class QueueViewModel: ObservableObject {
         switchFailures[id] = nil
         rerunReports[id] = nil
         readOutcomes[id] = nil
+        refusedReads.remove(id)
         versionStore.discardRow(id)
         futileAttempts = futileAttempts.filter { $0.id != id }
         // The old file's leg/duration measurements describe a document this row no longer names.
@@ -1588,6 +1595,7 @@ final class QueueViewModel: ObservableObject {
         runCompleted = []
         runRedoStarted = []
         runRedoFailed = []
+        runRedoDegraded = []
         runCancelled = false
         // `batchRowIDs` — unlike `runIDs` — is deliberately NOT reset when this run ends, so
         // `batchProgress` keeps describing it until `clearFinished()` clears the queue. The
@@ -2146,11 +2154,10 @@ final class QueueViewModel: ObservableObject {
 
     private func readText(_ id: ToolJob.ID) async {
         await waitToSwitch(id)
-        var interrupted = Task.isCancelled
-        if !interrupted { runRedoStarted.insert(id) }
+        var finished = false
         defer {
             recompressProgress[id] = nil
-            if !interrupted { runCompleted.insert(id) }
+            if finished { runCompleted.insert(id) }
             endSwitch(id)
             publishJobs()
         }
@@ -2158,15 +2165,21 @@ final class QueueViewModel: ObservableObject {
               let job = queue.jobs.first(where: { $0.id == id }),
               case .done(var outcome) = job.state,
               let row = versionStore.versions(for: id), let shipped = row.shipped else { return }
-        guard FileManager.default.fileExists(atPath: job.url.path) else {
-            recompressErrors[id] = "The original file is no longer where it was"
+        func refuse(_ note: String) {
+            recompressErrors[id] = note
+            refusedReads.insert(id)
+            runRedoStarted.insert(id)
             runRedoFailed.insert(id)
+            finished = true
+        }
+        guard FileManager.default.fileExists(atPath: job.url.path) else {
+            refuse("The original file is no longer where it was. Add it again from where it is now.")
             return
         }
         // A file that is not the one delivered is the user's now, and is not written to.
         guard versionStore.isAsDelivered(shipped.url) else {
-            recompressErrors[id] = "The compressed file has moved or changed, so no text was added."
-            runRedoFailed.insert(id)
+            refuse("The compressed file has moved or changed, so no text was added. "
+                   + "Add the original again for a new one.")
             return
         }
         // What is parked now, which a version switch may have changed since the pass.
@@ -2181,6 +2194,7 @@ final class QueueViewModel: ObservableObject {
             for: id, original: job.url, compressedFrom: shipped.source,
             winner: shipped.url, runnerUp: parkedToo ? row.runnerUp?.url : nil,
             from: 0, outcome: &outcome,
+            started: { runRedoStarted.insert(id) },
             report: { [weak self] fraction in
                 Task { @MainActor in
                     guard let self, self.recompressProgress[id] != nil else { return }
@@ -2188,10 +2202,10 @@ final class QueueViewModel: ObservableObject {
                     self.publishJobs()
                 }
             })
-        guard outcome.ocr != .cancelled else {
-            interrupted = true
-            return
-        }
+        guard outcome.ocr != .cancelled else { return }
+        finished = true
+        if case .failed = outcome.ocr { runRedoFailed.insert(id) }
+        if outcome.isDegraded { runRedoDegraded.insert(id) }
         if !parkedToo { outcome.runnerUp = parked }
         readOutcomes[id] = outcome
         versionStore.setShipped(FileVersion(url: shipped.url, bytes: outcome.finalBytes,
@@ -2238,6 +2252,7 @@ final class QueueViewModel: ObservableObject {
                              winner: URL, runnerUp: URL?,
                              from sliceStart: Double? = nil,
                              outcome: inout RowOutcome,
+                             started: () -> Void = {},
                              report: @escaping @Sendable (Double) -> Void)
         async -> [VersionCardKey: Bool] {
         guard effectiveVerbs(for: id).ocr, let ocrEngine else { return [:] }
@@ -2250,6 +2265,12 @@ final class QueueViewModel: ObservableObject {
         // performance core, and the recognised runs behind each are hundreds of megabytes.
         await acquireOCRSlot(for: id, start: start, width: width)
         defer { releaseOCRSlot() }
+        // The wait for a slot outlasts a Cancel.
+        guard !Task.isCancelled else {
+            outcome.ocr = .cancelled
+            return [:]
+        }
+        started()
 
         // A re-run always follows a compress leg that already delivered `winner` (the only caller,
         // `recompress`, invokes this after `case .compressed = outcome.compress`), so this leg never
@@ -2336,6 +2357,7 @@ final class QueueViewModel: ObservableObject {
                 try Task.checkCancellation()
                 try await commit(outcome, plan: plan, source: source, report: capturedReport,
                                  searchable: searchable)
+                if outcome.isDegraded { runRedoDegraded.insert(plan.id) }
             }
             // R13: a result larger than the version they had still ships — they chose the quality —
             // with honest sizes. The engine guarantees it is smaller than the ORIGINAL; anything
@@ -2620,6 +2642,7 @@ final class QueueViewModel: ObservableObject {
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
         rerunReports = rerunReports.filter { liveIDs.contains($0.key) }
         readOutcomes = readOutcomes.filter { liveIDs.contains($0.key) }
+        refusedReads = refusedReads.filter { liveIDs.contains($0) }
         pendingSources = pendingSources.filter { liveIDs.contains($0.key) }
         switchFailures = switchFailures.filter { liveIDs.contains($0.key) }
         futileAttempts = futileAttempts.filter { liveIDs.contains($0.id) }
@@ -3177,9 +3200,10 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
-    /// A read refused because the original had changed says nothing about another version, which may
-    /// have been made from the original as it is now: Start may offer to read that one.
+    /// A refused read says nothing about another version, which may have been made from the
+    /// original as it is now, or written afresh: Start may offer to read that one.
     private func forgetRefusedRead(_ id: ToolJob.ID) {
+        refusedReads.remove(id)
         if case .failed(OriginalChangedError.message) = readOutcomes[id]?.ocr { readOutcomes[id] = nil }
     }
 

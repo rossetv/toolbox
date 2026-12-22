@@ -540,6 +540,42 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertFalse(env.model.canStart)
     }
 
+    // MARK: a read that cannot be resumed
+
+    /// The read is refused once: Start stops offering it, and adding the file again works.
+    private func assertRefusedAndAddable(_ env: HeavyEnv,
+                                         file: StaticString = #filePath, line: UInt = #line) async throws {
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+
+        XCTAssertFalse(env.model.canStart, file: file, line: line)
+        let id = try XCTUnwrap(env.model.jobs.first, file: file, line: line).id
+        let note = env.model.recompressErrors[id] ?? ""
+        XCTAssertTrue(note.contains("Add"), note, file: file, line: line)
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 2, file: file, line: line)
+    }
+
+    func testStartGivesUpOnAResultThatHasBeenEdited() async throws {
+        let (env, _, job) = try await deliveredUnread()
+        try notes.write(to: try XCTUnwrap(env.model.versions(for: job)?.shipped?.url))
+
+        try await assertRefusedAndAddable(env)
+    }
+
+    func testStartGivesUpOnAnOriginalThatHasGone() async throws {
+        let (env, _, _) = try await deliveredUnread()
+        let original = try Data(contentsOf: env.input)
+        try FileManager.default.removeItem(at: env.input)
+        env.model.compress()
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+        XCTAssertFalse(env.model.canStart)
+
+        try original.write(to: env.input)
+        env.model.add([env.input])
+        XCTAssertEqual(env.model.jobs.count, 2)
+    }
+
 
     // MARK: removing and cancelling around work in flight
 

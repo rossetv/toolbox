@@ -1716,6 +1716,113 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(env.history.batches.first?.fileCount, width + 2)
     }
 
+    /// Finds every read cancelled until `hold` is set, then reads `free` at once and holds the rest.
+    private final class ResumedReads: OCRing, @unchecked Sendable {
+        let base: StubOCREngine
+        let gate = Gate()
+        private let lock = NSLock()
+        private var free: URL?
+        private var held = 0
+
+        init(base: StubOCREngine) { self.base = base }
+
+        var heldCount: Int { lock.withLock { held } }
+        func hold(allBut url: URL) { lock.withLock { free = url } }
+
+        func recognise(_ input: URL, options: OCROptions,
+                       progress: @escaping (Double) -> Void) async throws -> RecognisedDocument {
+            let free = lock.withLock { self.free }
+            guard let free else { throw CancellationError() }
+            if input != free {
+                lock.withLock { held += 1 }
+                await gate.wait()
+                try Task.checkCancellation()
+            }
+            return try await base.recognise(input, options: options, progress: progress)
+        }
+
+        func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
+            try base.append(recognised, to: target, output: output)
+        }
+    }
+
+    func testACancelledResumeRecordsOnlyTheReadsThatStarted() async throws {
+        let ocr = ResumedReads(base: StubOCREngine(document: added))
+        let env = try HeavyEnv(ocrEngine: ocr)
+        let model = env.model
+        model.ocrOn = true
+        model.add(try copies(of: env.input, count: 5))
+        try await waitUntil(timeout: 10) { model.jobs.count == 5 }
+        model.compress()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        let new = try copies(of: env.input, count: 1)[0]
+        ocr.hold(allBut: new)
+        model.add([new])
+        try await waitUntil(timeout: 10) { model.jobs.count == 6 }
+        model.compress()
+        try await waitUntil(timeout: 20) { ocr.heldCount == 2 }
+        model.cancel()
+        await ocr.gate.open()
+        try await waitUntil(timeout: 20) { !model.isRunning }
+
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.fileCount, 6)
+        XCTAssertEqual(recorded.successCount, 1)
+        XCTAssertTrue(recorded.failureNote?.contains("3 not started") == true,
+                      recorded.failureNote ?? "no note")
+    }
+
+    /// A file delivered but not read, its read cancelled.
+    private func unreadRow() async throws -> (env: HeavyEnv, ocr: StubOCREngine) {
+        let (env, ocr) = try env(added)
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        _ = try await env.addRow()
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+        return (env, ocr)
+    }
+
+    func testAGoodResumedReadDoesNotMakeItsRunPartial() async throws {
+        let (env, _) = try await unreadRow()
+        _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
+
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.successCount, 2)
+        XCTAssertFalse(recorded.partial)
+    }
+
+    func testAGoodRedoDoesNotMakeItsRunPartial() async throws {
+        let (env, _) = try await unreadRow()
+        _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
+        env.model.preset = .smallestSize
+
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.successCount, 2)
+        XCTAssertFalse(recorded.partial)
+    }
+
+    func testAResumedReadThatFailsCountsAsFailed() async throws {
+        let (env, ocr) = try await unreadRow()
+        _ = try await env.addRow(try copies(of: env.input, count: 1)[0])
+        ocr.recogniseError = OCRError.validationFailed
+        ocr.throwOnRecogniseCall = 3
+
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let recorded = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual(recorded.successCount, 1)
+        XCTAssertTrue(recorded.problem)
+    }
+
 
     func testRowsSayWaitingToReadUntilTheyHaveASlot() async throws {
         try XCTSkipIf(SystemInfo.performanceCoreCount < 3, "needs more rows running than slots")
