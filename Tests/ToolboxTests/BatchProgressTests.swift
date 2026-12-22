@@ -311,6 +311,27 @@ final class BatchProgressTests: XCTestCase {
         await engine.gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
     }
+
+    func testCancelHoldsTheBarAndTheTimeLeftWhereTheyWere() async throws {
+        let files = try (0..<2).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[1] }
+        engine.heldProgress = 0.6
+        let model = try heldModel(engine)
+        model.add(files)
+        try await waitUntil(timeout: 10) { model.jobs.count == 2 }
+        model.compress()
+        try await waitUntil(timeout: 15) {
+            model.runFinishedCount == 1 && (model.batchProgress?.fraction ?? 0) > 0.7
+        }
+        let before = try XCTUnwrap(model.batchProgress)
+
+        model.cancel()
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertEqual(model.batchProgress?.fraction, before.fraction)
+        XCTAssertEqual(model.batchProgress?.etaSeconds, before.etaSeconds)
+    }
 }
 
 /// An engine that holds the files `holds` names until `gate` opens, after reporting

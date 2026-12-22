@@ -880,8 +880,14 @@ final class QueueViewModel: ObservableObject {
             batchProgress = nil
             return
         }
-        // Once the run is over the bar stays where the work got to: a cancelled row goes back to
-        // queued, and one that was waiting to be redone is still shown as done.
+        // From Cancel on, both stay where they were: the rows stopped part way go back to queued.
+        if runCancelled, let held = batchProgress {
+            batchProgress = BatchProgress(fraction: held.fraction, etaSeconds: held.etaSeconds,
+                                          savedSoFarBytes: savedSoFarBytes)
+            return
+        }
+        // Once the run is over the bar stays where the work got to: a row that was waiting to be
+        // redone is still shown as done.
         if isRunning, runProgress != lastBatchFraction {
             let (eta, rate) = Self.smoothedETA(fraction: runProgress,
                                                elapsed: Date().timeIntervalSince(start),
