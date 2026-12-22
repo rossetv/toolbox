@@ -1307,6 +1307,9 @@ struct RadioRow: View {
                         .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
                 }
             }
+            // Where the slot comes and goes the labels must jump with it: sliding, the tick
+            // crosses their first letters.
+            .transaction { if !showsUnselectedIndicator { $0.animation = nil } }
             .padding(.vertical, 9)
             .padding(.horizontal, 10)
             // Inside the label so the press scale carries the row (see `MotionButtonStyle`);
