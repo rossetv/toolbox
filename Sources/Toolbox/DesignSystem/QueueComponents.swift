@@ -615,6 +615,7 @@ struct QueueRow<Trailing: View>: View {
                     // traversal — an invisible control that can still take focus draws a ring
                     // over nothing (DESIGN.md §6).
                     .disabled(!gearIsShown)
+                    .transition(.identity)
                     .modifier(OptionalPopover(isPresented: gearPopoverPresented, content: gearPopoverContent))
             }
             if let versionsCapsuleTitle {
@@ -639,7 +640,8 @@ struct QueueRow<Trailing: View>: View {
             // it on hover pushed the whole size column left and let it snap back on exit
             // (DESIGN.md §9 03). It rests quiet and animates under the pointer instead.
             if onRemove != nil {
-                removeButton
+                // Gone at once: the new trailing content moves into its place.
+                removeButton.transition(.identity)
             }
         }
         .padding(.vertical, 12)
