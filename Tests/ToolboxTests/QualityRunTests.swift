@@ -337,6 +337,19 @@ final class QualityRunTests: XCTestCase {
         XCTAssertEqual(try (0...2).map { try delivered($0, model) }, [balanced, balanced, balanced])
     }
 
+    func testNothingIsOfferedAgainWhileKeptVersionsArePutBack() async throws {
+        let env = try env(), model = env.model
+        _ = try await changedOnce(2, env)
+
+        let change = Task { await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id))) }
+        while model.switchesInFlight.isEmpty { await Task.yield() }
+        XCTAssertTrue(model.isPuttingKeptVersionsBack, "precondition")
+        XCTAssertEqual(model.jobs.map { model.recompressState(for: $0) }, [.none, .none])
+
+        await change.value
+        XCTAssertEqual(try (0...1).map { try delivered($0, model) }, [balanced, balanced])
+    }
+
     func testStartPutsBackTheKeptVersionsACancelLeftAlongWithNewFiles() async throws {
         let env = try env(), model = env.model
         _ = try await changedOnce(2, env)

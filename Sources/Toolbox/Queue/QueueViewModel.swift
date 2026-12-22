@@ -3599,6 +3599,9 @@ final class QueueViewModel: ObservableObject {
         // Nothing arms mid-run: the selector is disabled for the duration (R9), and an armed row
         // whose file is being rewritten underneath it would be describing a moving target.
         guard !isRunning else { return .none }
+        // Nor while kept versions are put back: nothing can start, and the list is drawn after each
+        // one, when looking for every row's files would hold the change up.
+        guard !isPuttingKeptVersionsBack else { return .none }
         // Unchecked in "Choose which files…" — the user has scoped the re-run past this row.
         guard !armedExclusions.contains(job.id) else { return .none }
         // Another batch quality would arm these again.
