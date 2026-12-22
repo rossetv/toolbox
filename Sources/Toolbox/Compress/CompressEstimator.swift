@@ -85,8 +85,9 @@ struct CompressEstimator {
     ///     expressed no preference. Deliberately has NO default: the opt-out is only honest if every
     ///     call site states it.
     ///   - keepsRebuilt: whether a rebuilt scan is delivered even when the other version is smaller.
+    ///   - onlyFirst: measure `first` and no other.
     func analyse(_ input: URL, mrcEligible: Bool, keepsRebuilt: Bool,
-                 first: CompressPreset) -> AsyncStream<Analysis> {
+                 first: CompressPreset, onlyFirst: Bool = false) -> AsyncStream<Analysis> {
         AsyncStream { continuation in
             let work = Task.detached(priority: .utility) {
                 var spent: TimeInterval = 0
@@ -100,7 +101,8 @@ struct CompressEstimator {
                     _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
-                                          keepsRebuilt: keepsRebuilt, first: first) { continuation.yield($0) }
+                                          keepsRebuilt: keepsRebuilt, first: first,
+                                          onlyFirst: onlyFirst) { continuation.yield($0) }
                         }
                     }
                 }
@@ -130,7 +132,7 @@ struct CompressEstimator {
 
     /// Reports after each preset. The engine is never started once the task is cancelled.
     private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
-                         keepsRebuilt: Bool, first: CompressPreset,
+                         keepsRebuilt: Bool, first: CompressPreset, onlyFirst: Bool,
                          report: (Analysis) -> Void) async {
         guard let engine else { return }
         let inputSize = Self.fileSize(input)
@@ -149,7 +151,8 @@ struct CompressEstimator {
                 sample = written
             }
             var analysis = Analysis(contentType: type)
-            for preset in [first] + CompressPreset.allCases.filter({ $0 != first }) {
+            let others = onlyFirst ? [] : CompressPreset.allCases.filter { $0 != first }
+            for preset in [first] + others {
                 try Task.checkCancellation()
                 // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
                 let outcome = try await EngineWork.$qos.withValue(.utility) {

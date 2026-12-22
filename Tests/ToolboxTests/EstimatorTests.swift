@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import Combine
 import CoreText
 import PDFKit
 import XCTest
@@ -528,6 +529,116 @@ final class EstimatorTests: XCTestCase {
         XCTAssertEqual(model.analysis(for: job)?.estimates.isEmpty, true)
     }
 
+    /// Halves every file, at once unless it is held, and counts what it is asked.
+    private final class SampleEngine: Compressing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _calls = 0
+        private var _inFlight = 0
+        private var _isHeld: Bool
+
+        init(held: Bool = false) { _isHeld = held }
+
+        var calls: Int { lock.withLock { _calls } }
+        var inFlight: Int { lock.withLock { _inFlight } }
+        func release() { lock.withLock { _isHeld = false } }
+
+        func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                      alternateOutput: URL?, rebuildScan: Bool?,
+                      mrcReport: ((MRCDocumentReport) -> Void)?,
+                      progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+            lock.withLock { _calls += 1; _inFlight += 1 }
+            defer { lock.withLock { _inFlight -= 1 } }
+            while lock.withLock({ _isHeld }) { try await Task.sleep(nanoseconds: 5_000_000) }
+            return .compressed(before: 1000, after: 500)
+        }
+    }
+
+    private func copies(_ count: Int) throws -> [URL] {
+        let original = try Fixtures.bornDigitalPDF(pages: 1)
+        return try (0..<count).map { number in
+            let copy = original.deletingLastPathComponent().appendingPathComponent("copy-\(number).pdf")
+            try FileManager.default.copyItem(at: original, to: copy)
+            return copy
+        }
+    }
+
+    private func runEngine() -> StubCompressEngine {
+        StubCompressEngine(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200,
+                           runnerUpBytes: 0)
+    }
+
+    @MainActor
+    private func figures(_ model: QueueViewModel) -> [Int] {
+        model.jobs.map { model.analysis(for: $0)?.estimates.count ?? 0 }
+    }
+
+    @MainActor
+    private func isPriced(_ model: QueueViewModel) -> Bool {
+        model.jobs.allSatisfy { model.analysis(for: $0)?.isFinal == true }
+    }
+
+    @MainActor
+    func testNothingIsSampledWhileARunIsOnAndEveryFileIsPricedAfterIt() async throws {
+        let samples = SampleEngine(held: true), run = runEngine(), gate = Gate()
+        run.gate = gate
+        let model = try queue(engine: samples, run: run)
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(3))
+        try await waitUntil(timeout: patience) { samples.inFlight == 2 }
+
+        model.compress()
+        try await waitUntil(timeout: patience) { samples.inFlight == 0 && run.callCount == 3 }
+        let sampled = samples.calls
+        model.add([try Fixtures.bornDigitalPDF(pages: 1)])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(samples.calls, sampled, "the file added during the run was sampled")
+        samples.release()
+        await gate.open()
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model) == [3, 3, 3, 3] }
+    }
+
+    @MainActor
+    func testEstimatesReachTheListAFewTimesASecondHoweverManyArrive() async throws {
+        let model = try queue(engine: SampleEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(30))
+        var publishes = 0
+        let watch = model.$jobs.dropFirst().sink { _ in publishes += 1 }
+        defer { watch.cancel() }
+        let start = Date()
+
+        try await waitUntil(timeout: patience) { [self] in model.jobs.allSatisfy { $0.estimate != nil } && isPriced(model) }
+
+        XCTAssertLessThanOrEqual(publishes, Int(Date().timeIntervalSince(start) * 10) + 2)
+    }
+
+    @MainActor
+    func testFarDownTheListOnlyTheChosenQualityIsPricedUntilItChanges() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples)
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(62))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        XCTAssertEqual(figures(model), Array(repeating: 3, count: 60) + [1, 1])
+        XCTAssertEqual(samples.calls, 182)
+
+        model.preset = .smallestSize
+
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
+    }
+
+    @MainActor
+    func testAFinishedFileFarDownTheListIsPricedAtEveryQuality() async throws {
+        let model = try queue(engine: SampleEngine(), run: runEngine())
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+
+        model.compress()
+
+        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+    }
+
     // MARK: against the real engine
 
     func testPhotosOnUnevenPagesAreEstimatedCloseToTheRealResult() async throws {
@@ -639,12 +750,14 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    private func queue(engine: any Compressing) throws -> QueueViewModel {
+    private func queue(engine: any Compressing,
+                       run: (any Compressing)? = nil) throws -> QueueViewModel {
         let folder = try Fixtures.uniqueURL("history")
         return QueueViewModel(
-            engine: nil,
+            engine: run,
             estimator: CompressEstimator(analyser: FixedAnalyser(type: .scanColour), engine: engine,
-                                         timer: ManualTimer().timer),
+                                         timer: ManualTimer().timer, samples: Slots(count: 2),
+                                         inspections: Slots(count: 4)),
             store: RunnerUpStore(rootOverride: folder.appendingPathComponent("cache", isDirectory: true)),
             history: HistoryStore(directory: folder),
             defaults: try XCTUnwrap(UserDefaults(suiteName: "estimator-\(UUID().uuidString)")))

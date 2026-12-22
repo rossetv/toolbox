@@ -420,8 +420,10 @@ right-aligned predicted total:
   screen." — predicted total
 - **High quality** — "Safe to print at full size." — predicted total
 
-Totals recompute from the estimator against the actual queue. The queue behind dims to
-40% while open.
+Totals recompute from the estimator against the actual queue. Beyond the first 60 waiting
+files only the chosen quality is priced, the others once the choice changes, so a long list
+shows the files' own size, marked "total", for the other two until then. No figure is worked
+out while a run is on. The queue behind dims to 40% while open.
 
 ### 04b — OCR popover
 

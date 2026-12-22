@@ -462,6 +462,10 @@ final class QueueViewModel: ObservableObject {
     private var analyses: [UUID: CompressEstimator.Analysis] = [:]
     private var analysingIDs: Set<UUID> = []
     private var estimationTasks: [UUID: Task<Void, Never>] = [:]
+    /// Waiting rows this far down the list are priced for the chosen quality alone.
+    private static let rowsPricedInFull = 60
+    private var chosenAlone: Set<UUID> = []
+    private var isPublishOwed = false
 
     /// Production entry point: resolves the real Ghostscript-backed engine.
     convenience init(estimator: CompressEstimator = CompressEstimator(),
@@ -1207,6 +1211,8 @@ final class QueueViewModel: ObservableObject {
             // A finished row's figures only predict its re-run, so the other path's must not stay.
             if case .done = job.state { analyses[id] = nil }
             scheduleEstimate(for: job)
+        } else {
+            priceTheChosenQuality(of: queue.jobs.filter { $0.id == id })
         }
         publishJobs()
     }
@@ -1686,7 +1692,7 @@ final class QueueViewModel: ObservableObject {
                                                      hasTextLayer: resolved.hasTextLayer,
                                                      contentType: self.analyses[id]?.contentType,
                                                      problem: resolved.problem)
-                self.publishJobs()
+                self.publishJobsSoon()
             }
         }
     }
@@ -1832,6 +1838,7 @@ final class QueueViewModel: ObservableObject {
         let entering = queue.jobs.filter { enteringRunIDs.contains($0.id) }
         runWeights = Dictionary(uniqueKeysWithValues: entering.map { ($0.id, weight(of: $0)) })
         isRunning = true
+        holdEstimates()
         // Each read takes a place of the run's width, so that no more runs at once than without them.
         holdLanes(forReads: unread.count)
         // From the start, or a row would read as given up on until its read begins.
@@ -1915,6 +1922,7 @@ final class QueueViewModel: ObservableObject {
             runCompleted = []
             isStopping = false
             isRunning = false
+            resumeEstimates()
             // A row still waiting takes its names afresh under the live settings: a cancelled
             // compress-less rescue gave its `-compressed` name up, and settings moved mid-run
             // were not applied.
@@ -2928,9 +2936,18 @@ final class QueueViewModel: ObservableObject {
     // MARK: per-file estimate
 
     /// The caller publishes, once for however many rows it schedules.
-    private func scheduleEstimate(for job: ToolJob) {
+    private func scheduleEstimate(for job: ToolJob, inFull: Bool = false) {
         estimationTasks[job.id]?.cancel()
+        // Nothing is sampled while a run is on: it is asked again once the run ends.
+        guard !isRunning else {
+            estimationTasks[job.id] = nil
+            analysingIDs.remove(job.id)
+            analyses[job.id]?.isFinal = false
+            return
+        }
         analysingIDs.insert(job.id)
+        let alone = !inFull && isFarDownTheList(job)
+        if alone { chosenAlone.insert(job.id) } else { chosenAlone.remove(job.id) }
         // The estimator prices every preset in one pass, so the preset half of the rebuild rule
         // is its own; what only this side knows is the row's opt-out (spec §6.7 honesty — a row
         // that will not be rebuilt must not be priced from the rebuild's reduction).
@@ -2941,14 +2958,15 @@ final class QueueViewModel: ObservableObject {
             var latest = CompressEstimator.Analysis()
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
                                                          keepsRebuilt: self.rebuildWithoutAsking,
-                                                         first: self.effectivePreset(for: job.id)) {
+                                                         first: self.effectivePreset(for: job.id),
+                                                         onlyFirst: alone) {
                 // What was on its way at the cancel describes a file or settings the row has left.
                 guard !Task.isCancelled else { return }
                 latest = analysis
                 // A row being priced again keeps its old figures until there is a new one.
                 if self.analyses[job.id] == nil || !latest.estimates.isEmpty { self.analyses[job.id] = latest }
                 self.inspections[job.id]?.contentType = latest.contentType
-                self.publishJobs()
+                self.publishJobsSoon()
             }
             guard !Task.isCancelled else { return }
             latest.isFinal = true
@@ -2960,16 +2978,58 @@ final class QueueViewModel: ObservableObject {
             self.inspections[job.id]?.contentType = latest.contentType
             self.analysingIDs.remove(job.id)
             self.estimationTasks[job.id] = nil
-            self.publishJobs()
+            self.publishJobsSoon()
         }
     }
 
-    /// Re-run the estimate for every job that hasn't started compressing yet (a preset change
-    /// invalidates any prediction made under the old preset).
-    /// A preset change needs no new analysis — every preset's prediction was computed when the
-    /// file was added, so this is a republish. Re-analysing here is what made the whole list
-    /// blank into its "analysing" state on every preset click.
+    private func isFarDownTheList(_ job: ToolJob) -> Bool {
+        isStillQueued(job)
+            && !queue.jobs.lazy.filter { self.isStillQueued($0) }.prefix(Self.rowsPricedInFull)
+                .contains { $0.id == job.id }
+    }
+
+    private func holdEstimates() {
+        for task in estimationTasks.values { task.cancel() }
+        estimationTasks = [:]
+        analysingIDs = []
+    }
+
+    private func resumeEstimates() {
+        for job in queue.jobs where owesEstimate(job) { scheduleEstimate(for: job) }
+        publishJobs()
+    }
+
+    private func owesEstimate(_ job: ToolJob) -> Bool {
+        if case .failed = job.state { return false }
+        guard let analysis = analyses[job.id], analysis.isFinal else { return true }
+        // A finished file can be redone at any quality, so it needs a figure for each.
+        return chosenAlone.contains(job.id)
+            && (!isStillQueued(job) || analysis.estimates[effectivePreset(for: job.id)] == nil)
+    }
+
+    /// Prices in full the rows that have no figure for the quality now chosen for them.
+    private func priceTheChosenQuality(of jobs: [ToolJob]) {
+        for job in jobs where chosenAlone.contains(job.id)
+            && analyses[job.id]?.estimates[effectivePreset(for: job.id)] == nil {
+            scheduleEstimate(for: job, inFull: true)
+        }
+    }
+
+    /// Estimates and inspections arrive several times a file, and each publish redraws the list.
+    private func publishJobsSoon() {
+        guard !isPublishOwed else { return }
+        isPublishOwed = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            self?.isPublishOwed = false
+            self?.publishJobs()
+        }
+    }
+
+    /// A preset change is a republish for a row that has a figure for every quality: analysing
+    /// again would blank the whole list into its "analysing" state on every preset click.
     private func reestimatePendingJobs() {
+        priceTheChosenQuality(of: queue.jobs)
         publishJobs()
     }
 
@@ -2984,6 +3044,7 @@ final class QueueViewModel: ObservableObject {
         let liveIDs = Set(rawJobs.map(\.id))
         analyses = analyses.filter { liveIDs.contains($0.key) }
         analysingIDs = analysingIDs.filter { liveIDs.contains($0) }
+        chosenAlone = chosenAlone.filter { liveIDs.contains($0) }
         versionStore.retain(only: liveIDs)
         // `pendingPresets` takes over `jobPresets`' in-flight role and, unlike it, is consumed on
         // ingest — but only for a `.done` job. A `.failed` job never reaches `ingestCompletedJobs`'s

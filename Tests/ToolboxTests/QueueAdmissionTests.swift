@@ -1473,7 +1473,8 @@ final class QueueAdmissionTests: XCTestCase {
         let atSmallest = try XCTUnwrap(analysis.estimates[.smallestSize]?.predictedBytes)
         let atMaximum = try XCTUnwrap(analysis.estimates[.maximumQuality]?.predictedBytes)
         XCTAssertNotEqual(atSmallest, atMaximum, "the fixture must price the two presets apart")
-        XCTAssertEqual(model.jobs.first?.estimate?.predictedBytes, atMaximum)
+        // The list hears of a figure a moment after it arrives.
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes == atMaximum }
 
         model.setOverride(RowOverride(preset: .smallestSize), for: id)
 

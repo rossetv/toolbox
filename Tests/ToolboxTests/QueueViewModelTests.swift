@@ -1295,6 +1295,7 @@ final class QueueViewModelTests: XCTestCase {
         // The row opts out. That re-prices the analysis onto the gs-only path (spec §6.7), so the
         // raw figure the prediction must now equal is a NEW number — read it after the re-price
         // lands, or this compares against the rebuild's own estimate.
+        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
