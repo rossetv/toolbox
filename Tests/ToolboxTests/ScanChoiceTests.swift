@@ -2,7 +2,7 @@ import XCTest
 @testable import Toolbox
 
 /// Scans that came out two ways: which version is kept without the person saying so, which questions
-/// still wait.
+/// still wait, and what each kept version would take to choose.
 @MainActor
 final class ScanChoiceTests: XCTestCase {
 
@@ -41,6 +41,10 @@ final class ScanChoiceTests: XCTestCase {
 
     private func row(_ model: QueueViewModel, _ id: ToolJob.ID) throws -> RowVersions {
         try XCTUnwrap(model.versions(for: try job(model, id)))
+    }
+
+    private func facts(_ model: QueueViewModel, _ id: ToolJob.ID) throws -> [VersionCardKey: VersionFact] {
+        Dictionary(uniqueKeysWithValues: model.versionFacts(for: try job(model, id)).map { ($0.key, $0) })
     }
 
     // MARK: the saved answer
@@ -178,5 +182,110 @@ final class ScanChoiceTests: XCTestCase {
 
         XCTAssertTrue(model.pendingConsents.isEmpty)
         XCTAssertEqual(try row(model, id).shipped?.variant, .mrc)
+    }
+
+    // MARK: names
+
+    func testSharpTextAndRealPaperAreOnlyTheTwoWaysOfOneScan() async throws {
+        let env = try env()
+        env.model.preset = .balanced
+        let id = try await finishedRow(env)
+
+        let facts = try facts(env.model, id)
+
+        XCTAssertEqual(facts[.shipped]?.name, "Sharp text")
+        XCTAssertEqual(facts[.shipped]?.quality, CompressPreset.balanced.title)
+        XCTAssertEqual(facts[.runnerUp]?.name, "Real paper")
+        XCTAssertEqual(facts[.originalReference]?.name, "Original")
+        XCTAssertNil(facts[.originalReference]?.quality)
+    }
+
+    func testAFileWithNoRebuildIsNamedByItsQuality() async throws {
+        let env = try env()
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 3_000), shippedBytes: 3_000, runnerUpBytes: nil)
+        }
+        env.model.preset = .balanced
+        let id = try await finishedRow(env)
+
+        let shipped = try facts(env.model, id)[.shipped]
+
+        XCTAssertEqual(shipped?.name, CompressPreset.balanced.title)
+        XCTAssertNil(shipped?.quality, "the name says it already")
+    }
+
+    // MARK: what each version would take
+
+    func testALostSecondVersionIsMadeAgainOnlyWhileItsOriginalIsAsItWas() async throws {
+        let env = try env()
+        let model = env.model
+        let id = try await finishedRow(env)
+        XCTAssertEqual(try facts(model, id)[.runnerUp]?.state, .held)
+
+        try FileManager.default.removeItem(at: try XCTUnwrap(row(model, id).runnerUp?.url))
+        XCTAssertEqual(try facts(model, id)[.runnerUp]?.state, .remake)
+
+        try Data("another document".utf8).write(to: env.input)
+        let replaced = try facts(model, id)
+        XCTAssertEqual(replaced[.runnerUp]?.state, .originalChanged)
+        XCTAssertEqual(replaced[.shipped]?.state, .held)
+        XCTAssertEqual(replaced[.shipped]?.isFromAnotherOriginal, true)
+        XCTAssertEqual(replaced[.originalReference]?.isFromAnotherOriginal, true)
+
+        try FileManager.default.removeItem(at: env.input)
+        let gone = try facts(model, id)
+        XCTAssertEqual(gone[.runnerUp]?.state, .originalGone)
+        XCTAssertEqual(gone[.originalReference]?.state, .originalGone)
+    }
+
+    func testALostSharpTextVersionIsNotMadeAgainOnceTheRebuildIsTurnedOff() async throws {
+        let env = try env()
+        let model = env.model
+        let id = try await finishedRow(env)
+        await model.useVersion(.runnerUp, for: try job(model, id))
+        try FileManager.default.removeItem(at: try XCTUnwrap(row(model, id).runnerUp?.url))
+        XCTAssertEqual(try facts(model, id)[.runnerUp]?.state, .remake)
+
+        model.setOverride(RowOverride(rebuildScan: false), for: id)
+
+        XCTAssertEqual(try facts(model, id)[.runnerUp]?.state, .lost(remakeAt: nil))
+    }
+
+    func testALostPreviousVersionNamesTheQualityThatWouldMakeItAgain() async throws {
+        let env = try env()
+        let model = env.model
+        model.preset = .balanced
+        let id = try await finishedRow(env)
+        model.preset = .smallestSize
+        try await finish(model)
+
+        try FileManager.default.removeItem(at: try XCTUnwrap(row(model, id).previous?.url))
+
+        XCTAssertEqual(try facts(model, id)[.previous]?.state, .lost(remakeAt: .balanced))
+    }
+
+    // MARK: the finished file
+
+    func testAMovedFinishedFileIsFoundWithoutFailingTheRow() async throws {
+        let env = try env()
+        let model = env.model
+        let id = try await finishedRow(env)
+        let saved = try XCTUnwrap(row(model, id).shipped?.url)
+        let elsewhere = saved.appendingPathExtension("moved")
+        try FileManager.default.moveItem(at: saved, to: elsewhere)
+
+        XCTAssertFalse(model.isFinishedFileThere(id))
+        XCTAssertEqual(try facts(model, id)[.shipped]?.state, .lost(remakeAt: nil))
+        let switched = await model.useCardIfStillSaved(.runnerUp, for: try job(model, id))
+
+        XCTAssertFalse(switched)
+        guard case .done = try job(model, id).state else { return XCTFail("the row must not fail") }
+        XCTAssertNil(model.recompressErrors[id])
+
+        try FileManager.default.moveItem(at: elsewhere, to: saved)
+        let again = await model.useCardIfStillSaved(.runnerUp, for: try job(model, id))
+
+        XCTAssertTrue(again)
+        XCTAssertEqual(try row(model, id).shipped?.variant, .plain)
     }
 }

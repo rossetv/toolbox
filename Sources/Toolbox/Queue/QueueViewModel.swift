@@ -2110,7 +2110,7 @@ final class QueueViewModel: ObservableObject {
         var failed: Set<ToolJob.ID> = []
         for id in kept {
             // Without its delivered file there is nothing to swap with: it is made again below.
-            guard let job = jobs.first(where: { $0.id == id }), isInUseThere(id) else {
+            guard let job = jobs.first(where: { $0.id == id }), isFinishedFileThere(id) else {
                 endSwitch(id)
                 continue
             }
@@ -3097,7 +3097,7 @@ final class QueueViewModel: ObservableObject {
             let why = Self.words(for: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
                 let title = shipped.preset.title
-                if isInUseThere(plan.id) {
+                if isFinishedFileThere(plan.id) {
                     noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
                         ?? "Recompress failed — kept your \(title) version")
                 } else {
@@ -3571,7 +3571,7 @@ final class QueueViewModel: ObservableObject {
         if futileAttempts.contains(futileKey(job.id, at: target)) { return .futile(target) }
         // Asked for on purpose and not made yet, which its own quality or a kept version would hide.
         if stoppedRedos[job.id] == target,
-           row.shipped?.variant == .original || !isInUseThere(job.id) { return .armed(target) }
+           row.shipped?.variant == .original || !isFinishedFileThere(job.id) { return .armed(target) }
         if row.rowPreset == target { return .none }
         // The parked FILE, never the record alone. A slot is routinely recorded with nothing behind
         // it, as the cache can be emptied from outside, so offering `.instantSwitch` off the record advertises a
@@ -3766,6 +3766,15 @@ final class QueueViewModel: ObservableObject {
         case .previous: await useVersion(.previous, for: job)
         case .originalReference: await useOriginalReference(for: job)
         }
+    }
+
+    /// `useCard` for a view that offers to look again: false, with nothing done or recorded against
+    /// the row, when the finished file is not where it was saved.
+    @discardableResult
+    func useCardIfStillSaved(_ key: VersionCardKey, for job: ToolJob) async -> Bool {
+        guard isFinishedFileThere(job.id) else { return false }
+        await useCard(key, for: job)
+        return true
     }
 
     /// Switch the row back to its untouched input (design screen 07 makes the Original row a radio
@@ -4169,8 +4178,8 @@ final class QueueViewModel: ObservableObject {
         "\u{201C}\(keptName(id))\u{201D} is still the version in use."
     }
 
-    /// Whether the file in use is where it was delivered: only then does a note say it is kept.
-    private func isInUseThere(_ id: ToolJob.ID) -> Bool {
+    /// Whether the file in use is still where it was saved. It looks at the disk and records nothing.
+    func isFinishedFileThere(_ id: ToolJob.ID) -> Bool {
         guard let url = versionStore.versions(for: id)?.shipped?.url else { return false }
         return FileManager.default.fileExists(atPath: url.path)
     }
@@ -4178,7 +4187,7 @@ final class QueueViewModel: ObservableObject {
     /// The one message for a switch attempt that failed with the shipped file left exactly as it was.
     private func reportKeptVersion(_ id: ToolJob.ID, _ error: Error) {
         let why = Self.words(for: error)
-        if isInUseThere(id) {
+        if isFinishedFileThere(id) {
             noteKept(id, why.map { "\($0) \(stillInUse(id))" }
                 ?? "Switch failed. \(stillInUse(id)) Try again.")
         } else {
@@ -4227,7 +4236,7 @@ final class QueueViewModel: ObservableObject {
         // fails silently. Asked when it is noted: what is in use by then.
         func unavailable() -> String {
             "That version is no longer available."
-                + (isInUseThere(id) ? " \(stillInUse(id))" : "")
+                + (isFinishedFileThere(id) ? " \(stillInUse(id))" : "")
         }
         let report: @Sendable (Double) -> Void = { [weak self] fraction in
             Task { @MainActor in

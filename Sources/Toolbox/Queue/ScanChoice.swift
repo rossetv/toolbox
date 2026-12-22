@@ -34,3 +34,68 @@ enum ScanPreference: String, CaseIterable {
         defaults.removeObject(forKey: Self.rebuildWithoutAskingKey)
     }
 }
+
+/// One version of a finished file, and what choosing it would take, known before it is chosen.
+struct VersionFact: Equatable {
+    enum State: Equatable {
+        /// Its file is there.
+        case held
+        /// Its file has gone and choosing it makes it, or copies it, again.
+        case remake
+        /// Its file has gone and choosing it cannot bring it back. `remakeAt` is the quality that,
+        /// chosen for the file, would make it again.
+        case lost(remakeAt: CompressPreset?)
+        /// The original it would come from has been moved or deleted.
+        case originalGone
+        /// The original it would be made from has been replaced or edited.
+        case originalChanged
+    }
+
+    let key: VersionCardKey
+    let version: FileVersion
+    let name: String
+    /// The quality, where the name does not already say it.
+    let quality: String?
+    let state: State
+    /// Made from the original before it changed. For the original itself: the file in its place is
+    /// no longer the one the version in use was made from.
+    let isFromAnotherOriginal: Bool
+}
+
+extension QueueViewModel {
+    /// The versions of a finished file, in the order they are offered. This looks at the disk for
+    /// each: take it when a view opens, after a switch or when the app comes forward, never as it
+    /// draws.
+    func versionFacts(for job: ToolJob) -> [VersionFact] {
+        guard let row = versions(for: job) else { return [] }
+        let original = FileStamp(job.url)
+        return row.cards.map { key, version in
+            let name = row.name(of: version)
+            let quality = version.variant == .original || name == version.preset.title
+                ? nil : version.preset.title
+            let madeFrom = key == .originalReference ? row.shipped : version
+            return VersionFact(key: key, version: version, name: name, quality: quality,
+                               state: state(of: key, version, in: row, job: job, original: original),
+                               isFromAnotherOriginal: madeFrom?.isFromAnotherOriginal(than: original) ?? false)
+        }
+    }
+
+    private func state(of key: VersionCardKey, _ version: FileVersion, in row: RowVersions, job: ToolJob,
+                       original: FileStamp?) -> VersionFact.State {
+        if key == .originalReference { return original == nil ? .originalGone : .held }
+        if FileManager.default.fileExists(atPath: version.url.path) { return .held }
+        if key == .shipped { return .lost(remakeAt: nil) }
+        guard original != nil else { return .originalGone }
+        if version.isFromAnotherOriginal(than: original) { return .originalChanged }
+        // A copy of the original is taken again from either slot.
+        if version.variant == .original { return .remake }
+        if key == .runnerUp {
+            // The file's own setting can have ruled the rebuild out since.
+            let isRuledOut = version.variant == .mrc && overrides[job.id]?.rebuildScan == false
+            return isRuledOut ? .lost(remakeAt: nil) : .remake
+        }
+        // Only another change of quality makes a previous version again.
+        let canBeAsked = version.preset != row.rowPreset && !isFutileAttempt(job.id, at: version.preset)
+        return .lost(remakeAt: canBeAsked ? version.preset : nil)
+    }
+}
