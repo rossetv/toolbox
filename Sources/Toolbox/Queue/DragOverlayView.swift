@@ -24,11 +24,24 @@ struct DragOverlayView: View {
     private var overflow: Int { max(0, fileCount - 3) }
     private static let restTilts: [Double] = [-9, 3, 12]
 
+    /// Opaque, so the screen underneath never reads through. Drawn apart from the content, which
+    /// may only show while this fully covers: it comes in after the backdrop and leaves before it.
+    static var backdrop: some View {
+        Theme.Colors.surface.overlay(Theme.Colors.accent.opacity(0.05))
+    }
+
+    private static let fadeIn = 0.1
+    private static let fadeOut = 0.08
+
+    static let backdropFade = AnyTransition.asymmetric(
+        insertion: .opacity.animation(.easeOut(duration: fadeIn)),
+        removal: .opacity.animation(.easeIn(duration: fadeIn).delay(fadeOut)))
+    static let contentFade = AnyTransition.asymmetric(
+        insertion: .opacity.animation(.easeOut(duration: fadeIn).delay(fadeIn)),
+        removal: .opacity.animation(.easeOut(duration: fadeOut)))
+
     var body: some View {
         ZStack {
-            // Nearly opaque: the queue underneath has text where this screen puts its own.
-            Theme.Colors.surface.opacity(0.97)
-            Theme.Colors.accent.opacity(0.05)
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8]))
                 .foregroundStyle(Theme.Colors.accent.opacity(isPulsing || reduceMotion ? 1 : 0.55))
@@ -111,7 +124,8 @@ struct DragOverlayView: View {
 #Preview("Drag-over – 1/2/3/6 files") {
     HStack(spacing: 0) {
         ForEach([1, 2, 3, 6], id: \.self) { count in
-            DragOverlayView(fileCount: count).frame(width: 240, height: 300)
+            DragOverlayView(fileCount: count).background(DragOverlayView.backdrop)
+                .frame(width: 240, height: 300)
         }
     }
 }
