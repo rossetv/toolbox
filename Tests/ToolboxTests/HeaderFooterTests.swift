@@ -145,6 +145,15 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertTrue(RecentBatchesSheet.subtitle(for: stopped).contains("stopped"))
     }
 
+    func testAFewBytesAreNotCalledASaving() {
+        let entry = HistoryBatch(folderName: "Contracts", folderURL: URL(fileURLWithPath: "/files/Contracts"),
+                                 fileCount: 1, presetTitle: "Balanced", compressOn: true, ocrOn: false,
+                                 savedBytes: 2, searchableCount: 0, partial: false, problem: false,
+                                 cancelled: false)
+
+        XCTAssertFalse(EmptyStateView.subtitle(for: entry).contains("smaller"))
+    }
+
     func testAStoppedRunSaysItStoppedOnlyOnce() {
         let stopped = batch(cancelled: true, note: "cancelled, 2 not started")
 

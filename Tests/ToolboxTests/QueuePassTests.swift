@@ -1899,7 +1899,7 @@ final class QueuePassTests: XCTestCase {
 
         let recorded = try XCTUnwrap(env.history.batches.first)
         XCTAssertEqual(recorded.successCount, 1)
-        XCTAssertEqual(recorded.failureNote, "cancelled, one not started")
+        XCTAssertEqual(recorded.failureNote, "cancelled, 3 not started")
     }
 
     func testASkippedFileDroppedAgainDuringARunIsProcessedByIt() async throws {

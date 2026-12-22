@@ -112,7 +112,7 @@ struct EmptyStateView: View {
         }
         if batch.cancelled { parts.append("stopped") }
         let note = batch.noteBesideStopped ?? (batch.problem ? "needs attention" : nil)
-        if batch.savedBytes > 0 {
+        if batch.hasSaving {
             parts.append("\(QueueByteFormat.string(batch.savedBytes)) smaller")
         } else if note == nil, !batch.cancelled {
             parts.append(batch.searchableCount > 0 ? "made searchable" : "no change")

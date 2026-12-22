@@ -801,7 +801,7 @@ final class QueueViewModel: ObservableObject {
         var searchable: Bool
         var partial: Bool
         var unread: Bool
-        /// The most of this file's saving the lifetime total holds.
+        /// The most of this file's saving that entries, and so the lifetime total, hold.
         var credited = 0
     }
     private(set) var counted: [ToolJob.ID: Counted] = [:]
@@ -809,8 +809,10 @@ final class QueueViewModel: ObservableObject {
     private var cutShortEntries: Set<UUID> = []
 
     private func count(_ job: ToolJob, _ outcome: RowOutcome, in entry: UUID) -> Counted {
-        // Floored at zero: a file that grew with its text must not take from the others' savings.
-        let saved = displayedSizes(for: job).map { max(0, $0.before - $0.after) } ?? 0
+        // Nothing for a saving too small to mention, or for a file that grew with its text.
+        let saved = displayedSizes(for: job).flatMap {
+            SettledList.saving(before: $0.before, after: $0.after) == nil ? nil : $0.before - $0.after
+        } ?? 0
         let searchable: Bool
         if let row = versionStore.versions(for: job.id) {
             searchable = Self.madeSearchable(row)
@@ -833,7 +835,7 @@ final class QueueViewModel: ObservableObject {
         // The total follows a correction, but never takes the same saving twice.
         new.credited = old.credited > old.saved ? max(old.credited, new.saved) : new.saved
         counted[id] = new
-        batch.savedBytes += new.saved - old.saved
+        batch.savedBytes = max(0, batch.savedBytes + new.credited - old.credited)
         batch.searchableCount += (new.searchable ? 1 : 0) - (old.searchable ? 1 : 0)
         let rows = counted.values.filter { $0.entry == batch.id }
         batch.partial = rows.contains(where: \.partial)
@@ -843,15 +845,15 @@ final class QueueViewModel: ObservableObject {
             batch.failureNote = batch.noteBesideStopped
             batch.cancelled = false
         }
-        history.amend(batch, lifetimeChange: new.credited - old.credited)
+        history.amend(batch)
     }
 
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
     /// own tail clears them.
     ///
-    /// The files and the saving are those of every row the run took on, redone and resumed ones
-    /// included. The lifetime total gains only what an earlier entry had not counted. A pass with
-    /// no freshly queued rows is not a new batch and records nothing.
+    /// The files are those of every row the run took on, redone and resumed ones included. The
+    /// saving is only what no earlier entry holds, so each file's is in one entry. A pass with no
+    /// freshly queued rows is not a new batch and records nothing.
     /// Returns the rows the new entry counts: none when it records nothing.
     private func recordBatchHistory(skipped: Int) -> Set<ToolJob.ID> {
         guard let settings = lockedRun, let batchStart = batchStartTime else { return [] }
@@ -908,17 +910,21 @@ final class QueueViewModel: ObservableObject {
         counted.merge(rows) { _, new in new }
         // A file stopped part way is as unfinished as one never started.
         if successCount + failures.count < runIDs.count { cutShortEntries.insert(entry) }
+        // What the list calls not started is every new file left waiting, under way or not. Only
+        // with none of those is it the redos and reads that never began.
+        let left = runQueuedIDs.filter { id in
+            !runSkipped.contains(id) && jobsByID[id].map(isStillQueued) == true
+        }.count
         history.record(HistoryBatch(
             id: entry, folderName: folderURL.lastPathComponent, folderURL: folderURL,
             fileCount: runIDs.count,
             presetTitle: settings.compressOn ? settings.preset.title : nil,
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
-            savedBytes: rows.values.reduce(0) { $0 + $1.saved }, searchableCount: searchableCount,
+            savedBytes: gain, searchableCount: searchableCount,
             successCount: successCount,
             failureNote: batchNote(failures: failures, skipped: skipped,
-                                   notStarted: neverStarted.count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled),
-                       lifetimeGain: gain)
+                                   notStarted: left > 0 ? left : neverStarted.subtracting(runQueuedIDs).count),
+            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
         return Set(rows.keys)
     }
 

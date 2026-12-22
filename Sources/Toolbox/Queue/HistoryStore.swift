@@ -49,6 +49,9 @@ struct HistoryBatch: Codable, Identifiable, Equatable {
     /// one file — see `QueueViewModel`'s recording site.
     var cancelled: Bool
 
+    /// Whether the saving is worth naming: entries written before could hold a few bytes.
+    var hasSaving: Bool { savedBytes >= 1_000 }
+
     /// The note without "cancelled", which a line that already says "stopped" must not repeat.
     var noteBesideStopped: String? {
         guard cancelled, let failureNote else { return failureNote }
@@ -199,21 +202,20 @@ final class HistoryStore: ObservableObject {
     /// Record a completed (or cancelled-but-banked) batch: prepend (newest-first), trim to the
     /// retention cap, and fold its saving into the lifetime counter — which never shrinks here,
     /// even past the cap, because the counter is a running total, not a sum over `batches`.
-    /// `lifetimeGain` is less than the batch's saving when some of it was counted before.
-    func record(_ batch: HistoryBatch, lifetimeGain: Int? = nil) {
+    func record(_ batch: HistoryBatch) {
         batches.insert(batch, at: 0)
         if batches.count > Self.retentionLimit {
             batches.removeLast(batches.count - Self.retentionLimit)
         }
-        lifetimeSavedBytes += lifetimeGain ?? batch.savedBytes
+        lifetimeSavedBytes += batch.savedBytes
         persist()
     }
 
-    /// Puts a corrected entry in place of the one with its id. The lifetime total moves by
-    /// `lifetimeChange`, which differs from the entry's own change when some was counted before.
-    func amend(_ batch: HistoryBatch, lifetimeChange: Int) {
+    /// Puts a corrected entry in place of the one with its id. The lifetime total moves by the
+    /// difference in their savings.
+    func amend(_ batch: HistoryBatch) {
         guard let index = batches.firstIndex(where: { $0.id == batch.id }) else { return }
-        lifetimeSavedBytes = max(0, lifetimeSavedBytes + lifetimeChange)
+        lifetimeSavedBytes = max(0, lifetimeSavedBytes + batch.savedBytes - batches[index].savedBytes)
         batches[index] = batch
         persist()
     }

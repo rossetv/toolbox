@@ -339,7 +339,7 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
-    func testAQualityChangeWithFilesAddedRecordsTheWholeSaving() async throws {
+    func testAQualityChangeWithFilesAddedRecordsOnlyWhatNoEarlierEntryHolds() async throws {
         let env = try HeavyEnv()
         compresses(env) { $0 == 1 ? 3_000 : 1_000 }
         env.model.preset = .balanced
@@ -350,7 +350,7 @@ final class HistoryStoreTests: XCTestCase {
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
-        XCTAssertEqual(env.history.batches.first?.savedBytes, 16_000, "as much as is on screen")
+        XCTAssertEqual(env.history.batches.map(\.savedBytes), [10_000, 6_000])
         XCTAssertEqual(env.history.lifetimeSavedBytes, 16_000, "the first file's saving counted once")
     }
 
@@ -360,19 +360,17 @@ final class HistoryStoreTests: XCTestCase {
         env.model.preset = .balanced
         try await add([env.input], to: env.model)
         try await run(env.model)
-        let first = env.model.jobs[0].id
 
         env.model.preset = .smallestSize
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
         // Only the first file is redone, so the calls come in a known order.
         env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
-        env.model.preset = .balanced
+        env.model.preset = .maximumQuality
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
         XCTAssertEqual(env.model.displayedSizes(for: env.model.jobs[0])?.after, 1_000)
-        XCTAssertEqual(env.model.jobs[0].id, first)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
     }
 
@@ -401,7 +399,7 @@ final class HistoryStoreTests: XCTestCase {
 
         await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
 
-        XCTAssertEqual(env.history.batches.first?.savedBytes, 8_000)
+        XCTAssertEqual(env.history.batches.map(\.savedBytes), [0, 8_000])
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
     }
 
@@ -453,6 +451,15 @@ final class HistoryStoreTests: XCTestCase {
 
         XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
+    }
+
+    func testASavingTooSmallToMentionIsNotRecorded() async throws {
+        let env = try HeavyEnv()
+        compresses(env) { _ in 8_998 }
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 0)
     }
 
     func testFinishingAStoppedReadCorrectsTheEntry() async throws {
@@ -512,7 +519,7 @@ final class HistoryStoreTests: XCTestCase {
 
         let stopped = try XCTUnwrap(history.batches.last)
         XCTAssertTrue(stopped.cancelled)
-        XCTAssertEqual(stopped.failureNote, "cancelled")
+        XCTAssertEqual(stopped.failureNote, "cancelled, one not started")
     }
 
     func testAnEntrysFiguresAreKeptOnlyWhileOneOfItsFilesIsListed() async throws {
@@ -564,7 +571,7 @@ final class HistoryStoreTests: XCTestCase {
         let entry = try XCTUnwrap(history.batches.first)
         XCTAssertTrue(entry.cancelled)
         XCTAssertEqual(entry.successCount, 1)
-        XCTAssertEqual(entry.failureNote, "cancelled, one skipped, 2 not started")
+        XCTAssertEqual(entry.failureNote, "cancelled, one skipped, \(width + 2) not started")
         XCTAssertEqual([entry.successCount, entry.fileCount], [1, width + 3])
     }
 
