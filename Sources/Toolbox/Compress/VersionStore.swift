@@ -75,6 +75,18 @@ struct RowVersions: Equatable {
     /// the row has no evidence for.
     var searchableByCard: [VersionCardKey: Bool] = [:]
 
+    /// What a version is called. "Real paper" only beside a "Sharp text": any other compressed
+    /// version goes by its quality.
+    func name(of version: FileVersion) -> String {
+        switch version.variant {
+        case .original: return "Original"
+        case .mrc: return "Sharp text"
+        case .plain:
+            let hasSharpText = [shipped, runnerUp, previous].contains { $0?.variant == .mrc }
+            return hasSharpText ? "Real paper" : version.preset.title
+        }
+    }
+
     /// The row's preset (R1): the shipped version's where one exists, else the last attempt's.
     var rowPreset: CompressPreset { shipped?.preset ?? lastAttemptPreset }
 

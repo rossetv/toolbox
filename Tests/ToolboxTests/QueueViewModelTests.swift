@@ -852,7 +852,7 @@ final class QueueViewModelTests: XCTestCase {
         // The failed switch is an explicit button press that must not fail silently (R12) — the
         // row keeps a note explaining it, exactly like the instant-swap path's own failure message.
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed. \u{201C}Rebuilt\u{201D} is still the version in use. Try again.")
+                       "Switch failed. \u{201C}Sharp text\u{201D} is still the version in use. Try again.")
     }
 
     /// A re-run switch that DOES land must clear any stale failure note left by a previous
@@ -1655,7 +1655,7 @@ final class QueueViewModelTests: XCTestCase {
         // for the run's duration, R9) — the load-bearing check here is `recompressErrors` itself,
         // not the derived arming state.
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Real paper\u{201D} is still the version in use.",
                        "the failed switch's note must survive the SAME press's compress() call")
 
         // Let the armed row's own recompress (which the same press just started) actually land,
@@ -1663,7 +1663,7 @@ final class QueueViewModelTests: XCTestCase {
         try Fixtures.denyingNewEntries(false, at: outputFolder)
         try await waitUntil(timeout: 5) { !model.isRunning }
         XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Real paper\u{201D} is still the version in use.",
                        "and survive to the run's end too")
     }
 
@@ -2718,7 +2718,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.shipped?.bytes, 700, "nothing moved: the row still ships the Smallest result")
         XCTAssertEqual(try fileSize(deliveredURL), 700)
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Real paper\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
 
         // Retry once the folder takes new entries again. It must go through — which is also the
@@ -2738,8 +2738,11 @@ final class QueueViewModelTests: XCTestCase {
         let env = try HeavyEnv()
         let model = env.model
         env.stub.script = { call, _ in
-            .init(outcome: .compressed(before: 9_000, after: call == 1 ? 3_000 : 2_000),
-                  shippedBytes: call == 1 ? 3_000 : 2_000, runnerUpBytes: nil)
+            let bytes = call == 1 ? 3_000 : 2_000
+            return .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: bytes,
+                                             compress: .compressed(before: 9_000, after: bytes),
+                                             shippedVariant: .mrc),
+                         shippedBytes: bytes, runnerUpBytes: nil)
         }
         try await env.addRow()
         model.compress()
@@ -2754,8 +2757,9 @@ final class QueueViewModelTests: XCTestCase {
 
         await model.useVersion(.previous, for: job)
 
-        let kept = VersionsPopoverContent.cardTitle(bytes: 2_000, variant: .plain)
-        XCTAssertEqual(model.recompressErrors[job.id], "Can’t save to “out”: no permission. “\(kept)” is still the version in use.")
+        let size = ByteCountFormatter.string(fromByteCount: 2_000, countStyle: .file)
+        XCTAssertEqual(model.recompressErrors[job.id],
+                       "Can’t save to “out”: no permission. “Sharp text · \(size)” is still the version in use.")
     }
 
     func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
@@ -2805,7 +2809,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.versions(for: job)?.runnerUp?.url, runnerUpURL,
                        "the record must survive too, or the version is unreachable and then swept")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Can’t save to “out”: no permission. \u{201C}Rebuilt\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Sharp text\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
     }
 

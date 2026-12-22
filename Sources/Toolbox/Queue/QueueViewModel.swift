@@ -4127,12 +4127,12 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
     }
 
-    /// The version in use as the versions menu names it, with its size where another shares the name.
+    /// The version in use by name, with its size where another shares the name.
     private func keptName(_ id: ToolJob.ID) -> String {
         guard let row = versionStore.versions(for: id), let shipped = row.shipped else { return "current" }
-        let isShared = [row.runnerUp, row.previous].contains { $0?.variant == shipped.variant }
-        return isShared ? VersionsPopoverContent.cardTitle(bytes: shipped.bytes, variant: shipped.variant)
-            : VersionsPopoverContent.name(of: shipped.variant)
+        let name = row.name(of: shipped)
+        guard [row.runnerUp, row.previous].contains(where: { $0.map(row.name(of:)) == name }) else { return name }
+        return "\(name) · \(ByteCountFormatter.string(fromByteCount: Int64(shipped.bytes), countStyle: .file))"
     }
 
     private func stillInUse(_ id: ToolJob.ID) -> String {
