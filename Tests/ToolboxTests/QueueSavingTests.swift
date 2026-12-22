@@ -713,13 +713,18 @@ final class QueueSavingTests: XCTestCase {
 
     /// A one-page PDF with one field, of the kind named.
     private func form(_ field: String = "Tx") throws -> Data {
+        try form(objects: ["<< /Type /Annot /Subtype /Widget /FT /\(field) /T (field) "
+                           + "/Rect [ 72 700 300 720 ] >>"])
+    }
+
+    /// A one-page PDF whose form lists the first of `objects`, numbered from 4.
+    private func form(objects: [String]) throws -> Data {
         try Data(contentsOf: Fixtures.rawPDF([
             Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [ 4 0 R ] >> >>"),
             Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"),
-            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Annots [ 4 0 R ] >>"),
-            Fixtures.rawObject(4, "<< /Type /Annot /Subtype /Widget /FT /\(field) /T (field) "
-                               + "/Rect [ 72 700 300 720 ] >>"),
-        ], root: 1, name: "form"))
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] >>"),
+        ] + objects.enumerated().map { Fixtures.rawObject($0.offset + 4, $0.element) },
+                                             root: 1, name: "form"))
     }
 
     /// A finished row for `source`, whose new file holds `result`.
@@ -758,6 +763,33 @@ final class QueueSavingTests: XCTestCase {
             let desk = try await compressed(source, to: result)
 
             XCTAssertFalse(words(desk).contains("form fields"), words(desk))
+        }
+    }
+
+    func testNestedSignaturesAndPushButtonsAreNotFieldsToFillIn() async throws {
+        let forms = [
+            ["<< /FT /Sig /T (parent) /Kids [ 5 0 R ] >>", "<< /Parent 4 0 R /T (child) >>"],
+            ["<< /T (parent) /Kids [ 5 0 R ] >>", "<< /Parent 4 0 R /T (child) /FT /Sig >>"],
+            ["<< /FT /Btn /Ff 65536 /T (button) >>"],
+            ["<< /FT /Btn /Ff 65536 /T (parent) /Kids [ 5 0 R ] >>", "<< /Parent 4 0 R >>"],
+            ["<< /T (loop) /Kids [ 4 0 R ] >>"],
+        ]
+        for objects in forms {
+            let desk = try await compressed(try form(objects: objects), to: try plain)
+
+            XCTAssertFalse(words(desk).contains("form fields"), "\(objects): \(words(desk))")
+        }
+    }
+
+    func testAFieldThatTakesItsKindFromItsParentIsOneToFillIn() async throws {
+        let forms = [
+            ["<< /FT /Tx /T (parent) /Kids [ 5 0 R ] >>", "<< /Parent 4 0 R /T (child) >>"],
+            ["<< /FT /Btn /T (tick) >>"],
+        ]
+        for objects in forms {
+            let desk = try await compressed(try form(objects: objects), to: try plain)
+
+            XCTAssertTrue(words(desk).contains("form fields"), "\(objects): \(words(desk))")
         }
     }
 
