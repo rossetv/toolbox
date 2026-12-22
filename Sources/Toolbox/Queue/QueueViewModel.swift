@@ -1089,7 +1089,8 @@ final class QueueViewModel: ObservableObject {
     /// not a delivery decision, so an absent analysis just reads as "assume no rebuild" — the
     /// same "Compressing…" a born-digital document gets.
     private func attemptsScanRebuild(for id: ToolJob.ID) -> Bool {
-        guard let contentType = analyses[id]?.contentType else { return false }
+        guard let contentType = analyses[id]?.contentType,
+              inspections[id]?.canRebuild(contentType) != false else { return false }
         if contentType == .scanBilevel { return true }
         return contentType == .scanColour
             && (overrides[id]?.rebuildScan ?? true)
@@ -1700,6 +1701,7 @@ final class QueueViewModel: ObservableObject {
             var pageCount: Int?
             var hasTextLayer: Bool?
             var problem: RowProblem?
+            var rebuildable: Set<PDFContentType>?
             do {
                 switch try OpenGuard.inspect(url) {
                 case .ok(let count):
@@ -1707,6 +1709,7 @@ final class QueueViewModel: ObservableObject {
                     // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
                     // without re-parsing the document once per page.
                     hasTextLayer = try? PDFService().pageHasText(url, index: 0)
+                    rebuildable = RowInspection.rebuildableKinds(of: url)
                 case .encrypted:
                     problem = .locked
                 case .corrupt:
@@ -1717,14 +1720,16 @@ final class QueueViewModel: ObservableObject {
                 // all; only the first is a "moved or renamed" story.
                 problem = FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing
             }
-            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem)
+            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem,
+                            rebuildable: rebuildable)
             await MainActor.run { [weak self] in
                 guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url })
                 else { return }   // the row was removed, or rebound onto a different file
                 self.inspections[id] = RowInspection(pageCount: resolved.pageCount,
                                                      hasTextLayer: resolved.hasTextLayer,
                                                      contentType: self.analyses[id]?.contentType,
-                                                     problem: resolved.problem)
+                                                     problem: resolved.problem,
+                                                     rebuildable: resolved.rebuildable)
                 self.publishJobsSoon()
             }
         }
@@ -3431,6 +3436,7 @@ final class QueueViewModel: ObservableObject {
            let classification = analysis.contentType ?? (shipped.variant == .mrc ? .scanColour : nil) {
             let targetWantsMRC = (overrides[job.id]?.rebuildScan ?? true)
                 && classification == .scanColour && target != .maximumQuality
+                && inspections[job.id]?.canRebuild(.scanColour) != false
             let shippedWasMRC = shipped.variant == .mrc
             if targetWantsMRC == shippedWasMRC {
                 // Qualities are measured one at a time: the shipped one's figure may still be coming.
