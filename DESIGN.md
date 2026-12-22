@@ -459,7 +459,8 @@ reads "Stopping…" from the press until the run has stopped. Below: a full-widt
 {n} of {m}", "{time} left") or **queued** (meta "Waiting its turn", the file's size).
 Footer: "{total} saved so far" (`bodyStrong`) / "Toolbox works several files at once on
 your Mac's fastest cores." (`textTertiary` — see §11); a `SecondaryButton` "Cancel".
-Finished files are banked at once, not held to the end of the run.
+Finished files are banked at once, not held to the end of the run. Text still owed to
+finished files is read from the start of the run, beside the new files.
 
 ### 06 — Finished
 

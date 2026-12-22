@@ -271,6 +271,8 @@ final class QueueViewModel: ObservableObject {
 
     /// The phase-2 task group's handle, so an in-flight recompress is cancelled too.
     private var recompressTask: Task<Void, Never>?
+    /// The resumed reads', which run beside the other phases.
+    private var readTask: Task<Void, Never>?
     /// The rebuilds of a version that has gone, so that they stop with everything else.
     private var rebuildTasks: [ToolJob.ID: Task<Void, Never>] = [:]
     /// Run-scoped cancellation flag, set by `cancel()` and cleared at the START of every run (R9).
@@ -1830,7 +1832,9 @@ final class QueueViewModel: ObservableObject {
         let entering = queue.jobs.filter { enteringRunIDs.contains($0.id) }
         runWeights = Dictionary(uniqueKeysWithValues: entering.map { ($0.id, weight(of: $0)) })
         isRunning = true
-        // From the start, or a row would read as given up on until the other work is done.
+        // Each read takes a place of the run's width, so that no more runs at once than without them.
+        holdLanes(forReads: unread.count)
+        // From the start, or a row would read as given up on until its read begins.
         for id in unread {
             recompressProgress[id] = 0
             legSpans[id] = LegSpan(leg: .waitingToRead, start: 0, width: 1, began: Date())
@@ -1842,6 +1846,8 @@ final class QueueViewModel: ObservableObject {
             let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = {
                 try await self.runPass($0, engine: engine, report: $1)
             }
+            // The reads owed are not kept waiting by the rest.
+            async let reads: Void = runReadPhase(unread)
             await queue.run(pass, skipping: runSkipped)
             // Phase 2 — the armed rows, through the engine directly. SERIALISED after phase 1, not
             // alongside it: running both mechanisms at once would put 2 × the batch width of gs
@@ -1850,7 +1856,7 @@ final class QueueViewModel: ObservableObject {
             // `runRecompressPhase` opens with the `runCancelled` guard, which is what makes a
             // cancel landing during phase 1 stop the run here instead of starting phase 2.
             await runRecompressPhase(plans, engine: engine)
-            await runReadPhase(unread)
+            await reads
             // Files added after the queue's pass had ended are still this run's to process. A
             // version still being put in place is waited for, so the history records what was
             // delivered.
@@ -1923,6 +1929,7 @@ final class QueueViewModel: ObservableObject {
         isStopping = isRunning
         queue.cancel()          // unwinds the queue's own task
         recompressTask?.cancel()// unwinds recompresses already in flight
+        readTask?.cancel()
         for task in rebuildTasks.values { task.cancel() }
     }
 
@@ -2440,12 +2447,17 @@ final class QueueViewModel: ObservableObject {
         let task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
                 var iterator = plans.makeIterator()
-                func launchNext() {
-                    guard !Task.isCancelled, let plan = iterator.next() else { return }
-                    group.addTask { await self?.recompress(plan, engine: engine) }
+                var running = 0
+                while true {
+                    // Asked each time: a read that ends gives its place back.
+                    let width = await self?.freeLanes ?? 1
+                    while running < width, !Task.isCancelled, let plan = iterator.next() {
+                        running += 1
+                        group.addTask { await self?.recompress(plan, engine: engine) }
+                    }
+                    guard await group.next() != nil else { break }
+                    running -= 1
                 }
-                for _ in 0..<max(1, SystemInfo.performanceCoreCount) { launchNext() }
-                while await group.next() != nil { launchNext() }
             }
         }
         recompressTask = task
@@ -2453,17 +2465,29 @@ final class QueueViewModel: ObservableObject {
         recompressTask = nil
     }
 
+    private var freeLanes: Int { max(1, SystemInfo.performanceCoreCount - queue.lanesHeld) }
+
+    private func holdLanes(forReads count: Int) {
+        queue.lanesHeld = min(count, Self.ocrConcurrency)
+    }
+
     /// The rows whose read was cancelled: the OCR leg alone, onto the files they already delivered.
     private func runReadPhase(_ ids: [ToolJob.ID]) async {
+        defer { holdLanes(forReads: 0) }
         guard !runCancelled, !ids.isEmpty else { return }
         let task = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
                 for id in ids { group.addTask { await self?.readText(id) } }
+                var left = ids.count
+                while await group.next() != nil {
+                    left -= 1
+                    await self?.holdLanes(forReads: left)
+                }
             }
         }
-        recompressTask = task
+        readTask = task
         await task.value
-        recompressTask = nil
+        readTask = nil
     }
 
     private func readText(_ id: ToolJob.ID) async {
