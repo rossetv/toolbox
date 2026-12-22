@@ -224,7 +224,7 @@ struct OCREngine {
         case .encrypted: throw OCRError.encrypted
         case .corrupt: throw OCRError.corrupt
         }
-        guard let doc = PDFDocument(url: input) else { throw OCRError.corrupt }
+        guard let doc = PDFDocument.inPageOrder(input) else { throw OCRError.corrupt }
         let count = doc.pageCount
         guard count > 0 else { throw OCRError.corrupt }
 
@@ -280,7 +280,7 @@ struct OCREngine {
     /// this is never asked to append an empty layer.
     func append(_ recognised: RecognisedDocument, to target: URL, output: URL) throws {
         let target = target.canonical
-        guard let doc = PDFDocument(url: target) else { throw OCRError.corrupt }
+        guard let doc = PDFDocument.inPageOrder(target) else { throw OCRError.corrupt }
         guard doc.pageCount == recognised.pageCount else { throw OCRError.validationFailed }
 
         var geometry: [Int: PageGeometry] = [:]

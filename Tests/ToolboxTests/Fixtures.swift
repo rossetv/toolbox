@@ -16,7 +16,7 @@ import PDFKit
 /// with a deterministic PRNG. **No personal documents, paths, names, or contents ever
 /// enter the test suite.** Extended across Phase 0 (image here in 0.2; the rest in 0.3).
 enum Fixtures {
-    enum FixtureError: Error { case contextCreation, imageRender, aclFailed }
+    enum FixtureError: Error { case contextCreation, imageRender, aclFailed, missingResource }
 
     /// Add or remove the ACL that lets a directory's existing entries be read and removed but no
     /// new ones be created — the deterministic stand-in for a read-only output/cache folder:
@@ -281,6 +281,127 @@ enum Fixtures {
             drawText("HELLO WORLD", in: ctx, at: CGPoint(x: 120, y: 240), font: font, color: .black)
         }
         return try embedImagePDF(image, name: "text-image.pdf")
+    }
+
+    /// Six made-up pages in a whole file with a wrong hint table, written by Ghostscript 10.07 with
+    /// "fast web view" on: PDFKit returns another page in place of page 5. Pages 1 and 2 are text,
+    /// the rest grey scans, and page N is `500 + 10 × N` points wide, so its width names it.
+    static func wrongPageOrderPDF() throws -> URL {
+        final class Marker {}
+        guard let stored = Bundle(for: Marker.self).url(forResource: "wrong-page-order",
+                                                        withExtension: "pdf") else {
+            throw FixtureError.missingResource
+        }
+        let url = try uniqueURL("wrong-page-order.pdf")
+        try FileManager.default.copyItem(at: stored, to: url)
+        return url
+    }
+
+    /// Three copies of the first page of `source`, in a page tree whose `/Count` says two when
+    /// `undercounted`. Both files are the same size.
+    static func threePagePDF(from source: URL, undercounted: Bool) throws -> URL {
+        let document = PDFDocument()
+        for index in 0..<3 {
+            guard let page = PDFDocument(url: source)?.page(at: 0) else { throw FixtureError.missingResource }
+            document.insert(page, at: index)
+        }
+        guard var data = document.dataRepresentation(),
+              let count = data.range(of: Data("/Count 3".utf8)) else { throw FixtureError.missingResource }
+        if undercounted { data.replaceSubrange(count, with: Data("/Count 2".utf8)) }
+        let url = try uniqueURL("three-pages.pdf")
+        try data.write(to: url)
+        return url.canonical
+    }
+
+    /// Six pages in two groups, where the first says two and holds three, so the total says five.
+    static func miscountedGroupPDF(padding: Int = 0) throws -> URL {
+        let page = "/MediaBox [ 0 0 612 792 ] /Resources << >> >>"
+        func group(_ first: Int, count: Int) -> String {
+            "<< /Type /Pages /Parent 2 0 R /Kids [ \(first) 0 R \(first + 1) 0 R \(first + 2) 0 R ] /Count \(count) >>"
+        }
+        return try rawPDF([
+            rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            rawObject(2, "<< /Type /Pages /Kids [ 3 0 R 4 0 R ] /Count 5 >>"),
+            rawObject(3, group(5, count: 2)),
+            rawObject(4, group(8, count: 3)),
+            rawStream(11, body: Data(repeating: 0x20, count: padding)),
+        ] + (5...10).map { rawObject($0, "<< /Type /Page /Parent \($0 < 8 ? 3 : 4) 0 R \(page)") },
+                          root: 1, name: "miscounted.pdf")
+    }
+
+    /// Two pages, one without a `/Type`, beside two groups that hold none.
+    static func emptyPageGroupsPDF() throws -> URL {
+        let page = "/Parent 2 0 R /MediaBox [ 0 0 612 792 ] /Resources << >> >>"
+        return try rawPDF([
+            rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            rawObject(2, "<< /Type /Pages /Kids [ 3 0 R 4 0 R 5 0 R 6 0 R ] /Count 2 >>"),
+            rawObject(3, "<< /Type /Page \(page)"),
+            rawObject(4, "<< /Type /Pages /Parent 2 0 R /Count 0 >>"),
+            rawObject(5, "<< /Type /Pages /Parent 2 0 R /Kids null /Count 0 >>"),
+            rawObject(6, "<< \(page)"),
+        ], root: 1, name: "empty-groups.pdf")
+    }
+
+    /// `source`, a file CoreGraphics wrote, with one file attached to the document as a whole under
+    /// each of `names`, as a portfolio when `portfolio`. When `missing`, the entry points at a file
+    /// that is not there.
+    static func attaching(_ contents: String, to source: URL, names: [String] = ["note.txt"],
+                          portfolio: Bool = false, missing: Bool = false) throws -> URL {
+        var data = try Data(contentsOf: source)
+        func last(_ pattern: String) throws -> Int {
+            let text = String(decoding: data, as: Unicode.ASCII.self)
+            let regex = try NSRegularExpression(pattern: pattern)
+            guard let match = regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
+                  let range = Range(match.range(at: 1), in: text), let value = Int(text[range]) else {
+                throw FixtureError.missingResource
+            }
+            return value
+        }
+        let size = try last(#"/Size (\d+)"#), root = try last(#"/Root (\d+) 0 R"#)
+        let pages = try last(#"/Pages (\d+) 0 R"#), previous = try last(#"startxref\s+(\d+)"#)
+        let entries = names.map { "(\($0)) \(size) 0 R" }.joined(separator: " ")
+        let collection = portfolio ? "/Collection << /Type /Collection /View /D >> " : ""
+        var sections = ""
+        for (number, body) in [
+            (root, "<< /Type /Catalog /Pages \(pages) 0 R \(collection)/Names << /EmbeddedFiles "
+                + "<< /Names [\(entries)] >> >> >>"),
+            (size, "<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F \(missing ? size + 9 : size + 1) 0 R >> >>"),
+            (size + 1, "<< /Type /EmbeddedFile /Length \(contents.utf8.count) >>\nstream\n"
+                + "\(contents)\nendstream"),
+        ] {
+            data.append(Data("\n".utf8))
+            sections += String(format: "%d 1\n%010d 00000 n \n", number, data.count)
+            data.append(Data("\(number) 0 obj\n\(body)\nendobj".utf8))
+        }
+        data.append(Data("\n".utf8))
+        let table = data.count
+        data.append(Data(("xref\n\(sections)trailer\n<< /Size \(size + 2) /Root \(root) 0 R "
+            + "/Prev \(previous) >>\nstartxref\n\(table)\n%%EOF\n").utf8))
+        let url = try uniqueURL("attached.pdf")
+        try data.write(to: url)
+        return url
+    }
+
+    /// The contents of the first file attached to the document at `url` as a whole.
+    static func attachedText(in url: URL) -> String? {
+        var names: CGPDFDictionaryRef?, tree: CGPDFDictionaryRef?, entries: CGPDFArrayRef?
+        var spec: CGPDFDictionaryRef?, files: CGPDFDictionaryRef?, stream: CGPDFStreamRef?
+        // Ghostscript puts the entries one level down, under /Kids.
+        func leaf(of tree: CGPDFDictionaryRef) -> CGPDFDictionaryRef {
+            var kids: CGPDFArrayRef?, first: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetArray(tree, "Kids", &kids), let kids,
+                  CGPDFArrayGetDictionary(kids, 0, &first), let first else { return tree }
+            return first
+        }
+        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names,
+              CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &tree), let tree,
+              CGPDFDictionaryGetArray(leaf(of: tree), "Names", &entries), let entries,
+              CGPDFArrayGetDictionary(entries, 1, &spec), let spec,
+              CGPDFDictionaryGetDictionary(spec, "EF", &files), let files,
+              CGPDFDictionaryGetStream(files, "F", &stream), let stream else { return nil }
+        var format = CGPDFDataFormat.raw
+        return CGPDFStreamCopyData(stream, &format).map { String(decoding: $0 as Data, as: UTF8.self) }
     }
 
     /// A user-password-protected PDF — opens locked (`PDFDocument.isLocked == true`).

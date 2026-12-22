@@ -29,6 +29,18 @@ enum CompressError: Error, LocalizedError {
     }
 }
 
+/// Compressing would lose the files attached to the PDF. Not a `CompressError`: the queue shows
+/// those as "Couldn't be compressed", and here the user needs the reason.
+struct AttachedFilesError: LocalizedError {
+    var errorDescription: String? { "Has files attached that compressing would lose. Left unchanged." }
+}
+
+/// PDFKit does not count every page the file holds, so a result missing some would pass as whole.
+/// Shown to the user the way `AttachedFilesError` is.
+struct DamagedPagesError: LocalizedError {
+    var errorDescription: String? { "Damaged: some of its pages would be lost. Left unchanged." }
+}
+
 /// A page attempt that cannot even fall back — the full-page render itself failed, so there is
 /// no JPEG to ship. Thrown by `mrcPage` and caught in `mrcCompress`, where it becomes a
 /// whole-document decline (D10): a hybrid missing one page is never composed.
@@ -143,6 +155,14 @@ struct CompressEngine {
         case .encrypted: throw CompressError.encrypted
         case .corrupt: throw CompressError.corrupt
         }
+        // Ghostscript turns a portfolio into one of its attached files, without the cover.
+        let source = PDFDocument(url: input)
+        if let source, source.isPortfolio, source.attachedFileCount > 0 {
+            throw AttachedFilesError()
+        }
+        if source?.holdsUncountedPages == true {
+            throw DamagedPagesError()
+        }
 
         let inputSize = Self.fileSize(input)
 
@@ -187,7 +207,12 @@ struct CompressEngine {
         let workOut = work.appendingPathComponent("out.pdf")
         try Self.namingAFullStartupDisk {
             try fm.createDirectory(at: work, withIntermediateDirectories: true)
-            try fm.copyItem(at: input, to: workIn)
+            // The rebuilds read the staged copy page by page, and it can be parked as the "original".
+            if PDFDocument.isLinearised(input), PDFDocument(url: input)?.hasMisplacedPages() == true {
+                try PDFDocument.dataWithoutHints(input).write(to: workIn)
+            } else {
+                try fm.copyItem(at: input, to: workIn)
+            }
         }
 
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
@@ -295,12 +320,18 @@ struct CompressEngine {
                 // gate is deliberate: hoisted, it would add a page-render pass to EVERY MRC document.
                 if mrcBytes < inputSize, await validatesOffPool(input: workIn, output: mrcURL) {
                     if mrcBytes < outputSize {
+                        // The gs output is about to be parked as a version to switch to, so it
+                        // passes the same check as one that ships.
+                        var gsIsLegitimate = outputSize < inputSize
+                        if gsIsLegitimate {
+                            gsIsLegitimate = await validatesOffPool(input: workIn, output: workOut)
+                        }
                         // The hybrid wins.
                         try Self.deliver(mrcURL, to: output)
                         // The losing version becomes the runner-up: a plain copy into the caller's
                         // cache slot, so an MRC-shipped document ALWAYS offers the switch (R7).
-                        // Normally that is the gs output; when gs itself bloated (≥ input) it is a
-                        // compress variant the withhold rule forbids offering — so the UNTOUCHED
+                        // Normally that is the gs output; when gs itself bloated (≥ input) or is
+                        // damaged, it is a variant that must not be offered — so the UNTOUCHED
                         // ORIGINAL is parked instead (`runnerUpBytes == before` is the marker the UI
                         // reads to label that card "Original"; it is not a compress artefact, so the
                         // withhold rule does not reach it — spec §6.4, DECISIONS 2026-07-24).
@@ -308,7 +339,6 @@ struct CompressEngine {
                         // failure must never fail the job; `RunnerUpStore` tolerates an absent file.
                         reportProgress(1.0)
                         mrcReport?(report)
-                        let gsIsLegitimate = outputSize < inputSize
                         if let alternateOutput {
                             try? fm.copyItem(at: gsIsLegitimate ? workOut : workIn, to: alternateOutput)
                         }
@@ -357,7 +387,14 @@ struct CompressEngine {
         guard try await offloadBlocking({ [validator] in
             try validator.validate(input: workIn, output: workOut, samplePages: 3)
         }) else {
-            throw namingAFullDisk(.validationFailed, in: work, inputSize: inputSize, stderr: result.stderr)
+            let failure = namingAFullDisk(.validationFailed, in: work, inputSize: inputSize, stderr: result.stderr)
+            // A full disk cuts the output short, which can also lose the attached files.
+            if failure is CompressError,
+               let before = PDFDocument(url: workIn), let after = PDFDocument(url: workOut),
+               !after.keepsAttachedFiles(of: before) {
+                throw AttachedFilesError()
+            }
+            throw failure
         }
 
         // 7. Deliver.
@@ -453,11 +490,9 @@ struct CompressEngine {
     /// Whether nothing about the document as a whole rules out rebuilding it as a black-and-white
     /// scan. A page can still decline once it is rendered.
     static func canRebuildBilevel(_ document: PDFDocument) throws -> Bool {
-        // The rebuild is a fresh document of bitmaps: bookmarks, annotations and form fields
-        // cannot be carried over.
-        guard (1...maxBilevelPages).contains(document.pageCount), document.outlineRoot == nil else {
-            return false
-        }
+        // The rebuild is a fresh document of bitmaps: annotations and form fields cannot be
+        // carried over.
+        guard carriesOver(document, maxPages: maxBilevelPages) else { return false }
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
             return document.page(at: $0)?.annotations.isEmpty == true
@@ -466,10 +501,7 @@ struct CompressEngine {
 
     /// The same question for the MRC hybrid rebuild of a colour scan.
     static func canRebuildMRC(_ document: PDFDocument) throws -> Bool {
-        // A fresh document again, so bookmarks would be lost.
-        guard (1...maxMRCPages).contains(document.pageCount), document.outlineRoot == nil else {
-            return false
-        }
+        guard carriesOver(document, maxPages: maxMRCPages) else { return false }
         // One complex page rules out the whole document before any rasterising, because the
         // fallback path rasterises and rasterising text is destruction.
         return try (0..<document.pageCount).allSatisfy {
@@ -477,6 +509,13 @@ struct CompressEngine {
             guard let page = document.page(at: $0) else { return false }
             return MRCClassifier.structure(of: page) == .simpleSingleImage
         }
+    }
+
+    /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
+    /// as a whole: every page, the bookmarks and the attached files.
+    private static func carriesOver(_ document: PDFDocument, maxPages: Int) -> Bool {
+        hasEveryPage(document, maxPages: maxPages)
+            && document.outlineRoot == nil && document.attachedFileCount == 0
     }
 
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil
@@ -496,11 +535,26 @@ struct CompressEngine {
         }) ?? false
     }
 
+    /// The document a rebuild reads page by page, or nil when it is too long or PDFKit may not
+    /// return all of its pages: the rebuild would lose those, and nothing after it could tell.
+    private static func rebuildSource(_ input: URL, maxPages: Int) -> PDFDocument? {
+        guard let document = PDFDocument(url: input),
+              hasEveryPage(document, maxPages: maxPages) else { return nil }
+        return PDFDocument.inPageOrder(input)
+    }
+
+    /// Short enough to rebuild, and PDFKit returns all of its pages. Asked before the slow check
+    /// of the page order.
+    private static func hasEveryPage(_ document: PDFDocument, maxPages: Int) -> Bool {
+        (1...maxPages).contains(document.pageCount) && document.hasSoundPageTree
+    }
+
     private func bilevelCompress(_ input: URL,
                                  preset: CompressPreset,
                                  to work: URL,
                                  progress: @escaping (Double) -> Void) async throws -> Int? {
-        guard let document = PDFDocument(url: input), try Self.canRebuildBilevel(document) else { return nil }
+        guard let document = Self.rebuildSource(input, maxPages: Self.maxBilevelPages),
+              try Self.canRebuildBilevel(document) else { return nil }
 
         // A searchable OCR text layer is carried over — extracted per page and re-embedded on the
         // rebuilt page (below) — because the common way a scan reaches Rung 2 with text is this
@@ -621,7 +675,8 @@ struct CompressEngine {
                      verifierOverride: ((MRCVerifier.Score) -> MRCVerifier.Score)? = nil,
                      progress: @escaping (Double) -> Void) async throws
                      -> (url: URL, bytes: Int, report: MRCDocumentReport)? {
-        guard let document = PDFDocument(url: input), try Self.canRebuildMRC(document) else { return nil }
+        guard let document = Self.rebuildSource(input, maxPages: Self.maxMRCPages),
+              try Self.canRebuildMRC(document) else { return nil }
 
         var pages: [MRCComposer.Page] = []
         var verdicts: [MRCPageVerdict] = []

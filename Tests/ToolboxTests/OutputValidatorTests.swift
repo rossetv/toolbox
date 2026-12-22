@@ -18,6 +18,55 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: input, output: output, samplePages: 2))
     }
 
+    /// The file is whole, so nothing else gives it away: only page 5 is not where it belongs.
+    func testOutputPDFKitWouldShowInTheWrongOrderFails() throws {
+        let output = try Fixtures.wrongPageOrderPDF()
+        XCTAssertFalse(try validator.validate(input: output, output: output, samplePages: 1))
+    }
+
+    /// Trees a damaged file can hold must neither hang the check nor fail a file that passed before.
+    func testUnusualPageTreesStillValidate() throws {
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"
+        let trees: [(name: String, objects: [String])] = [
+            ("a page listed twice", ["<< /Type /Pages /Kids [3 0 R 4 0 R 3 0 R] /Count 3 >>", page, page]),
+            ("a tree that holds itself", ["<< /Type /Pages /Kids [3 0 R 2 0 R] /Count 2 >>", page]),
+            ("nodes that double at every level",
+             ["<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 1 >>", page]
+                + (4..<64).map { "<< /Type /Pages /Kids [\($0 + 1) 0 R \($0 + 1) 0 R] /Count 0 >>" }
+                + ["<< /Type /Pages /Kids [] /Count 0 >>"]),
+        ]
+        for tree in trees {
+            let bodies = ["<< /Type /Catalog /Pages 2 0 R >>"] + tree.objects
+            let file = try Fixtures.rawPDF(bodies.enumerated().map { Fixtures.rawObject($0 + 1, $1) },
+                                           root: 1, name: "tree.pdf")
+            XCTAssertTrue(try validator.validate(input: file, output: file), tree.name)
+        }
+    }
+
+    func testOutputWithFewerAttachedFilesFails() throws {
+        let page = try Fixtures.bornDigitalPDF(pages: 1)
+        let two = try Fixtures.attaching("kept", to: page, names: ["a.txt", "b.txt"])
+        let one = try Fixtures.attaching("kept", to: page, names: ["a.txt"])
+        XCTAssertFalse(try validator.validate(input: two, output: one))
+        XCTAssertTrue(try validator.validate(input: two, output: two))
+    }
+
+    func testAFileAttachedToAPageMustComeThroughWhole() throws {
+        func file(_ contents: String) throws -> URL {
+            try Fixtures.rawPDF([
+                Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots [4 0 R] >>"),
+                Fixtures.rawObject(4, "<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS 5 0 R >>"),
+                Fixtures.rawObject(5, "<< /Type /Filespec /F (a.txt) /EF << /F 6 0 R >> >>"),
+                Fixtures.rawStream(6, body: Data(contents.utf8)),
+            ], root: 1, name: "note.pdf")
+        }
+        let input = try file("the whole file")
+        XCTAssertFalse(try validator.validate(input: input, output: file("the whole")))
+        XCTAssertTrue(try validator.validate(input: input, output: input))
+    }
+
     func testPageCountMismatchFails() throws {
         let input = try Fixtures.bornDigitalPDF(pages: 3)
         let output = try Fixtures.bornDigitalPDF(pages: 2)

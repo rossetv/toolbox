@@ -12,8 +12,8 @@ import Foundation
 ///
 /// This is a **concrete provisional baseline** (plan `[m1]`/`[m2]`, from the engine
 /// research): a base `-dPDFSETTINGS` level, explicit Bicubic colour/grey downsampling to a
-/// per-preset target DPI, font subsetting/compression, duplicate-image detection and
-/// `FastWebView`. Exact DPI and JPEG QFactor are retuned against the real corpus in Task S.2.
+/// per-preset target DPI, font subsetting/compression and duplicate-image detection.
+/// Exact DPI and JPEG QFactor are retuned against the real corpus in Task S.2.
 /// CMYK is converted to RGB on the two smaller presets and preserved on `maximumQuality`
 /// (avoids colour shift / broken print intent).
 enum CompressPreset: String, CaseIterable, Identifiable {
@@ -98,7 +98,11 @@ enum CompressPreset: String, CaseIterable, Identifiable {
             "-dSubsetFonts=true",
             "-dCompressFonts=true",
             "-dDetectDuplicateImages=true",
-            "-dFastWebView=true",
+            // Ghostscript's fast web view tables can be wrong for a file that mixes text and photos,
+            // and Apple's PDF code then shows one page in place of another.
+            "-dFastWebView=false",
+            // Otherwise pages are turned to suit the direction of most of their text.
+            "-dAutoRotatePages=/None",
         ]
         if convertCMYKToRGB {
             args.append("-dConvertCMYKImagesToRGB=true")
