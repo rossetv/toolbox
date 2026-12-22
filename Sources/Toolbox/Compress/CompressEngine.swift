@@ -221,12 +221,9 @@ struct CompressEngine {
         //    a greyscale scan that merely looks black-and-white can come out LARGER here, and
         //    binarising + CCITT G4 usually wins; but on a noisy or already-OCR'd scan gs's mono
         //    downsampling can beat CCITT, and racing the two is what keeps the smaller of them.
-        let arguments = preset.gsArguments()
-            + ["-sOutputFile=\(workOut.path)", "-c", preset.gsDistillerParams(), "-f", workIn.path]
-        let result: ProcessResult
-        do {
-            result = try await runner.allowing(pages: pageCount).run(
-                arguments: arguments,
+        let result = try await Self.inPlainWords {
+            try await runner.allowing(pages: pageCount).run(
+                arguments: Self.arguments(preset, output: workOut, input: workIn.path),
                 readPaths: [workIn],
                 writePaths: [work],
                 onProgress: { page in
@@ -234,10 +231,6 @@ struct CompressEngine {
                         reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
                     }
                 })
-        } catch GhostscriptError.timedOut(let seconds) {
-            throw Self.timedOut(after: seconds)
-        } catch GhostscriptError.launchFailed(let reason) {
-            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
         }
         // A cancel that landed while gs was running (or just as it finished) must produce nothing:
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
@@ -416,6 +409,71 @@ struct CompressEngine {
                           shippedVariant: .plain, runnerUp: parkedHybrid)
     }
 
+    /// Compresses a protected file into a new one in `folder`, locked the way the source is, and
+    /// returns it once the lock and the page count are proven. Its size and its content are not
+    /// compared with the source's. When this throws, it leaves no file.
+    ///
+    /// One Ghostscript pass opens, compresses and locks, so no unlocked copy is made here. The
+    /// rebuilds of scans, which write plain files, are not tried.
+    ///
+    /// - Parameters:
+    ///   - source: opened from a private copy, as gs cannot be given a path in the user's folders.
+    ///   - folder: private to the app.
+    func compress(_ source: LockedPDF,
+                  preset: CompressPreset,
+                  in folder: URL,
+                  progress: @escaping (Double) -> Void) async throws -> URL {
+        let script = try source.script()
+        let folder = folder.canonical
+        let output = folder.appendingPathComponent("\(UUID().uuidString).pdf")
+        let pageCount = source.document.pageCount
+        do {
+            let result = try await Self.inPlainWords {
+                try await runner.allowing(pages: pageCount).run(
+                    arguments: Self.arguments(preset, output: output, input: "-"),
+                    script: script,
+                    // gs opens its output again to set the lock, which takes reading it.
+                    readPaths: [source.url, output],
+                    writePaths: [folder],
+                    onProgress: { progress(min(1.0, Double($0) / Double(max(pageCount, 1)))) })
+            }
+            try Task.checkCancellation()
+            func namingAFullDisk(_ failure: CompressError) -> any Error {
+                self.namingAFullDisk(failure, in: folder, inputSize: Self.fileSize(source.url), stderr: result.stderr)
+            }
+            guard result.exitCode == 0 else {
+                throw namingAFullDisk(.ghostscriptFailed("exit \(result.exitCode)",
+                                                         summary: CompressError.validationFailed.errorDescription))
+            }
+            do {
+                try await offloadBlocking { try source.check(output) }
+            } catch {
+                // A full disk cuts the output short, which also loses its lock.
+                let failure = namingAFullDisk(.validationFailed)
+                throw failure is SaveFailure ? failure : error
+            }
+            try Task.checkCancellation()
+            return output
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
+    }
+
+    private static func arguments(_ preset: CompressPreset, output: URL, input: String) -> [String] {
+        preset.gsArguments() + ["-sOutputFile=\(output.path)", "-c", preset.gsDistillerParams(), "-f", input]
+    }
+
+    private static func inPlainWords(_ run: () async throws -> ProcessResult) async throws -> ProcessResult {
+        do {
+            return try await run()
+        } catch GhostscriptError.timedOut(let seconds) {
+            throw timedOut(after: seconds)
+        } catch GhostscriptError.launchFailed(let reason) {
+            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
+        }
+    }
+
     /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
     /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
     private static func deliver(_ staged: URL, to output: URL) throws {
@@ -454,7 +512,7 @@ struct CompressEngine {
     /// can take several times the input. With almost nothing free it can fail without a word.
     static func isDiskFull(free: Int, inputSize: Int, stderr: String) -> Bool {
         free < 50_000_000
-            || (free < inputSize * 4 && stderr.contains("on closing pdfwrite device"))
+            || (free < inputSize * 4 && stderr.contains(GhostscriptRunner.cutShortMessage))
     }
 
     private func namingAFullDisk(_ failure: CompressError, in work: URL, inputSize: Int,

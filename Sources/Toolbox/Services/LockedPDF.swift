@@ -5,17 +5,13 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
-import CoreGraphics
-import CryptoKit
 import Foundation
 import PDFKit
 
-/// A protected PDF, opened: it makes the unlocked copies the engines work on, and locks a finished
-/// file again the way this one is locked.
+/// A protected PDF, opened: it tells Ghostscript how to open the file and lock the result the same
+/// way, and proves that the result came out so.
 ///
-/// The engines, Ghostscript and `OutputValidator` must never be given a file that is still locked:
-/// they read it as blank pages and report success. Every copy made here is unlocked, so `folder`
-/// must be private to the app, and only what `seal` returns may leave it.
+/// PDFKit only reads here. What it locks loses attachments, tags and form data on some systems.
 struct LockedPDF {
 
     /// What a file asks of whoever opens it.
@@ -34,40 +30,24 @@ struct LockedPDF {
         enum Cipher: Equatable {
             case rc4(bits: Int)
             case aes(bits: Int)
-
-            fileprivate var strength: Int {
-                switch self {
-                case .rc4(let bits): return bits
-                case .aes(let bits): return 1000 + bits
-                }
-            }
         }
 
         /// Nil when unknown.
         var cipher: Cipher?
-        /// What someone without the owner password may do, or nil when unknown. PDFKit's own
-        /// `accessPermissions` misses some limits, such as "no changes" on its own.
-        var allowed: CGPDFAccessPermissions?
+        /// What someone without the owner password may do, or nil when unknown: the flags of `/P`, as
+        /// revision 3 of the lock reads them. PDFKit's own `accessPermissions` misses some limits,
+        /// such as "no changes" on its own.
+        var limits: Int32?
 
-        /// Whether a file from `seal` has a weaker lock than this one, or nil when unknown.
-        var sealIsWeaker: Bool? {
-            guard let cipher, let written = LockedPDF.writtenCipher else { return nil }
-            return cipher.strength > written.strength
+        /// Whether the result will have a weaker lock than this one, or nil when unknown. Ghostscript
+        /// writes RC4 with 128 bits, whatever the source had.
+        var resultIsWeaker: Bool? {
+            switch cipher {
+            case .aes: return true
+            case .rc4: return false
+            case nil: return nil
+            }
         }
-    }
-
-    /// Something of the document that PDFKit may leave behind when it writes a copy. Up to macOS 26
-    /// it draws every page anew, and drops much of what lies beside them.
-    enum Part: String, CaseIterable {
-        case form
-        case attachments
-        case bookmarks
-        case links
-        case notes = "notes and media"
-        case pageNumbers = "page numbering"
-        case tags = "accessibility tags"
-        case layers
-        case other = "document settings"
     }
 
     /// None of these holds the password.
@@ -77,12 +57,11 @@ struct LockedPDF {
         case wrongPassword
         /// A password was given for a file that opens without one, so nothing says it is right.
         case needsNoPassword
-        /// PDFKit refuses some correct passwords outside ASCII, and writes a file that opens for
-        /// anyone when asked to lock with one.
+        /// Outside printable ASCII, the locks disagree on how a password is written, and PDFKit
+        /// refuses some correct ones.
         case unusablePassword
-        case cannotCopy
-        /// This system's PDFKit cannot copy or lock the file without dropping these.
-        case wouldLose([Part])
+        /// The result would open with the first 32 characters alone, which the source does not.
+        case passwordTooLong
         case cannotLock
 
         var errorDescription: String? {
@@ -98,13 +77,9 @@ struct LockedPDF {
             case .unusablePassword:
                 return "Toolbox can't use a password with accents or letters from other alphabets. "
                     + "This file hasn't been changed."
-            case .cannotCopy:
-                return "Toolbox couldn't make a complete copy of this file to work on. "
-                    + "It hasn't been changed."
-            case .wouldLose(let parts):
-                return "Toolbox can't work on this file without losing its "
-                    + "\(parts.map(\.rawValue).formatted(.list(type: .and).locale(Locale(identifier: "en_GB")))). "
-                    + "It hasn't been changed."
+            case .passwordTooLong:
+                return "Toolbox can't lock the new file with a password this long. "
+                    + "This file hasn't been changed."
             case .cannotLock:
                 return "Toolbox couldn't lock the new file, so it wasn't saved. "
                     + "Your original hasn't been changed."
@@ -112,31 +87,41 @@ struct LockedPDF {
         }
     }
 
+    let url: URL
     /// The unlocked document, with every page at its own index.
     let document: PDFDocument
     private let password: String?
-    private let isProtected: Bool
-    /// Nil when the file has limits that could not be read, and so cannot be kept.
-    private let allowed: CGPDFAccessPermissions?
+    /// Nil when the file has no lock, or one whose limits could not be read, and so cannot be kept.
+    private let limits: Int32?
+
+    /// Whether the password is the owner's, which lifts the limits. Also true when the file has one
+    /// password for both.
+    var isOpenedByOwner: Bool { password != nil && document.permissionsStatus == .owner }
 
     /// - Parameter password: nil for a file that opens for anyone.
     init(opening url: URL, password: String? = nil) throws {
         if let password {
-            guard password.utf8.allSatisfy({ $0 < 0x80 }) else { throw Failure.unusablePassword }
+            guard password.utf8.allSatisfy((0x20...0x7E).contains) else { throw Failure.unusablePassword }
             guard !password.isEmpty else { throw Failure.wrongPassword }
         }
+        self.url = url.canonical
         self.password = password
         document = try Self.open(url, password: password)
-        isProtected = document.isEncrypted
-        // The owner password lifts the limits, and the result opens with that password alone.
-        if !document.isEncrypted || document.permissionsStatus == .owner {
-            allowed = Self.everything
-        } else if case .found(let lock) = Self.lock(of: url) {
-            allowed = lock.allowed.map(Self.writable)
-        } else {
-            allowed = nil
+        guard document.isEncrypted, case .found(let lock) = Self.lock(of: url) else {
+            limits = nil
+            return
+        }
+        limits = lock.limits
+        if let password, password.utf8.count > Self.maxPasswordBytes {
+            switch lock.cipher {
+            case .rc4, .aes(bits: 128): break
+            default: throw Failure.passwordTooLong
+            }
         }
     }
+
+    /// Every lock before AES-256 takes this much of a password and ignores the rest.
+    private static let maxPasswordBytes = 32
 
     static func protection(of url: URL) -> Protection {
         guard let document = PDFDocument(url: url) else { return .unknown }
@@ -153,123 +138,42 @@ struct LockedPDF {
         return document.isLocked ? .needsPassword(lock) : .limited(lock)
     }
 
-    // MARK: - Copies
+    // MARK: - Locking the result
 
-    /// A new file in `folder` that opens for anyone and keeps the whole document, or `.wouldLose`.
-    /// It is still encrypted, behind an owner password nobody knows, so nothing can be appended to it.
-    func openedCopy(in folder: URL) throws -> URL {
-        try Self.write(document, in: folder, options: Self.options(allowing: Self.everything),
-                       otherwise: .cannotCopy) { copy in
-            try Self.compare(try Self.open(copy, password: nil), with: document)
-        }
-    }
-
-    /// A new file in `folder` with no encryption at all, which text can be appended to.
+    /// The PostScript that makes Ghostscript lock what it writes, then open this file. It holds the
+    /// password, so it may only go to `GhostscriptRunning.run(script:)`.
     ///
-    /// Throws `.wouldLose` when it could only be made page by page and the document has parts that
-    /// would not survive that. Not counted: how the file asks to be shown, its XMP metadata and
-    /// custom properties, page thumbnails, the exact outline of a web link, a transparency group around
-    /// a whole page, and the order the Tab key follows.
-    func plainCopy(in folder: URL) throws -> URL {
-        // PDFKit drops an AES-256 lock opened with the user password, and keeps every other.
-        if let whole = try? writePlain(document, in: folder) { return whole }
-
-        let parts = Self.parts(of: document)
-        guard parts.isEmpty else { throw Failure.wouldLose(parts) }
-        let pages = PDFDocument()
-        for index in 0..<document.pageCount {
-            guard let page = document.page(at: index)?.copy() as? PDFPage else { throw Failure.cannotCopy }
-            pages.insert(page, at: index)
+    /// The result opens with the password this was opened with, and gives the same rights: the
+    /// owner's when it was the owner's here. Otherwise nobody knows the owner password.
+    func script() throws -> Data {
+        guard let limits else { throw Failure.cannotLock }
+        // In hexadecimal no character has to be escaped.
+        func string(_ bytes: some Sequence<UInt8>) -> String {
+            "<" + bytes.map { String(format: "%02x", $0) }.joined() + ">"
         }
-        pages.documentAttributes = document.documentAttributes
-        return try writePlain(pages, in: folder)
+        let user = string((password ?? "").utf8.prefix(Self.maxPasswordBytes))
+        let owner = isOpenedByOwner ? user
+            : string((0..<Self.maxPasswordBytes).map { _ in UInt8.random(in: .min ... .max) })
+        return Data("""
+            << /OwnerPassword \(owner) /UserPassword \(user) /EncryptionR 3 /KeyLength 128 \
+            /Permissions \(limits) >> setpagedevice
+            /PDFPassword \(user) def
+            \(string(url.path.utf8)) run
+
+            """.utf8)
     }
 
-    private func writePlain(_ plain: PDFDocument, in folder: URL) throws -> URL {
-        try Self.write(plain, in: folder, options: [:], otherwise: .cannotCopy) { copy in
-            guard Self.protection(of: copy) == .open else { throw Failure.cannotCopy }
-            try Self.compare(try Self.open(copy, password: nil), with: document)
-        }
-    }
-
-    // MARK: - Locking
-
-    /// A new file in `folder` with the content of `finished`, locked with the password and limits
-    /// this file was opened with. It is read back from disk first: when anything about it is in
-    /// doubt it is deleted, and this throws: `.wouldLose` when PDFKit dropped something of `finished`,
-    /// else `.cannotLock`, also when the limits of this file are unknown.
-    func seal(_ finished: URL, in folder: URL) throws -> URL {
-        guard isProtected, let allowed else { throw Failure.cannotLock }
-        let content = try Self.open(finished, password: nil)
-        var options = Self.options(allowing: allowed)
-        if let password { options[.userPasswordOption] = password }
-        return try Self.write(content, in: folder, options: options, otherwise: .cannotLock) { sealed in
-            guard let closed = PDFDocument(url: sealed), closed.isEncrypted,
-                  closed.isLocked == (password != nil),
-                  password == nil || !closed.unlock(withPassword: ""),
-                  case .found(let lock) = Self.lock(of: sealed), lock.allowed == allowed else { throw Failure.cannotLock }
-            switch lock.cipher {
-            case .rc4(let bits), .aes(let bits): guard bits >= 128 else { throw Failure.cannotLock }
-            case nil: throw Failure.cannotLock
-            }
-            let opened = try Self.open(sealed, password: password)
-            guard opened.permissionsStatus == .user else { throw Failure.cannotLock }
-            try Self.compare(opened, with: content)
-        }
-    }
-
-    private static let everything: CGPDFAccessPermissions = [
-        .allowsLowQualityPrinting, .allowsHighQualityPrinting, .allowsDocumentChanges,
-        .allowsDocumentAssembly, .allowsContentCopying, .allowsContentAccessibility,
-        .allowsCommenting, .allowsFormFieldEntry,
-    ]
-
-    /// The lock PDFKit writes on this system: AES with 128 bits up to macOS 26, but RC4 on macOS 27.
-    private static let writtenCipher: Lock.Cipher? = {
-        let blank = PDFDocument()
-        blank.insert(PDFPage(), at: 0)
-        // A document made here may be written with another lock than one read from a file.
-        guard let file = blank.dataRepresentation(), let read = PDFDocument(data: file),
-              let data = read.dataRepresentation(options: options(allowing: everything)),
-              case .found(let lock) = lock(in: data) else { return nil }
-        return lock.cipher
-    }()
-
-    /// `allowed` without the rights that Core Graphics only writes together with one that is
-    /// forbidden: a limit may become tighter, never looser.
-    private static func writable(_ allowed: CGPDFAccessPermissions) -> CGPDFAccessPermissions {
-        var writable = allowed
-        if !allowed.contains(.allowsContentAccessibility) { writable.remove(.allowsContentCopying) }
-        if !allowed.contains(.allowsFormFieldEntry) { writable.remove(.allowsCommenting) }
-        if !writable.contains(.allowsCommenting) { writable.remove(.allowsDocumentChanges) }
-        return writable
-    }
-
-    /// Asks for 128 bits: Core Graphics documents 40 as its default, and answers 256 with 40 or
-    /// with no file.
-    private static func options(allowing allowed: CGPDFAccessPermissions) -> [PDFDocumentWriteOption: Any] {
-        [
-            .ownerPasswordOption: UUID().uuidString,
-            .accessPermissionsOption: allowed.rawValue,
-            PDFDocumentWriteOption(rawValue: kCGPDFContextEncryptionKeyLength as String): 128,
-        ]
-    }
-
-    /// Writes `document` to a new file in `folder`, which is left there only if `check` does not throw.
-    /// PDFKit's own answer is no proof: it is true for a file it failed to lock.
-    private static func write(_ document: PDFDocument, in folder: URL,
-                              options: [PDFDocumentWriteOption: Any], otherwise failure: Failure,
-                              check: (URL) throws -> Void) throws -> URL {
-        let url = folder.appendingPathComponent("\(UUID().uuidString).pdf")
-        do {
-            guard document.write(to: url, withOptions: options) else { throw failure }
-            try check(url)
-            return url
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            if case Failure.wouldLose = error { throw error }
-            throw failure
-        }
+    /// Reads `result` back from disk and throws unless it is locked as `script` asked and has every
+    /// page. Ghostscript reports success for a file it could not open.
+    func check(_ result: URL) throws {
+        guard let limits, let closed = PDFDocument(url: result), closed.isEncrypted,
+              closed.isLocked == (password != nil),
+              password == nil || !closed.unlock(withPassword: ""),
+              case .found(let lock) = Self.lock(of: result),
+              lock == Lock(cipher: .rc4(bits: 128), limits: limits),
+              let opened = try? Self.open(result, password: password),
+              opened.permissionsStatus == (isOpenedByOwner ? .owner : .user) else { throw Failure.cannotLock }
+        guard opened.pageCount > 0, opened.pageCount == document.pageCount else { throw CompressError.validationFailed }
     }
 
     // MARK: - Opening
@@ -293,314 +197,11 @@ struct LockedPDF {
         guard !reread.hasMisplacedPages() else { throw Failure.unreadable }
         return reread
     }
-
-    // MARK: - Comparing
-
-    /// Throws unless `copy` holds the pages of `original`, in the same order and with the same text
-    /// and looks, and everything `original` has beside its pages. When only the latter is missing it
-    /// throws `.wouldLose`.
-    static func compare(_ copy: PDFDocument, with original: PDFDocument) throws {
-        let count = original.pageCount
-        guard count > 0, copy.pageCount == count, !original.holdsUncountedPages,
-              !copy.hasMisplacedPages() else { throw Failure.cannotCopy }
-        var lost = Set(entries(of: original).subtracting(entries(of: copy)).map(\.part))
-        if !copy.keepsAttachedFiles(of: original) { lost.insert(.attachments) }
-        if bookmarks(of: copy) != bookmarks(of: original) { lost.insert(.bookmarks) }
-
-        let drawn = Set(PDFService.sampleIndices(count: count, sample: 3))
-        for index in 0..<count {
-            try autoreleasepool {
-                guard let new = copy.page(at: index), let old = original.page(at: index),
-                      hasSameLayout(new, old), characters(of: new) == characters(of: old) else {
-                    throw Failure.cannotCopy
-                }
-                // PDFKit may draw a page anew. Its instructions then differ, so its looks must not.
-                let isRedrawn = instructions(of: new) != instructions(of: old)
-                guard hasSameImages(new, old, redrawn: isRedrawn),
-                      !(isRedrawn || drawn.contains(index)) || looksSame(new, old) else {
-                    throw Failure.cannotCopy
-                }
-                lost.formUnion(lostNotes(new, old))
-                if linkedPages(from: new, in: copy) != linkedPages(from: old, in: original) { lost.insert(.links) }
-            }
-        }
-        guard lost.isEmpty else { throw Failure.wouldLose(Part.allCases.filter(lost.contains)) }
-    }
-
-    private static func characters(of page: PDFPage) -> String {
-        (page.string ?? "").components(separatedBy: .whitespacesAndNewlines).joined()
-    }
-
-    private static func hasSameLayout(_ new: PDFPage, _ old: PDFPage) -> Bool {
-        // PDFKit rounds the sizes it writes.
-        func isClose(_ a: CGRect, _ b: CGRect) -> Bool {
-            zip([a.minX, a.minY, a.width, a.height], [b.minX, b.minY, b.width, b.height])
-                .allSatisfy { abs($0 - $1) < 0.01 }
-        }
-        return isClose(new.bounds(for: .mediaBox), old.bounds(for: .mediaBox))
-            && isClose(new.bounds(for: .cropBox), old.bounds(for: .cropBox))
-            && new.rotation == old.rotation
-    }
-
-    /// The title of each bookmark with its depth and the page it leads to, or nil when there are too
-    /// many to follow.
-    private static func bookmarks(of document: PDFDocument) -> [String]? {
-        guard let root = document.outlineRoot else { return [] }
-        var found: [String] = []
-        var pending = [(bookmark: root, depth: 0)]
-        while let (bookmark, depth) = pending.popLast() {
-            guard found.count < maxBookmarks else { return nil }
-            let page = bookmark.destination?.page.map(document.index(for:)) ?? -1
-            found.append("\(depth) \(page) \(bookmark.label ?? "")")
-            for index in 0..<bookmark.numberOfChildren {
-                if let child = bookmark.child(at: index) { pending.append((child, depth + 1)) }
-            }
-        }
-        return found.count == 1 ? [] : found
-    }
-
-    private static let maxBookmarks = 100_000
-
-    private static func linkedPages(from page: PDFPage, in document: PDFDocument) -> [Int] {
-        guard noteCount(page) > 0 else { return [] }
-        return page.annotations.compactMap { $0.destination?.page.map(document.index(for:)) }
-    }
-
-    /// The parts of which a note on `old` is missing on `new`, or has lost an entry.
-    private static func lostNotes(_ new: PDFPage, _ old: PDFPage) -> Set<Part> {
-        func notes(_ page: PDFPage) -> [CGPDFDictionaryRef] {
-            page.pageRef?.dictionary.flatMap(noteList).map(Self.notes) ?? []
-        }
-        let newNotes = notes(new), oldNotes = notes(old)
-        guard newNotes.count == oldNotes.count else { return Set(oldNotes.map(part)) }
-        return Set(zip(newNotes, oldNotes).filter { new, old in
-            guard name("Subtype", in: new) == name("Subtype", in: old),
-                  Set(keys(of: new)).union(ignoredNoteKeys).isSuperset(of: keys(of: old)) else { return true }
-            var newAction: CGPDFDictionaryRef?
-            var oldAction: CGPDFDictionaryRef?
-            guard CGPDFDictionaryGetDictionary(old, "A", &oldAction), let oldAction else { return false }
-            guard CGPDFDictionaryGetDictionary(new, "A", &newAction), let newAction else { return true }
-            return name("S", in: newAction) != name("S", in: oldAction)
-                || !Set(keys(of: newAction)).isSuperset(of: keys(of: oldAction))
-        }.map { part(of: $1) })
-    }
-
-    /// How a note is stored, dated and outlined, but not what it says or does.
-    private static let ignoredNoteKeys: Set<String> = [
-        "P", "M", "NM", "StructParent", "BS", "H", "QuadPoints", "Popup",
-    ]
-
-    /// Whether two pages come out the same when drawn, but for traces of rounding.
-    private static func looksSame(_ new: PDFPage, _ old: PDFPage) -> Bool {
-        func drawing(of page: PDFPage) -> Data? {
-            (try? PDFService().render(page, maxDimension: 200))?.dataProvider?.data as Data?
-        }
-        guard let new = drawing(of: new), let old = drawing(of: old), new.count == old.count else { return false }
-        guard new != old else { return true }
-        let difference = zip(new, old).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-        return Double(difference) <= Double(new.count) * maxMeanDifference
-    }
-
-    /// In levels of 255. A redrawn page of shadings measured 0.17, and a sparse scan (2% ink) that
-    /// came out blank would measure 5. Text is compared for itself.
-    private static let maxMeanDifference = 0.25
-
-    /// A digest of what draws the page.
-    private static func instructions(of page: PDFPage) -> Data {
-        var streams: [CGPDFStreamRef] = []
-        var single: CGPDFStreamRef?
-        var several: CGPDFArrayRef?
-        if let page = page.pageRef?.dictionary {
-            if CGPDFDictionaryGetStream(page, "Contents", &single), let single {
-                streams = [single]
-            } else if CGPDFDictionaryGetArray(page, "Contents", &several), let several {
-                for index in 0..<CGPDFArrayGetCount(several) {
-                    var stream: CGPDFStreamRef?
-                    if CGPDFArrayGetStream(several, index, &stream), let stream { streams.append(stream) }
-                }
-            }
-        }
-        var hash = SHA256()
-        for stream in streams {
-            var format = CGPDFDataFormat.raw
-            hash.update(data: (CGPDFStreamCopyData(stream, &format) as Data?) ?? Data("undecoded".utf8))
-        }
-        return Data(hash.finalize())
-    }
-
-    /// Whether two pages name the same images. Scanned pages are often drawn by the same
-    /// instructions, down to the name of their one image.
-    private static func hasSameImages(_ new: PDFPage, _ old: PDFPage, redrawn: Bool) -> Bool {
-        let new = images(on: new), old = images(on: old)
-        guard redrawn else { return new == old }
-        // PDFKit stores some anew, but copies a JPEG as it is or not at all.
-        return new.map(\.size) == old.map(\.size)
-            && Set(new.filter(\.isEncoded).map(\.digest)).isSubset(of: old.map(\.digest))
-    }
-
-    private struct Image: Equatable {
-        let size: [Int]
-        let digest: Data
-        let isEncoded: Bool
-    }
-
-    private static func images(on page: PDFPage) -> [Image] {
-        var resources: CGPDFDictionaryRef?
-        var objects: CGPDFDictionaryRef?
-        guard let page = page.pageRef?.dictionary,
-              CGPDFDictionaryGetDictionary(page, "Resources", &resources), let resources,
-              CGPDFDictionaryGetDictionary(resources, "XObject", &objects), let objects else { return [] }
-        var images: [Image] = []
-        CGPDFDictionaryApplyBlock(objects, { _, value, _ in
-            var stream: CGPDFStreamRef?
-            guard CGPDFObjectGetValue(value, .stream, &stream), let stream,
-                  let dictionary = CGPDFStreamGetDictionary(stream),
-                  name("Subtype", in: dictionary) == "Image" else { return true }
-            autoreleasepool {
-                var format = CGPDFDataFormat.raw
-                let data = (CGPDFStreamCopyData(stream, &format) as Data?) ?? Data("undecoded".utf8)
-                let size = ["Width", "Height"].map { key in
-                    var number: CGPDFInteger = 0
-                    CGPDFDictionaryGetInteger(dictionary, key, &number)
-                    return number
-                }
-                images.append(Image(size: size, digest: Data(SHA256.hash(data: data)), isEncoded: format != .raw))
-            }
-            return true
-        }, nil)
-        return images.sorted { ($0.size + $0.digest.map(Int.init)).lexicographicallyPrecedes($1.size + $1.digest.map(Int.init)) }
-    }
-
-    private static func noteCount(_ page: PDFPage) -> Int {
-        page.pageRef?.dictionary.flatMap(noteList).map(CGPDFArrayGetCount) ?? 0
-    }
-
-    private static func noteList(of page: CGPDFDictionaryRef) -> CGPDFArrayRef? {
-        var notes: CGPDFArrayRef?
-        return CGPDFDictionaryGetArray(page, "Annots", &notes) ? notes : nil
-    }
-
-    private static func notes(in list: CGPDFArrayRef) -> [CGPDFDictionaryRef] {
-        (0..<CGPDFArrayGetCount(list)).compactMap { index in
-            var note: CGPDFDictionaryRef?
-            return CGPDFArrayGetDictionary(list, index, &note) ? note : nil
-        }
-    }
-
-    private static func name(_ key: String, in dictionary: CGPDFDictionaryRef) -> String? {
-        var name: UnsafePointer<CChar>?
-        guard CGPDFDictionaryGetName(dictionary, key, &name), let name else { return nil }
-        return String(cString: name)
-    }
 }
 
-// MARK: - Reading what a file says about itself
+// MARK: - Reading what a file says about its lock
 
 extension LockedPDF {
-
-    /// What in `document` copying it page by page would leave behind, or break.
-    private static func parts(of document: PDFDocument) -> [Part] {
-        var parts = Set(entries(of: document).map(\.part))
-        // Pages may share one list of notes, so that reading it for each would never end.
-        var seen: Set<CGPDFArrayRef> = []
-        for index in 0..<document.pageCount {
-            autoreleasepool {
-                if let list = document.page(at: index)?.pageRef?.dictionary.flatMap(noteList),
-                   seen.insert(list).inserted {
-                    parts.formUnion(notes(in: list).filter { !isPlainWebLink($0) }.map(part))
-                }
-            }
-        }
-        return Part.allCases.filter(parts.contains)
-    }
-
-    /// An entry of the catalog or of a page that PDFKit may drop.
-    private struct Entry: Hashable {
-        let part: Part
-        let name: String
-    }
-
-    private static func entries(of document: PDFDocument) -> Set<Entry> {
-        guard let catalog = document.documentRef?.catalog else { return [Entry(part: .other, name: "")] }
-        var entries: Set<Entry> = []
-        for key in keys(of: catalog) {
-            var value: CGPDFDictionaryRef?
-            CGPDFDictionaryGetDictionary(catalog, key, &value)
-            let within = value.map(keys) ?? []
-            switch key {
-            case "AcroForm":
-                // Many files carry the empty shell of a form.
-                var fields: CGPDFArrayRef?
-                if let value, CGPDFDictionaryGetArray(value, "Fields", &fields), let fields,
-                   CGPDFArrayGetCount(fields) == 0, !within.contains("XFA") { continue }
-                let count = fields.map(CGPDFArrayGetCount) ?? 0
-                entries.insert(Entry(part: .form, name: "\(count) fields"))
-                for entry in within { entries.insert(Entry(part: .form, name: entry)) }
-            case "Outlines":
-                if value != nil, !within.contains("First") { continue }
-                entries.insert(Entry(part: .bookmarks, name: key))
-            case "Names":
-                for name in within {
-                    let part: Part = name == "EmbeddedFiles" ? .attachments : name == "Dests" ? .links : .other
-                    entries.insert(Entry(part: part, name: "Names/\(name)"))
-                }
-            case "Collection", "AF": entries.insert(Entry(part: .attachments, name: key))
-            case "Dests": entries.insert(Entry(part: .links, name: key))
-            case "PageLabels": entries.insert(Entry(part: .pageNumbers, name: key))
-            case "StructTreeRoot": entries.insert(Entry(part: .tags, name: key))
-            case "OCProperties": entries.insert(Entry(part: .layers, name: key))
-            case "OpenAction":
-                // A place to open at, unless it is an action, which may be a script.
-                if value != nil { entries.insert(Entry(part: .other, name: key)) }
-            case "Type", "Pages", "Version", "Extensions", "PageMode", "PageLayout",
-                 "ViewerPreferences", "Metadata": continue
-            default: entries.insert(Entry(part: .other, name: key))
-            }
-        }
-        for index in 0..<document.pageCount {
-            autoreleasepool {
-                let page = document.page(at: index)?.pageRef?.dictionary
-                for key in page.map(keys) ?? ["unreadable"] where !keptPageKeys.contains(key) {
-                    entries.insert(Entry(part: .other, name: "\(index)/\(key)"))
-                }
-            }
-        }
-        return entries
-    }
-
-    private static let keptPageKeys: Set<String> = [
-        "Type", "Parent", "Resources", "Contents", "Annots", "Rotate", "LastModified", "Thumb",
-        "Metadata", "Group", "StructParents", "Tabs", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox",
-    ]
-
-    /// The only note known to survive a copy page by page: PDFKit writes the others anew without all
-    /// they had.
-    private static func isPlainWebLink(_ note: CGPDFDictionaryRef) -> Bool {
-        let entries = keys(of: note)
-        guard name("Subtype", in: note) == "Link", !entries.contains("Dest"), !entries.contains("AA") else { return false }
-        guard entries.contains("A") else { return true }
-        var action: CGPDFDictionaryRef?
-        guard CGPDFDictionaryGetDictionary(note, "A", &action), let action else { return false }
-        return name("S", in: action) == "URI" && !keys(of: action).contains("Next")
-    }
-
-    private static func part(of note: CGPDFDictionaryRef) -> Part {
-        switch name("Subtype", in: note) {
-        case "Link": return .links
-        case "Widget": return .form
-        case "FileAttachment": return .attachments
-        default: return .notes
-        }
-    }
-
-    private static func keys(of dictionary: CGPDFDictionaryRef) -> [String] {
-        var keys: [String] = []
-        CGPDFDictionaryApplyBlock(dictionary, { key, _, _ in
-            keys.append(String(cString: key))
-            return true
-        }, nil)
-        return keys
-    }
 
     private enum LockLookup {
         case absent
@@ -690,7 +291,7 @@ extension LockedPDF {
         let bytes = UnsafeRawBufferPointer(rebasing: bytes[index..<end])
         guard let dictionary = dictionary(after: 0, bytes) else { return nil }
         guard PDFSyntax.dictName(of: "Filter", in: bytes, dictAt: dictionary) == "Standard" else { return Lock() }
-        return Lock(cipher: cipher(at: dictionary, bytes), allowed: limits(at: dictionary, bytes))
+        return Lock(cipher: cipher(at: dictionary, bytes), limits: limits(at: dictionary, bytes))
     }
 
     private static func cipher(at dictionary: Int, _ bytes: UnsafeRawBufferPointer) -> Lock.Cipher? {
@@ -713,27 +314,23 @@ extension LockedPDF {
         }
     }
 
-    /// What `/P` allows (PDF 32000-2 table 22).
-    private static func limits(at dictionary: Int, _ bytes: UnsafeRawBufferPointer) -> CGPDFAccessPermissions? {
+    /// The flags of `/P` (PDF 32000-2 table 22), as revision 3 and later read them.
+    private static func limits(at dictionary: Int, _ bytes: UnsafeRawBufferPointer) -> Int32? {
         guard let revision = PDFSyntax.dictInt(of: "R", in: bytes, dictAt: dictionary),
               let value = PDFSyntax.dictValue(of: "P", in: bytes, dictAt: dictionary),
               // Some writers leave out the sign.
               let flags = Int(String(decoding: bytes[value], as: UTF8.self)),
               (Int(Int32.min)...Int(UInt32.max)).contains(flags) else { return nil }
-        func allows(_ bit: Int) -> Bool { flags & (1 << (bit - 1)) != 0 }
-        // Before revision 3, a right with a later bit went with one of the first four.
-        func allows(_ bit: Int, before: Int) -> Bool { allows(revision >= 3 ? bit : before) }
-
-        var allowed: CGPDFAccessPermissions = []
-        if allows(3) { allowed.insert(.allowsLowQualityPrinting) }
-        if allows(3) && allows(12, before: 3) { allowed.insert(.allowsHighQualityPrinting) }
-        if allows(4) { allowed.insert(.allowsDocumentChanges) }
-        if allows(11, before: 4) { allowed.insert(.allowsDocumentAssembly) }
-        if allows(5) { allowed.insert(.allowsContentCopying) }
-        if allows(10, before: 5) { allowed.insert(.allowsContentAccessibility) }
-        if allows(6) { allowed.insert(.allowsCommenting) }
-        if allows(9, before: 6) { allowed.insert(.allowsFormFieldEntry) }
-        return allowed
+        var limits = Int32(truncatingIfNeeded: flags)
+        if revision < 3 {
+            // These rights had no bit of their own yet, and went with an earlier one: filling in forms
+            // with notes, reading aloud with copying, moving pages with changes, sharp printing with printing.
+            for (later, earlier) in [(9, 6), (10, 5), (11, 4), (12, 3)] {
+                let bit = Int32(1) << (later - 1)
+                if limits & (1 << (earlier - 1)) != 0 { limits |= bit } else { limits &= ~bit }
+            }
+        }
+        return limits
     }
 }
 
