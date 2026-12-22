@@ -1,0 +1,32 @@
+// Toolbox
+// Copyright (C) 2026 Vilmar Rosset (toolbox@rosset.ie)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of Toolbox, released under the GNU Affero General
+// Public License v3.0 or later. See the LICENSE file in the project root.
+
+import XCTest
+@testable import Toolbox
+
+final class SaveFailureTests: XCTestCase {
+    /// A full disk cannot be staged, so the errors Foundation raises for one are fed in directly.
+    func testFullDiskIsNamedWhicheverWayFoundationReportsIt() {
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("out.pdf")
+        let posix = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        let wrapped = CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: posix])
+
+        for error in [CocoaError(.fileWriteOutOfSpace), posix, wrapped] as [Error] {
+            XCTAssertEqual(SaveFailure(error, saving: destination).reason, .diskFull, "\(error)")
+        }
+    }
+
+    func testMessageNamesTheFolderAndNeverTheTemporaryFile() {
+        let destination = URL(fileURLWithPath: "/nowhere/Invoices/.toolbox-1234.pdf")
+        let error = CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: destination.path])
+
+        let message = SaveFailure(error, saving: destination).localizedDescription
+
+        XCTAssertEqual(message,
+                       "The folder “Invoices” no longer exists. Choose another, then add the file again.")
+    }
+}

@@ -261,6 +261,140 @@ final class CompressEngineTests: XCTestCase {
         }
     }
 
+    // MARK: A result that cannot be saved
+
+    /// An engine whose gs run yields a smaller, valid result, so delivery is what gets exercised.
+    private func deliveringEngine() throws -> (CompressEngine, URL) {
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let smaller = try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1, lines: 6))
+        return (CompressEngine(runner: RecordingRunner(bytes: smaller)), input)
+    }
+
+    private func saveFailure(savingTo output: URL) async throws -> SaveFailure? {
+        let (engine, input) = try deliveringEngine()
+        do {
+            _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected the save to fail")
+        } catch let failure as SaveFailure {
+            return failure
+        } catch {
+            XCTFail("expected a SaveFailure, got: \(error.localizedDescription)")
+        }
+        return nil
+    }
+
+    private func scratchFolder() throws -> URL {
+        let folder = try Fixtures.uniqueURL("x").deletingLastPathComponent()
+            .appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    func testReadOnlyFolderSaysNoPermission() async throws {
+        let folder = try scratchFolder()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        let failure = try await saveFailure(savingTo: folder.appendingPathComponent("out.pdf"))
+
+        XCTAssertEqual(failure?.reason, .noPermission)
+    }
+
+    func testDeletedFolderSaysItIsGone() async throws {
+        let folder = try scratchFolder()
+        try FileManager.default.removeItem(at: folder)
+
+        let failure = try await saveFailure(savingTo: folder.appendingPathComponent("out.pdf"))
+
+        XCTAssertEqual(failure?.reason, .folderGone)
+    }
+
+    func testTakenNameIsNeverOverwrittenAndLeavesNoTemporaryFile() async throws {
+        let folder = try scratchFolder()
+        let output = folder.appendingPathComponent("out.pdf")
+        try Data("theirs".utf8).write(to: output)
+
+        let failure = try await saveFailure(savingTo: output)
+
+        XCTAssertEqual(failure?.reason, .nameTaken)
+        XCTAssertEqual(try Data(contentsOf: output), Data("theirs".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["out.pdf"])
+    }
+
+    // MARK: Ghostscript that never finishes or never starts
+
+    private func compressError(from thrown: GhostscriptError) async throws -> String? {
+        struct FailingRunner: GhostscriptRunning {
+            let error: GhostscriptError
+            func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                     onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+                throw error
+            }
+        }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
+        do {
+            _ = try await CompressEngine(runner: FailingRunner(error: thrown))
+                .compress(input, preset: .balanced, to: output) { _ in }
+            XCTFail("expected a failure")
+        } catch let error as CompressError {
+            // The queue only reads the text of a file whose compression failed as this case.
+            guard case .ghostscriptFailed = error else {
+                XCTFail("expected a rescuable failure, got \(error)")
+                return nil
+            }
+            return error.localizedDescription
+        } catch {
+            XCTFail("expected a CompressError, got \(error)")
+        }
+        return nil
+    }
+
+    func testTimeoutIsARescuableFailureInPlainWords() async throws {
+        let message = try await compressError(from: .timedOut(seconds: 300))
+
+        XCTAssertEqual(message, "Took too long to compress. Left unchanged.")
+    }
+
+    func testFailedLaunchIsARescuableFailureInPlainWords() async throws {
+        let message = try await compressError(from: .launchFailed("posix_spawn"))
+
+        XCTAssertEqual(message, "Couldn’t compress this PDF safely. Your file is unchanged.")
+    }
+
+    // MARK: The time limit
+
+    func testTimeLimitGrowsWithThePageCountFromAFiveMinuteFloor() throws {
+        let runner = try GhostscriptRunner(gsURL: URL(fileURLWithPath: "/bin/ls"))
+        func limit(pages: Int) -> TimeInterval? {
+            (runner.allowing(pages: pages) as? GhostscriptRunner)?.wallClockTimeout
+        }
+
+        XCTAssertEqual(limit(pages: 1), 300)
+        XCTAssertEqual(limit(pages: 1000), 5000)
+    }
+
+    func testCompressAllowsGhostscriptTimeForEveryPage() async throws {
+        final class PageRecordingRunner: GhostscriptRunning {
+            var pages: Int?
+            func allowing(pages: Int) -> any GhostscriptRunning {
+                self.pages = pages
+                return self
+            }
+            func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                     onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+                ProcessResult(exitCode: 1, stdout: "", stderr: "")
+            }
+        }
+        let runner = PageRecordingRunner()
+        let input = try Fixtures.bornDigitalPDF(pages: 3)
+        let output = input.deletingLastPathComponent().appendingPathComponent("out.pdf")
+
+        _ = try? await CompressEngine(runner: runner).compress(input, preset: .balanced, to: output) { _ in }
+
+        XCTAssertEqual(runner.pages, 3)
+    }
+
     // MARK: Distiller params wired into the gs argv
 
     /// Ordering is load-bearing: `-c` ends option parsing, so `-sOutputFile` must precede it

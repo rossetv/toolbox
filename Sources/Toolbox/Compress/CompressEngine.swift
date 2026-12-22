@@ -12,16 +12,19 @@ enum CompressError: Error, LocalizedError {
     case encrypted
     case corrupt
     case sameInputOutput
-    case ghostscriptFailed(String)
+    /// The first value is gs's own diagnosis; `summary`, when given, is shown in its place.
+    case ghostscriptFailed(String, summary: String? = nil)
     case validationFailed
+
+    private static let unsafeMessage = "Couldn’t compress this PDF safely. Your file is unchanged."
 
     var errorDescription: String? {
         switch self {
         case .encrypted: return RowProblem.lockedMessage
         case .corrupt: return RowProblem.unreadableMessage
         case .sameInputOutput: return "The output path must differ from the input."
-        case .ghostscriptFailed(let message): return "Compression failed: \(message)"
-        case .validationFailed: return "The compressed PDF failed validation."
+        case .ghostscriptFailed(let message, let summary): return summary ?? "Compression failed: \(message)"
+        case .validationFailed: return Self.unsafeMessage
         }
     }
 }
@@ -72,6 +75,11 @@ struct CompressEngine {
     /// "Rebuilding scan…" active-meta label (spec §6.8) reads the SAME threshold this engine
     /// composes progress against, rather than an independently-chosen number that could drift.
     static let rungProgressCeiling = 0.45
+
+    private static func timedOut(after seconds: TimeInterval) -> CompressError {
+        .ghostscriptFailed("timed out after \(Int(seconds)) seconds",
+                           summary: "Took too long to compress. Left unchanged.")
+    }
 
     let runner: any GhostscriptRunning
     let service: PDFService
@@ -130,7 +138,6 @@ struct CompressEngine {
         }
 
         let inputSize = Self.fileSize(input)
-        let outputDir = output.deletingLastPathComponent().canonical
 
         // Content routing decided once, up front, and reused below (never classify twice). A
         // `.scanColour` document at any preset but maximumQuality (D3) is a Rung-3 (MRC hybrid)
@@ -167,12 +174,14 @@ struct CompressEngine {
         //    grant) copies the input in and, on success, the result back out. Always removed.
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
-        try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
-        try fm.copyItem(at: input, to: workIn)
+        try Self.namingAFullDisk(for: output) {
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try fm.copyItem(at: input, to: workIn)
+        }
 
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
         //    document this is the baseline Rung 2 is raced against (step 4b) rather than the sole
@@ -182,15 +191,22 @@ struct CompressEngine {
         //    downsampling can beat CCITT, and racing the two is what keeps the smaller of them.
         let arguments = preset.gsArguments()
             + ["-sOutputFile=\(workOut.path)", "-c", preset.gsDistillerParams(), "-f", workIn.path]
-        let result = try await runner.run(
-            arguments: arguments,
-            readPaths: [workIn],
-            writePaths: [work],
-            onProgress: { page in
-                if pageCount > 0 {
-                    reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
-                }
-            })
+        let result: ProcessResult
+        do {
+            result = try await runner.allowing(pages: pageCount).run(
+                arguments: arguments,
+                readPaths: [workIn],
+                writePaths: [work],
+                onProgress: { page in
+                    if pageCount > 0 {
+                        reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
+                    }
+                })
+        } catch GhostscriptError.timedOut(let seconds) {
+            throw Self.timedOut(after: seconds)
+        } catch GhostscriptError.launchFailed(let reason) {
+            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
+        }
         // A cancel that landed while gs was running (or just as it finished) must produce nothing:
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
         try Task.checkCancellation()
@@ -224,17 +240,7 @@ struct CompressEngine {
             let staged = work.appendingPathComponent("bilevel.pdf")
             if let bytes = bilevelBytes, bytes < outputSize, bytes < inputSize,
                await validatesOffPool(input: workIn, output: staged) {
-                try Task.checkCancellation()
-                let destTemp = outputDir.appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-                var placed = false
-                defer { if !placed { try? fm.removeItem(at: destTemp) } }
-                try fm.copyItem(at: staged, to: destTemp)
-                // Immediately before the rename, matching the Rung-1 path below: the copy of a large
-                // scan is the slow part, so checking only before it leaves a window where a cancel is
-                // never observed and the file still ships.
-                try Task.checkCancellation()
-                try fm.moveItem(at: destTemp, to: output)
-                placed = true
+                try Self.deliver(staged, to: output)
                 reportProgress(1.0)
                 // The CCITT rebuild is this row's ordinary compressed variant — Rung 2 never races
                 // a hybrid and never parks a runner-up, so `.plain` is the whole of its version
@@ -280,16 +286,8 @@ struct CompressEngine {
                 // gate is deliberate: hoisted, it would add a page-render pass to EVERY MRC document.
                 if mrcBytes < inputSize, await validatesOffPool(input: workIn, output: mrcURL) {
                     if mrcBytes < outputSize {
-                        // The hybrid wins — deliver it via the same atomic idiom as every other winner.
-                        try Task.checkCancellation()
-                        let destTemp = outputDir
-                            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-                        var placed = false
-                        defer { if !placed { try? fm.removeItem(at: destTemp) } }
-                        try fm.copyItem(at: mrcURL, to: destTemp)
-                        try Task.checkCancellation()
-                        try fm.moveItem(at: destTemp, to: output)
-                        placed = true
+                        // The hybrid wins.
+                        try Self.deliver(mrcURL, to: output)
                         // The losing version becomes the runner-up: a plain copy into the caller's
                         // cache slot, so an MRC-shipped document ALWAYS offers the switch (R7).
                         // Normally that is the gs output; when gs itself bloated (≥ input) it is a
@@ -352,17 +350,8 @@ struct CompressEngine {
             throw CompressError.validationFailed
         }
 
-        // 7. Copy the result onto the DESTINATION volume, then atomically rename into place
-        //    (same volume → rename can't cross-device-fail; unique name → never overwrites).
-        let destTemp = outputDir.appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
-        var placed = false
-        defer { if !placed { try? fm.removeItem(at: destTemp) } }
-        try fm.copyItem(at: workOut, to: destTemp)
-        // Last gate before the file becomes visible: a cancel that lands during validation still
-        // leaves no delivered output (`placed` stays false, so the `defer` removes the temp).
-        try Task.checkCancellation()
-        try fm.moveItem(at: destTemp, to: output)
-        placed = true
+        // 7. Deliver.
+        try Self.deliver(workOut, to: output)
 
         reportProgress(1.0)
         // The gs output has shipped; only now is the retained hybrid copied into the caller's cache
@@ -378,6 +367,40 @@ struct CompressEngine {
         return RowOutcome(originalBytes: inputSize, finalBytes: outputSize,
                           compress: .compressed(before: inputSize, after: outputSize),
                           shippedVariant: .plain, runnerUp: parkedHybrid)
+    }
+
+    /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
+    /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
+    private static func deliver(_ staged: URL, to output: URL) throws {
+        let fm = FileManager.default
+        let destTemp = output.deletingLastPathComponent().canonical
+            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
+        var placed = false
+        defer { if !placed { try? fm.removeItem(at: destTemp) } }
+        // Checked on both sides of the copy, the slow part: a cancel during it must ship nothing.
+        try Task.checkCancellation()
+        do {
+            try fm.copyItem(at: staged, to: destTemp)
+            try Task.checkCancellation()
+            try fm.moveItem(at: destTemp, to: output)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            throw SaveFailure(error, saving: output)
+        }
+        placed = true
+    }
+
+    /// Staging happens in a temporary folder, so only a full disk is worth rewording: its own error
+    /// would name a file the user has never seen.
+    private static func namingAFullDisk(for output: URL, _ work: () throws -> Void) throws {
+        do {
+            try work()
+        } catch {
+            let failure = SaveFailure(error, saving: output)
+            guard failure.reason == .diskFull else { throw error }
+            throw failure
+        }
     }
 
     /// What the user is shown — and what the job list retains — when gs fails.
