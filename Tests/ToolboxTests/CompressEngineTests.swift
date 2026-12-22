@@ -789,6 +789,26 @@ extension CompressEngineTests {
         }
     }
 
+    /// The copy of a locked original comes out locked, and could then never be cleared away.
+    func testAParkedVersionIsNeverLocked() async throws {
+        let input = try Fixtures.colourTextScanPDF(pages: 1)
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)),
+                                    copyVersion: {
+            try FileManager.default.copyItem(at: $0, to: $1)
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: $1.path)
+        })
+        let folder = input.deletingLastPathComponent()
+        let slot = folder.appendingPathComponent("slot.pdf")
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: slot.path) }
+
+        let outcome = try await engine.compress(input, preset: .balanced,
+                                                to: folder.appendingPathComponent("out.pdf"),
+                                                alternateOutput: slot) { _ in }
+
+        XCTAssertNotNil(outcome.runnerUp, "\(outcome)")
+        XCTAssertFalse(FileManager.default.isLocked(slot))
+    }
+
     private func assertLeftForItsAttachedFiles(_ input: URL, engine: CompressEngine,
                                                line: UInt = #line) async throws {
         try await assertLeftAlone(input, engine: engine, saying: "files attached", line: line)

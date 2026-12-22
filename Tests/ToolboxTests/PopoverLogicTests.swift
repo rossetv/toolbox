@@ -295,6 +295,24 @@ final class PopoverLogicTests: XCTestCase {
         }
     }
 
+    func testAParkedVersionOfALockedFileStillOpens() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let slot = folder.appendingPathComponent("slot.pdf")
+        try Data("parked".utf8).write(to: slot)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: slot.path)
+        defer {
+            try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: slot.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let version = FileVersion(url: slot, bytes: 6, preset: .balanced, variant: .original)
+
+        let opened = try await VersionPreview.url(for: .previous, version: version, of: slot)
+        defer { try? FileManager.default.removeItem(at: opened.deletingLastPathComponent()) }
+
+        XCTAssertFalse(FileManager.default.isLocked(opened), "a locked copy could never be removed")
+    }
+
     func testTheDeliveredFileAndTheOriginalOpenAsTheyAre() async throws {
         for key in [VersionCardKey.shipped, .originalReference] {
             let version = fileVersion(100)

@@ -37,6 +37,7 @@ enum VersionPreview {
         while stem.utf8.count > 200 { stem.removeLast() }
         let copy = folder.appendingPathComponent("\(stem) (\(label(version.variant))).pdf")
         try fm.copyItem(at: version.url, to: copy)
+        fm.unlockCopy(at: copy)
         try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: copy.path)
         return copy
     }

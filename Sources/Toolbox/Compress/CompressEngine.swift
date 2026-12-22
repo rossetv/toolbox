@@ -427,6 +427,8 @@ struct CompressEngine {
     /// not as long as its source.
     private func park(_ version: URL, at slot: URL) -> Bool {
         try? copyVersion(version, slot)
+        // A locked original's lock comes with the copy, and a slot must stay removable.
+        FileManager.default.unlockCopy(at: slot)
         if Self.fileSize(slot) == Self.fileSize(version) { return true }
         try? FileManager.default.removeItem(at: slot)
         return false

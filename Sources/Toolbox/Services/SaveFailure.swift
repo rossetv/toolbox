@@ -102,6 +102,17 @@ struct SaveFailure: LocalizedError, Equatable {
 }
 
 extension FileManager {
+    /// Whether Finder shows the file as locked. Such a file can be neither renamed nor removed.
+    func isLocked(_ url: URL) -> Bool {
+        (try? attributesOfItem(atPath: url.path))?[.immutable] as? Bool == true
+    }
+
+    /// Only for files Toolbox made, never the person's own: `copyItem` carries a lock over to the
+    /// copy.
+    func unlockCopy(at url: URL) {
+        if isLocked(url) { try? setAttributes([.immutable: false], ofItemAtPath: url.path) }
+    }
+
     /// `moveItem` that cannot replace a file which appears between its check of the name and its
     /// rename.
     func moveItemExclusively(at source: URL, to destination: URL) throws {
