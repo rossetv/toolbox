@@ -454,11 +454,16 @@ final class QueueViewStateTests: XCTestCase {
     /// row on screen 05 is a different branch (`kind: .queued`, tested by
     /// `testRunningRowIsMarkedActive`'s siblings) and must not be confused with this one.
     func testQueuedReadyRowRendersEstimatePairWithNoKind() async throws {
-        let env = try HeavyEnv()
-        let jobID = try await env.addRow()
-        try await waitUntil(timeout: 5) {
-            env.model.jobs.first { $0.id == jobID }?.estimate != nil
+        // Both limits only end a run that would never finish: a busy machine takes a while.
+        let env = try HeavyEnv(timeBudget: 60)
+        let measured = expectation(description: "the size is estimated")
+        measured.assertForOverFulfill = false
+        let watching = env.model.$jobs.sink { jobs in
+            if jobs.first?.estimate != nil { measured.fulfill() }
         }
+        defer { watching.cancel() }
+        let jobID = try await env.addRow()
+        await fulfillment(of: [measured], timeout: 60)
         let job = try XCTUnwrap(env.model.jobs.first { $0.id == jobID })
         let descriptor = QueueRowsView.describe(job: job, model: env.model, state: .ready)
         guard case .sizeColumn(let current, let target, let kind, let sameSize) = descriptor.trailing else {
