@@ -406,6 +406,34 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertNil(finished.failureNote)
     }
 
+    func testARunThatLeftAFilePartWayStaysStoppedOnceItsReadIsFinished() async throws {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [:], geometry: [:], pagesRecognised: 0, pagesSkipped: 0, pageCount: 1))
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        let files = try (0..<2).map { _ in try Fixtures.imagePDF() }
+        let engine = HeldEngine { $0 == files[1] }
+        let root = try tempRoot()
+        let history = HistoryStore(directory: root)
+        let model = QueueViewModel(engine: engine, ocrEngine: ocr,
+                                   store: RunnerUpStore(rootOverride: root.appendingPathComponent("cache")),
+                                   history: history)
+        model.outputFolder = root
+        model.ocrOn = true
+        try await add(files, to: model)
+        model.compress()
+        try await waitUntil(timeout: 15) { model.runFinishedCount == 1 }
+        model.cancel()
+        await engine.gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        try await run(model)
+
+        let stopped = try XCTUnwrap(history.batches.last)
+        XCTAssertTrue(stopped.cancelled)
+        XCTAssertEqual(stopped.failureNote, "cancelled")
+    }
+
     func testTheNoteCountsFailuresAndSaysTheirRealCause() async throws {
         let engine = HeldEngine()
         engine.failure = CocoaError(.fileWriteNoPermission)

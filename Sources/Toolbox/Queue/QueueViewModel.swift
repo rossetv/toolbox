@@ -793,7 +793,7 @@ final class QueueViewModel: ObservableObject {
         var unread: Bool
     }
     private var counted: [ToolJob.ID: Counted] = [:]
-    /// Entries with files never started, which finishing a read cannot complete.
+    /// Entries with files left unfinished, which finishing a read cannot complete.
     private var cutShortEntries: Set<UUID> = []
 
     private func count(_ job: ToolJob, _ outcome: RowOutcome, in entry: UUID) -> Counted {
@@ -890,7 +890,8 @@ final class QueueViewModel: ObservableObject {
         // `FileNaming.output` resolves a nil folder — beside the first file's own input.
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
         counted.merge(rows) { _, new in new }
-        if !neverStarted.isEmpty { cutShortEntries.insert(entry) }
+        // A file stopped part way is as unfinished as one never started.
+        if successCount + failures.count < runIDs.count { cutShortEntries.insert(entry) }
         history.record(HistoryBatch(
             id: entry, folderName: folderURL.lastPathComponent, folderURL: folderURL,
             fileCount: runIDs.count,
