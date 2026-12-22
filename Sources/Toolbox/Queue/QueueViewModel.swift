@@ -1322,7 +1322,10 @@ final class QueueViewModel: ObservableObject {
                   let row = versions(for: job), let shipped = row.shipped,
                   // Set back to the untouched input, which is never written to.
                   shipped.variant != .original,
-                  row.searchableByCard[.shipped] == nil else { return false }
+                  row.searchableByCard[.shipped] == nil,
+                  // Looked for each time, so a file that comes back is offered again.
+                  FileManager.default.fileExists(atPath: job.url.path),
+                  FileManager.default.fileExists(atPath: shipped.url.path) else { return false }
             if case .armed = recompressState(for: job) { return false }
             return true
         }
@@ -1584,7 +1587,11 @@ final class QueueViewModel: ObservableObject {
         // Also refused while a switch is in flight: `switchVersions`'s promote is still rewriting
         // the shipped path an outstanding switch owns, and a fresh run here would hand out cache
         // reservations for paths that are transiently absent mid-swap (R9).
-        guard let engine, canStart else { return }
+        guard let engine, canStart else {
+            // A file may have gone since the button was drawn: draw it again.
+            publishJobs()
+            return
+        }
         // The run's settings lock here, before anything reads them (spec §6.5): every job of this
         // batch — including any added while it is live — resolves its destination, verb set and
         // preset through `activeSettings`, so a control the user moves mid-run cannot retarget
@@ -2253,7 +2260,11 @@ final class QueueViewModel: ObservableObject {
               let row = versionStore.versions(for: id), let shipped = row.shipped else { return }
         func refuse(_ note: String) {
             recompressErrors[id] = note
-            refusedReads.insert(id)
+            // A missing file is not held against the row: `unreadJobs` looks for it itself.
+            if FileManager.default.fileExists(atPath: job.url.path),
+               FileManager.default.fileExists(atPath: shipped.url.path) {
+                refusedReads.insert(id)
+            }
             runRedoStarted.insert(id)
             runRedoFailed.insert(id)
             finished = true

@@ -576,6 +576,41 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertEqual(env.model.jobs.count, 2)
     }
 
+    func testStartIsNotOfferedWhileAFileTheReadNeedsIsAway() async throws {
+        for takesOriginal in [true, false] {
+            let (env, _, job) = try await deliveredUnread()
+            let url = takesOriginal ? env.input
+                : try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+            let aside = url.appendingPathExtension("aside")
+            try FileManager.default.moveItem(at: url, to: aside)
+
+            XCTAssertFalse(env.model.canStart)
+            XCTAssertGreaterThan(rebuilds(of: env.model) { env.model.compress() }, 0,
+                                 "a press on a button drawn before the file went redraws it")
+
+            try FileManager.default.moveItem(at: aside, to: url)
+            XCTAssertTrue(env.model.canStart)
+        }
+    }
+
+    func testAReadThatFindsAFileGoneIsOfferedAgainOnceItIsBack() async throws {
+        for takesOriginal in [true, false] {
+            let (env, _, job) = try await deliveredUnread()
+            let url = takesOriginal ? env.input
+                : try XCTUnwrap(env.model.versions(for: job)?.shipped?.url)
+            let aside = url.appendingPathExtension("aside")
+
+            // Gone between the press and the read, which cannot run until this test waits.
+            env.model.compress()
+            try FileManager.default.moveItem(at: url, to: aside)
+            try await waitUntil(timeout: 5) { !env.model.isRunning }
+            try FileManager.default.moveItem(at: aside, to: url)
+
+            XCTAssertNotNil(env.model.recompressErrors[job.id])
+            XCTAssertTrue(env.model.canStart)
+        }
+    }
+
     // MARK: a finished row with work still to come
 
     func testARowStillToBeReadIsNotAddedASecondTime() async throws {
