@@ -336,6 +336,16 @@ final class SettledListTests: XCTestCase {
         return file
     }
 
+    func testAFileGivenANumberIsNotSaidToHaveTheSuffixAlone() {
+        var numbered = done("b", 3_000, 1_000)
+        numbered.delivered = URL(fileURLWithPath: "/files/Contracts/b-compressed-1.pdf")
+
+        let list = SettledList(files: [done("a", 3_000, 1_000), numbered])
+
+        XCTAssertEqual(list.placeDetail, "Beside the originals, with \u{201C}-compressed\u{201D} added to the name, "
+                       + "and a number where that name was taken.")
+    }
+
     func testAddedFilesWaitAboveTheFinishedOnes() {
         let list = SettledList(files: five() + [ready("Garden", 6_200, guess: 2_100),
                                                 ready("Fence", 3_200, guess: 1_400)])

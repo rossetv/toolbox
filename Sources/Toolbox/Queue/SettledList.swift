@@ -373,7 +373,12 @@ struct SettledList: Equatable {
         let place = "\(count) \(folders[0].url.lastPathComponent)"
         guard allBeside else { return (place, "The folder you chose. Your originals haven't moved.") }
         guard let tail = commonSuffix(made) else { return (place, "Beside the originals, which haven't moved.") }
-        return (place, "Beside the originals, with \u{201C}\(tail)\u{201D} added to the name.")
+        let isNumbered = made.contains {
+            $0.delivered?.deletingPathExtension().lastPathComponent
+                != $0.source.deletingPathExtension().lastPathComponent + tail
+        }
+        let number = isNumbered ? ", and a number where that name was taken" : ""
+        return (place, "Beside the originals, with \u{201C}\(tail)\u{201D} added to the name\(number).")
     }
 
     /// What was added to every name, or nil when the new files do not all share it.
