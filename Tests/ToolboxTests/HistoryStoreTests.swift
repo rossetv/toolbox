@@ -331,6 +331,81 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual([entry.successCount, entry.fileCount], [2, 2])
     }
 
+    /// One smaller file and no second version.
+    private func compresses(_ env: HeavyEnv, to bytes: @escaping @Sendable (Int) -> Int) {
+        env.stub.script = { call, _ in
+            .init(outcome: .compressed(before: 9_000, after: bytes(call)),
+                  shippedBytes: bytes(call), runnerUpBytes: nil)
+        }
+    }
+
+    func testAQualityChangeWithFilesAddedRecordsTheWholeSaving() async throws {
+        let env = try HeavyEnv()
+        compresses(env) { $0 == 1 ? 3_000 : 1_000 }
+        env.model.preset = .balanced
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+
+        env.model.preset = .smallestSize
+        try await add([try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 16_000, "as much as is on screen")
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 16_000, "the first file's saving counted once")
+    }
+
+    func testAnAnswerGivenAfterTheRunCorrectsTheSaving() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in
+            .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 3_000,
+                                      compress: .compressed(before: 9_000, after: 3_000),
+                                      shippedVariant: .plain,
+                                      runnerUp: RetainedVariant(kind: .mrc, bytes: 4_000,
+                                                                searchable: false)),
+                  shippedBytes: 3_000, runnerUpBytes: 4_000)
+        }
+        try await add([env.input], to: env.model)
+        try await run(env.model)
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 6_000)
+
+        await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
+
+        XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
+        XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
+    }
+
+    func testFinishingAStoppedReadCorrectsTheEntry() async throws {
+        let ocr = StubOCREngine(document: RecognisedDocument(
+            pageText: [0: [PositionedText(text: "HELLO",
+                                          boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]],
+            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1))
+        let gate = Gate()
+        ocr.gate = gate
+        ocr.recogniseError = CancellationError()
+        ocr.throwOnRecogniseCall = 1
+        let env = try HeavyEnv(ocrEngine: ocr)
+        compresses(env) { _ in 1_000 }
+        env.model.ocrOn = true
+        try await add([env.input], to: env.model)
+        env.model.compress()
+        try await waitUntil(timeout: 10) { ocr.recogniseCallCount == 1 }
+        env.model.cancel()
+        await gate.open()
+        try await waitUntil(timeout: 10) { !env.model.isRunning }
+        let stopped = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual([stopped.cancelled, stopped.partial], [true, true])
+        XCTAssertEqual(stopped.searchableCount, 0)
+
+        try await run(env.model)
+
+        XCTAssertEqual(env.history.batches.count, 1)
+        let finished = try XCTUnwrap(env.history.batches.first)
+        XCTAssertEqual([finished.cancelled, finished.partial], [false, false])
+        XCTAssertEqual(finished.searchableCount, 1)
+        XCTAssertNil(finished.failureNote)
+    }
+
     func testTheNoteCountsFailuresAndSaysTheirRealCause() async throws {
         let engine = HeldEngine()
         engine.failure = CocoaError(.fileWriteNoPermission)

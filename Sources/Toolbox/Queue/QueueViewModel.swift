@@ -705,6 +705,8 @@ final class QueueViewModel: ObservableObject {
         // The row may be being read or re-run: the answer waits for that and then takes effect.
         await waitToSwitch(id)
         await keepVariant(keepRebuilt ? .mrc : .plain, for: id)
+        // A run still on will record what was chosen itself.
+        if !runIDs.contains(id) { correctHistory(for: id) }
     }
 
     /// Make `kind` the delivered file, when the row is not already shipping it. The caller holds
@@ -782,14 +784,61 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: recent-batches history (spec §6.9)
 
+    /// What one row put into its history entry, so that a later change to the row can correct it.
+    private struct Counted {
+        let entry: UUID
+        var saved: Int
+        var searchable: Bool
+        var partial: Bool
+        var unread: Bool
+    }
+    private var counted: [ToolJob.ID: Counted] = [:]
+    /// Entries with files never started, which finishing a read cannot complete.
+    private var cutShortEntries: Set<UUID> = []
+
+    private func count(_ job: ToolJob, _ outcome: RowOutcome, in entry: UUID) -> Counted {
+        // Floored at zero: a file that grew with its text must not take from the others' savings.
+        let saved = displayedSizes(for: job).map { max(0, $0.before - $0.after) } ?? 0
+        let searchable: Bool
+        if let row = versionStore.versions(for: job.id) {
+            searchable = Self.madeSearchable(row)
+        } else if case .added = outcome.ocr {
+            // A file rescued or only read has no versions; its outcome is all there is.
+            searchable = true
+        } else {
+            searchable = false
+        }
+        return Counted(entry: entry, saved: saved, searchable: searchable,
+                       partial: outcome.isDegraded, unread: outcome.ocr == .cancelled)
+    }
+
+    /// A late answer to a scan's question, or a read finished later, changes what an entry says.
+    private func correctHistory(for id: ToolJob.ID) {
+        guard let old = counted[id], var batch = history.batches.first(where: { $0.id == old.entry }),
+              let job = queue.jobs.first(where: { $0.id == id }),
+              let outcome = latestOutcome(for: id) else { return }
+        let new = count(job, outcome, in: old.entry)
+        counted[id] = new
+        batch.savedBytes += new.saved - old.saved
+        batch.searchableCount += (new.searchable ? 1 : 0) - (old.searchable ? 1 : 0)
+        let rows = counted.values.filter { $0.entry == batch.id }
+        batch.partial = rows.contains(where: \.partial)
+        // Nothing of a stopped run is left to do.
+        if old.unread, batch.cancelled, !cutShortEntries.contains(batch.id),
+           !rows.contains(where: \.unread) {
+            batch.cancelled = false
+            let rest = batch.failureNote?.components(separatedBy: ", ").filter { $0 != "cancelled" }
+            batch.failureNote = rest.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+        }
+        history.amend(batch)
+    }
+
     /// Record this pass into `history`, reading `lockedRun`/`runQueuedIDs` before `compress()`'s
     /// own tail clears them.
     ///
-    /// The files counted are every row the run took on, redone and resumed ones included. The
-    /// SAVING is the freshly queued rows' only: a redone row's `originalBytes - shipped.bytes` is
-    /// its lifetime saving, already folded into `lifetimeSavedBytes` by the batch that first
-    /// delivered it. A pass with no freshly queued rows is therefore not a new batch and records
-    /// nothing.
+    /// The files and the saving are those of every row the run took on, redone and resumed ones
+    /// included. The lifetime total gains only what an earlier entry had not counted. A pass with
+    /// no freshly queued rows is not a new batch and records nothing.
     private func recordBatchHistory(skipped: Int) {
         guard let settings = lockedRun, let batchStart = batchStartTime else { return }
         let jobsByID = Dictionary(uniqueKeysWithValues: queue.jobs.map { ($0.id, $0) })
@@ -800,7 +849,9 @@ final class QueueViewModel: ObservableObject {
             return (rowStartTimes[id] ?? .distantPast) < batchStart
         })
         guard !runQueuedIDs.isSubset(of: neverStarted) else { return }
-        var savedBytes = 0
+        let entry = UUID()
+        var rows: [ToolJob.ID: Counted] = [:]
+        var gain = 0
         var searchableCount = 0
         var successCount = 0
         var failures: [FailureCause] = []
@@ -821,28 +872,13 @@ final class QueueViewModel: ObservableObject {
             }
             // Nothing to gain is still a file dealt with.
             successCount += 1
-            if runQueuedIDs.contains(id), let sizes = displayedSizes(for: job) {
-                // Floored at zero, never subtracted: a row whose OCR append grew the delivered
-                // file past the original (`RowOutcome.grew`, spec §6.3) is a real, legitimate row
-                // state — but `lifetimeSavedBytes` is a persisted, monotonic "saved since you
-                // installed Toolbox" counter, and one grown row must never make it go DOWN by
-                // dragging the rest of the batch's genuine savings negative.
-                savedBytes += max(0, sizes.before - sizes.after)
-            }
-            if runQueuedIDs.contains(id) ? outcome.isDegraded : runRedoDegraded.contains(id) {
-                partial = true
-            }
-            if let row = versionStore.versions(for: id) {
-                if Self.madeSearchable(row) { searchableCount += 1 }
-            } else if case .added = outcome.ocr {
-                // No `RowVersions` entry means the compress leg never recorded one at all — a
-                // rescue or a verb-off OCR-only delivery (`ingestCompletedJobs`'s
-                // `case .skipped, nil: continue`). Such a row can NEVER re-arm
-                // (`recompressState`'s `case nil, .skipped: return .none`), so unlike a
-                // compressed row's, `job.state`'s outcome can never go stale for it — the store
-                // has nothing to say, so the outcome IS the truth here.
-                searchableCount += 1
-            }
+            var row = count(job, latestOutcome(for: id) ?? outcome, in: entry)
+            let isNew = runQueuedIDs.contains(id)
+            if !isNew { row.partial = runRedoDegraded.contains(id) }
+            rows[id] = row
+            gain += isNew ? row.saved : max(0, row.saved - (counted[id]?.saved ?? row.saved))
+            if row.searchable { searchableCount += 1 }
+            if row.partial { partial = true }
         }
         // A cancelled run with nothing done leaves no trace (spec §6.9).
         guard !runCancelled || successCount > 0 else { return }
@@ -853,16 +889,19 @@ final class QueueViewModel: ObservableObject {
         // `settings.folder` is the locked save destination; nil resolves the same way
         // `FileNaming.output` resolves a nil folder — beside the first file's own input.
         let folderURL = settings.folder ?? representative.url.deletingLastPathComponent()
+        counted.merge(rows) { _, new in new }
+        if !neverStarted.isEmpty { cutShortEntries.insert(entry) }
         history.record(HistoryBatch(
-            folderName: folderURL.lastPathComponent, folderURL: folderURL,
+            id: entry, folderName: folderURL.lastPathComponent, folderURL: folderURL,
             fileCount: runIDs.count,
             presetTitle: settings.compressOn ? settings.preset.title : nil,
             compressOn: settings.compressOn, ocrOn: settings.ocrOn,
-            savedBytes: savedBytes, searchableCount: searchableCount,
+            savedBytes: rows.values.reduce(0) { $0 + $1.saved }, searchableCount: searchableCount,
             successCount: successCount,
             failureNote: batchNote(failures: failures, skipped: skipped,
                                    notStarted: neverStarted.count),
-            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled))
+            partial: partial, problem: !failures.isEmpty, cancelled: runCancelled),
+                       lifetimeGain: gain)
     }
 
     private enum FailureCause: CaseIterable {
@@ -2397,6 +2436,7 @@ final class QueueViewModel: ObservableObject {
         for (card, isSearchable) in searchable {
             versionStore.setSearchable(isSearchable, card: card, for: id)
         }
+        correctHistory(for: id)
     }
 
     /// A recompress attempt's two reserved artefacts — `plan.temp` and `plan.runnerUp` — neither of
@@ -2740,8 +2780,10 @@ final class QueueViewModel: ObservableObject {
     /// a version without the text says so, after a switch too.
     private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID) {
         guard let reading, reading != .cancelled, var outcome = latestOutcome(for: id) else { return }
+        let wasUnread = outcome.ocr == .cancelled
         outcome.ocr = reading
         readOutcomes[id] = outcome
+        if wasUnread { correctHistory(for: id) }
     }
 
     private func latestOutcome(for id: ToolJob.ID) -> RowOutcome? {
