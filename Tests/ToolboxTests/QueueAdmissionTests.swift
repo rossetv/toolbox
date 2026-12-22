@@ -274,9 +274,10 @@ final class QueueAdmissionTests: XCTestCase {
             return try XCTUnwrap(QueueRowsView.describe(job: now, model: env.model, state: .finished).metaAccent)
         }
 
-        XCTAssertTrue(try note().text.hasPrefix("The new version is \(new.lastPathComponent)"), try note().text)
-        XCTAssertTrue(try note().text.contains(url.lastPathComponent), try note().text)
-        XCTAssertEqual(try note().colour, Theme.Colors.textSecondary)
+        let kept = try note()
+        XCTAssertTrue(kept.text.hasPrefix("The new version is \(new.lastPathComponent)"), kept.text)
+        XCTAssertTrue(kept.text.contains(url.lastPathComponent), kept.text)
+        XCTAssertEqual(kept.colour, Theme.Colors.textSecondary)
         XCTAssertEqual(env.model.settled.mark, .done, "nothing failed")
 
         // A switch that fails beside it is a failure.
@@ -714,7 +715,9 @@ final class QueueAdmissionTests: XCTestCase {
     }
 
     func testComingForwardSeesFilesThatHaveComeBack() async throws {
-        let (env, _, _) = try await deliveredUnread()
+        let (env, _, job) = try await deliveredUnread()
+        // A scan's question comes before anything else its row has to say.
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
         let aside = env.input.appendingPathExtension("aside")
         try FileManager.default.moveItem(at: env.input, to: aside)
         XCTAssertEqual(env.model.settled.nextStep, .showInFinder)
@@ -849,7 +852,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(words(env, job).contains("couldn't add the text"), words(env, job))
+        XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
     }
 
     private func words(_ env: HeavyEnv, _ job: ToolJob) -> String {
@@ -867,7 +870,7 @@ final class QueueAdmissionTests: XCTestCase {
 
         let note = env.model.recompressErrors[job.id] ?? ""
         XCTAssertTrue(note.contains("You changed"), note)
-        XCTAssertTrue(words(env, job).contains("couldn't add the text"), words(env, job))
+        XCTAssertTrue(words(env, job).contains("Text couldn't be read"), words(env, job))
         XCTAssertTrue(note.contains("Switch failed"), note)
     }
 

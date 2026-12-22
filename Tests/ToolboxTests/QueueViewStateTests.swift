@@ -1050,6 +1050,7 @@ final class QueueViewStateTests: XCTestCase {
         let env = try HeavyEnv(ocrEngine: StubOCREngine(document: added))
         env.model.ocrOn = true
         let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
         let first = QueueRowsView.describe(job: job, model: env.model, state: .finished)
         XCTAssertEqual(first.emphasis, .none, "sanity: the first version can be searched")
 
@@ -1058,7 +1059,9 @@ final class QueueViewStateTests: XCTestCase {
         let row = QueueRowsView.describe(job: job, model: env.model, state: .finished)
         XCTAssertEqual(row.meta, "Original version, but not searchable")
         XCTAssertEqual(row.emphasis, .degraded)
-        XCTAssertEqual(row.trailing, .status(text: QueueByteFormat.string(9_000), kind: .warn))
+        // The original is measured as it is now.
+        let size = QueueByteFormat.string(TestSupport.fileSize(env.input))
+        XCTAssertEqual(row.trailing, .status(text: size, kind: .warn))
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .note, "no plain success")
         XCTAssertTrue(env.model.settled.details.contains { $0.text == "1 has a note" })
     }
@@ -1073,6 +1076,7 @@ final class QueueViewStateTests: XCTestCase {
         let env = try HeavyEnv(ocrEngine: ocr)
         env.model.ocrOn = true
         let job = try await env.runToDone()
+        await env.model.resolveConsent(job.id, keepRebuilt: true)
         try FileManager.default.removeItem(
             at: try XCTUnwrap(env.model.versions(for: job)?.runnerUp?.url))
         ocr.throwOnRecogniseCall = 2

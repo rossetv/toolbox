@@ -16,10 +16,12 @@ final class HeaderFooterTests: XCTestCase {
     // MARK: the footer
 
     func testASkippedFileIsLeftOutOfTheEstimate() async throws {
-        let env = try HeavyEnv()
+        // Both limits only end a run that would never finish: estimates still going from earlier
+        // tests are waited for first.
+        let env = try HeavyEnv(timeBudget: 60)
         try await env.addRow()
         let skipped = try await env.addRow(try Fixtures.imagePDF())
-        try await waitUntil(timeout: 10) { env.model.jobs.allSatisfy { $0.estimate != nil } }
+        try await waitUntil(timeout: 60) { env.model.jobs.allSatisfy { $0.estimate != nil } }
         env.model.setSkipped(true, for: skipped)
 
         let title = QueueFooterView.words(model: env.model).title

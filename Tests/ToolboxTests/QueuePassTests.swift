@@ -1177,7 +1177,8 @@ final class QueuePassTests: XCTestCase {
         func meta() throws -> String {
             QueueRowsView.describe(job: try job(model, id), model: model, state: .finished).meta
         }
-        XCTAssertTrue(try meta().contains("couldn't add the text"), try meta())
+        let why = try meta()
+        XCTAssertTrue(why.contains("couldn't add the text"), why)
         XCTAssertEqual(model.standing(of: try job(model, id)), .note)
 
         // Now only the version that is switched away from fails to take the text.
@@ -1188,7 +1189,8 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.versions(for: try job(model, id))?.searchableByCard[.shipped], true)
         XCTAssertNil(model.recompressErrors[id])
         XCTAssertEqual(model.standing(of: try job(model, id)), .done)
-        XCTAssertFalse(try meta().contains("couldn't"), try meta())
+        let after = try meta()
+        XCTAssertFalse(after.contains("couldn't"), after)
     }
 
     /// "Keep photographs" is an instant switch between two files already on disk — and it moves the
@@ -1390,6 +1392,7 @@ final class QueuePassTests: XCTestCase {
                        .failed("Toolbox couldn't add the text to this PDF."))
         // Changing the quality again drops the notes, not the reason.
         model.preset = .balanced
+        await model.resolveConsent(id, keepRebuilt: true)
         XCTAssertEqual(outcome(model, id)?.ocr,
                        .failed("Toolbox couldn't add the text to this PDF."))
         XCTAssertEqual(model.standing(of: try job(model, id)), .note)
