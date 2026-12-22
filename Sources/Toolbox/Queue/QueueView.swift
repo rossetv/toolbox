@@ -117,11 +117,17 @@ struct QueueView: View {
         // on every id change, including consent → consent (spec §7's multi-scan case), which a
         // bare `if let` would not — SwiftUI would reuse the view and its `@State` across two
         // different rows' consents.
+        // The dim and the fade belong to the container, which stays while one sheet replaces
+        // another: only the card inside changes, the old one leaving at once.
         .overlay {
             if let sheet = activeSheet {
-                sheetContent(sheet)
-                    .id(sheet.id)
-                    .transition(.opacity)
+                ZStack {
+                    Color.black.opacity(0.22).ignoresSafeArea()
+                    sheetContent(sheet)
+                        .id(sheet.id)
+                        .transition(.identity)
+                }
+                .transition(.opacity)
             }
         }
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: activeSheet)
@@ -142,7 +148,12 @@ struct QueueView: View {
         // value would actually change, so the two handlers below settle in one hop and never ping-pong.
         .onChange(of: showAbout.wrappedValue) { _, isShowing in
             if isShowing {
-                activeSheet = .about
+                // About never replaces an open sheet: it would throw away what was chosen there.
+                if activeSheet == nil {
+                    activeSheet = .about
+                } else if activeSheet != .about {
+                    showAbout.wrappedValue = false
+                }
             } else if case .about = activeSheet {
                 activeSheet = nil
             }

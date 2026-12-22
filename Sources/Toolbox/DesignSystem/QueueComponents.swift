@@ -1474,8 +1474,9 @@ private struct NonVibrantWindowAppearance: NSViewRepresentable {
     .background(Theme.Colors.background)
 }
 
-/// Shared sheet container — dim overlay, centred card, corner radius, shadow, and the fade +
-/// rise + scale entrance (Reduce Motion: appears instantly).
+/// Shared sheet container — centred card, corner radius, shadow, and the fade + rise + scale
+/// entrance (Reduce Motion: appears instantly). The dim behind it belongs to the presenter, so
+/// one dim can stay while one card replaces another.
 struct SheetChrome<Content: View>: View {
     var width: CGFloat
     var topOffset: CGFloat = 52
@@ -1486,8 +1487,6 @@ struct SheetChrome<Content: View>: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            Color.black.opacity(hasAppeared || reduceMotion ? 0.22 : 0)
-                .ignoresSafeArea()
             content()
                 .frame(width: width)
                 .background(Theme.Colors.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous))
@@ -1503,6 +1502,7 @@ struct SheetChrome<Content: View>: View {
                 .opacity(hasAppeared || reduceMotion ? 1 : 0)
                 .offset(y: hasAppeared || reduceMotion ? 0 : 14)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             guard !reduceMotion else { hasAppeared = true; return }
             withAnimation(.easeOut(duration: Theme.Motion.sheet)) { hasAppeared = true }
