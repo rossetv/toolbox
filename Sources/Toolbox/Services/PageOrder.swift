@@ -144,11 +144,16 @@ extension PDFDocument {
 
     /// The file specifications of the attachment notes on the pages.
     private var noteSpecifications: [CGPDFDictionaryRef] {
+        // Looking each page up by its number is slow in a long flat tree, so the tree is walked once.
+        // The lookup is left for a tree that disagrees with the page count.
+        let leaves = pageTreeLeaves()
+        let pages = leaves?.count == pageCount ? leaves ?? [] : (0..<pageCount).compactMap {
+            documentRef?.page(at: $0 + 1)?.dictionary
+        }
         var specifications: [CGPDFDictionaryRef] = []
-        for number in 0..<pageCount {
+        for page in pages {
             var notes: CGPDFArrayRef?
-            guard let page = documentRef?.page(at: number + 1)?.dictionary,
-                  CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
+            guard CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
             for index in 0..<CGPDFArrayGetCount(notes) {
                 var note: CGPDFDictionaryRef?
                 var specification: CGPDFDictionaryRef?

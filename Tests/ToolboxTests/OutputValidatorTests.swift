@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import CoreGraphics
+import PDFKit
 import XCTest
 @testable import Toolbox
 
@@ -65,6 +66,33 @@ final class OutputValidatorTests: XCTestCase {
         let input = try file("the whole file")
         XCTAssertFalse(try validator.validate(input: input, output: file("the whole")))
         XCTAssertTrue(try validator.validate(input: input, output: input))
+    }
+
+    /// Looking up each page of a long flat tree by its number takes many seconds.
+    func testNotesInAManyPagedFileAreFoundQuickly() throws {
+        let count = 20_000
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10]"
+        let last = count + 2
+        func file(_ contents: String) throws -> PDFDocument {
+            let kids = (3...last).map { "\($0) 0 R" }.joined(separator: " ")
+            let objects = [
+                Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                Fixtures.rawObject(2, "<< /Type /Pages /Kids [\(kids)] /Count \(count) >>"),
+            ] + (3..<last).map { Fixtures.rawObject($0, "\(page) >>") } + [
+                Fixtures.rawObject(last, "\(page) /Annots [\(last + 1) 0 R] >>"),
+                Fixtures.rawObject(last + 1, "<< /Type /Annot /Subtype /FileAttachment /Rect [1 1 3 3] /FS \(last + 2) 0 R >>"),
+                Fixtures.rawObject(last + 2, "<< /Type /Filespec /F (a.txt) /EF << /F \(last + 3) 0 R >> >>"),
+                Fixtures.rawStream(last + 3, body: Data(contents.utf8)),
+            ]
+            return try XCTUnwrap(PDFDocument(url: Fixtures.rawPDF(objects, root: 1, name: "long.pdf")))
+        }
+        let source = try file("the whole file")
+        let cut = try file("the whole")
+
+        let start = Date()
+        XCTAssertTrue(source.keepsAttachedFiles(of: source))
+        XCTAssertFalse(cut.keepsAttachedFiles(of: source), "the note on the last page was not compared")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }
 
     func testPageCountMismatchFails() throws {
