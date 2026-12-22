@@ -106,7 +106,8 @@ struct LockedPDF {
     let document: PDFDocument
     private let password: String?
     private let isProtected: Bool
-    private let allowed: CGPDFAccessPermissions
+    /// Nil when the file has limits that could not be read, and so cannot be kept.
+    private let allowed: CGPDFAccessPermissions?
 
     /// - Parameter password: nil for a file that opens for anyone.
     init(opening url: URL, password: String? = nil) throws {
@@ -120,12 +121,12 @@ struct LockedPDF {
         // The owner password lifts the limits, and the result opens with that password alone.
         if !document.isEncrypted || document.permissionsStatus == .owner {
             allowed = Self.everything
-        } else {
-            var allowed = CGPDFAccessPermissions(rawValue: UInt32(document.accessPermissions.rawValue))
-            if case .found(let lock) = Self.lock(of: url), let read = lock.allowed { allowed = read }
+        } else if case .found(let lock) = Self.lock(of: url), var allowed = lock.allowed {
             // PDFKit cannot write "changes, but no comments", and would allow both.
             if !allowed.contains(.allowsCommenting) { allowed.remove(.allowsDocumentChanges) }
             self.allowed = allowed
+        } else {
+            allowed = nil
         }
     }
 
@@ -185,9 +186,9 @@ struct LockedPDF {
 
     /// A new file in `folder` with the content of `finished`, locked with the password and limits
     /// this file was opened with. It is read back from disk first: when anything about it is in
-    /// doubt it is deleted, and this throws.
+    /// doubt it is deleted, and this throws. It also throws when the limits of this file are unknown.
     func seal(_ finished: URL, in folder: URL) throws -> URL {
-        guard isProtected else { throw Failure.cannotLock }
+        guard isProtected, let allowed else { throw Failure.cannotLock }
         let content = try Self.open(finished, password: nil)
         var options = Self.options(allowing: allowed)
         if let password { options[.userPasswordOption] = password }

@@ -253,6 +253,36 @@ final class LockedPDFTests: XCTestCase {
                        LockedFixtures.everything.subtracting([.allowsCommenting, .allowsDocumentChanges]))
     }
 
+    /// PDFKit opens each of them, and says it has no limits.
+    func testLimitsThatCannotBeReadAreNotDropped() throws {
+        let noChanges = LockedFixtures.everything.subtracting(.allowsDocumentChanges)
+        let finished = try Fixtures.bornDigitalPDF(pages: 1)
+        for user in [nil, password] {
+            let whole = try LockedFixtures.pdf(user: user, allowed: noChanges)
+            let files = [
+                "junk before the header": try altered(whole) { Data("junk\n".utf8) + $0 },
+                "a wrong startxref": try altered(whole) { data in
+                    let end = data.range(of: Data("startxref".utf8), options: .backwards)?.lowerBound
+                    return data.prefix(end ?? 0) + Data("startxref\n7\n%%EOF\n".utf8)
+                },
+                "two versions of the lock": try appending(
+                    "%\(encryptionObject(of: whole)) 0 obj << /Filter /Standard /V 2 /R 3 /Length 128 /P -4 >>",
+                    to: whole),
+            ]
+            for (damage, file) in files {
+                let source = try LockedPDF(opening: file, password: user)
+                XCTAssertThrowsError(try source.seal(finished, in: folder), damage) {
+                    XCTAssertEqual($0 as? LockedPDF.Failure, .cannotLock, damage)
+                }
+                // The owner password lifts the limits, so there is nothing to keep.
+                if user != nil {
+                    let owned = try LockedPDF(opening: file, password: LockedFixtures.ownerPassword)
+                    XCTAssertNoThrow(try owned.seal(finished, in: folder), damage)
+                }
+            }
+        }
+    }
+
     func testTheOwnerPasswordLocksTheResultWithoutLimits() throws {
         let owner = LockedFixtures.ownerPassword
         let locked = try LockedPDF(opening: LockedFixtures.pdf(allowed: []), password: owner)
@@ -317,6 +347,26 @@ final class LockedPDFTests: XCTestCase {
 
     private func files() throws -> [String] {
         try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+    }
+
+    private func altered(_ file: URL, _ change: (Data) throws -> Data) throws -> URL {
+        let url = try Fixtures.uniqueURL("altered.pdf")
+        try change(Data(contentsOf: file)).write(to: url)
+        return url
+    }
+
+    /// `file` with `text` after its end, still leading to the same trailer.
+    private func appending(_ text: String, to file: URL) throws -> URL {
+        try altered(file) { data in
+            let pointer = try XCTUnwrap(data.range(of: Data("startxref".utf8), options: .backwards))
+            return data + Data("\n\(text)\n".utf8) + data[pointer.lowerBound...]
+        }
+    }
+
+    private func encryptionObject(of file: URL) throws -> Int {
+        let text = String(decoding: try Data(contentsOf: file), as: Unicode.ASCII.self)
+        let match = try XCTUnwrap(text.range(of: #"/Encrypt \d+ 0 R"#, options: .regularExpression))
+        return try XCTUnwrap(Int(text[match].split(separator: " ")[1]))
     }
 
     /// The parts `LockedFixtures.aes256PDF` can carry. `file` must open for anyone.
