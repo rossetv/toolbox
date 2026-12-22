@@ -33,12 +33,14 @@ enum ShiftedPages {
     }
 
     /// One page that is a single picture, placed so that a viewer shows `picture` upright.
-    static func scan(_ picture: CGImage, origin: CGPoint, rotation: Int) throws -> URL {
+    /// `overlay` is drawn after it with the font `/F0`, and `extra` goes into the page's dictionary.
+    static func scan(_ picture: CGImage, origin: CGPoint, rotation: Int, overlay: String = "",
+                     font: String = "Helvetica", extra: String = "") throws -> URL {
         let jpeg = try XCTUnwrap(MRCPageEncoder.encodeJPEG(picture, quality: 0.95))
         let m = placement(origin: origin, rotation: rotation)
         return try page(origin: origin, rotation: rotation, crop: nil,
-                        content: "q \(m.a) \(m.b) \(m.c) \(m.d) \(m.tx) \(m.ty) cm /Im0 Do Q",
-                        image: Fixtures.rawStream(5, body: jpeg.data, extraKeys: "/Type /XObject /Subtype /Image "
+                        content: "q \(m.a) \(m.b) \(m.c) \(m.d) \(m.tx) \(m.ty) cm /Im0 Do Q \(overlay)",
+                        font: font, extra: extra, image: Fixtures.rawStream(5, body: jpeg.data, extraKeys: "/Type /XObject /Subtype /Image "
                             + "/Width \(picture.width) /Height \(picture.height) /ColorSpace /DeviceRGB "
                             + "/BitsPerComponent 8 /Filter /DCTDecode"))
     }
@@ -100,15 +102,17 @@ enum ShiftedPages {
     }
 
     private static func page(origin: CGPoint, rotation: Int, crop: CGRect?, content: String,
+                             font: String = "Helvetica", extra: String = "",
                              image: (num: Int, body: Data)? = nil) throws -> URL {
         func box(_ r: CGRect) -> String { "[ \(r.minX) \(r.minY) \(r.maxX) \(r.maxY) ]" }
         let cropBox = crop.map { " /CropBox \(box($0.offsetBy(dx: origin.x, dy: origin.y)))" } ?? ""
-        let resources = image == nil ? "<< >>" : "<< /XObject << /Im0 5 0 R >> >>"
+        let resources = image == nil ? "<< >>" : "<< /XObject << /Im0 5 0 R >> /Font << /F0 << /Type /Font /Subtype /Type1 "
+            + "/BaseFont /\(font) /Encoding /WinAnsiEncoding >> >> >>"
         var objects = [
             Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
             Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"),
             Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox \(box(CGRect(origin: origin, size: size)))"
-                + "\(cropBox) /Rotate \(rotation) /Contents 4 0 R /Resources \(resources) >>"),
+                + "\(cropBox) /Rotate \(rotation) /Contents 4 0 R /Resources \(resources) \(extra) >>"),
             Fixtures.rawStream(4, body: Data(content.utf8)),
         ]
         if let image { objects.append(image) }

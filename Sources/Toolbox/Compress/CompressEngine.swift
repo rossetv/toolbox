@@ -569,6 +569,23 @@ struct CompressEngine {
         (1...maxPages).contains(document.pageCount) && document.hasSoundPageTree
     }
 
+    /// The page's crop box where a rebuilt page, upright and starting at 0,0, needs it; nil when the
+    /// page has none. The box is taken as the file has it, even where it reaches outside the page or
+    /// is empty: viewers differ on those, and each then shows what it showed of the source.
+    private static func displayedCrop(of page: PDFPage, mediaBox: CGRect) -> CGRect? {
+        guard let crop = page.pageRef?.getBoxRect(.cropBox), crop != mediaBox,
+              [crop.minX, crop.minY, crop.maxX, crop.maxY].allSatisfy(\.isFinite) else { return nil }
+        // Turning a point of the source page upright is the inverse of `userPoint`, which is
+        // `userPoint` with the opposite rotation on the page as displayed.
+        let upright = CGRect(origin: .zero, size: PDFWriter.displayedSize(mediaBox: mediaBox, rotation: page.rotation))
+        func turned(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            PDFWriter.userPoint(displayed: CGPoint(x: x - mediaBox.minX, y: y - mediaBox.minY),
+                                mediaBox: upright, rotation: -page.rotation)
+        }
+        let a = turned(crop.minX, crop.minY), b = turned(crop.maxX, crop.maxY)
+        return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    }
+
     private func bilevelCompress(_ input: URL,
                                  preset: CompressPreset,
                                  to work: URL,
@@ -588,6 +605,8 @@ struct CompressEngine {
             guard let page = document.page(at: index) else { return nil }
             let box = page.bounds(for: .mediaBox)
             guard box.width > 0, box.height > 0 else { return nil }
+
+            let crop = Self.displayedCrop(of: page, mediaBox: box)
 
             // Preserve an OCR text layer if the page carries one. A page with extractable text that
             // cannot be faithfully re-embedded declines the whole document to gs (which keeps it):
@@ -626,6 +645,7 @@ struct CompressEngine {
             // displayed size (swapped at 90°/270°) and carries no `/Rotate` — see `BilevelPDFComposer.Page`.
             pages.append(.init(image: encoded,
                                size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
+                               crop: crop,
                                text: ocrText))
             progress(Double(index + 1) / Double(document.pageCount))
         }
@@ -740,7 +760,8 @@ struct CompressEngine {
             // The layers are rendered upright (rotation baked into the pixels), so the composed page
             // uses the displayed size (swapped at 90°/270°) and carries no `/Rotate` — see `MRCComposer.Page`.
             pages.append(MRCComposer.Page(content: content,
-                                          size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation)))
+                                          size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
+                                          crop: Self.displayedCrop(of: page, mediaBox: box)))
             verdicts.append(verdict)
             if case .mrcEncoded = verdict { anyMRC = true }
             progress(Double(index + 1) / Double(document.pageCount))

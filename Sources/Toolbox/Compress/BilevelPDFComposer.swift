@@ -24,6 +24,8 @@ enum BilevelPDFComposer {
         /// these displayed dimensions and a viewer shows it the right way up. Re-stamping the
         /// source `/Rotate` here would turn the already-upright scan a second time.
         let size: CGSize
+        /// The page's `/CropBox`, in the composed page's own space. Nil when the source has none.
+        let crop: CGRect?
         /// An invisible OCR text layer to re-embed on this page, its boxes **normalised to the
         /// composed page's own displayed space** (bottom-left origin, 0…1). Empty for a scan with
         /// no text. Because the composed page has origin (0,0), no `/Rotate`, and MediaBox equal to
@@ -32,9 +34,10 @@ enum BilevelPDFComposer {
         /// so a scan that was OCR'd keeps its searchable layer through a Rung-2 rebuild.
         let text: [PositionedText]
 
-        init(image: CCITTEncoder.Encoded, size: CGSize, text: [PositionedText] = []) {
+        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, text: [PositionedText] = []) {
             self.image = image
             self.size = size
+            self.crop = crop
             self.text = text
         }
     }
@@ -101,7 +104,7 @@ enum BilevelPDFComposer {
             let fontEntry = page.text.isEmpty ? "" : " /Font << /\(fontResource) \(fontObject) 0 R >>"
             beginObject(pageObject)
             append("""
-            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)] \
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(cropBoxEntry(page.crop)) \
             /Resources << /XObject << /Im0 \(imageObject) 0 R >>\(fontEntry) >> \
             /Contents \(contentObject) 0 R >>
             endobj
@@ -158,6 +161,13 @@ enum BilevelPDFComposer {
         }
         append("trailer\n<< /Size \(objectCount) /Root 1 0 R >>\nstartxref\n\(startxref)\n%%EOF\n")
         return out
+    }
+
+    /// The page dictionary's `/CropBox` entry, empty when there is no box to write.
+    static func cropBoxEntry(_ crop: CGRect?) -> String {
+        guard let crop else { return "" }
+        let corners = [crop.minX, crop.minY, crop.maxX, crop.maxY].map(number).joined(separator: " ")
+        return " /CropBox [\(corners)]"
     }
 
     /// A single 20-byte classic-xref entry for an in-use object. `%ld` (not `%d`) is required:
