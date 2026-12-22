@@ -1418,10 +1418,8 @@ struct PopoverChrome<Content: View>: View {
             .padding(7)
             .frame(width: width)
             .background(Theme.Colors.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-                    .strokeBorder(Theme.Colors.stroke, lineWidth: 0.5)
-            )
+            // Grouped first, or the shadow falls on every text and control inside the card.
+            .compositingGroup()
             .shadow(color: .black.opacity(0.24), radius: 23, x: 0, y: 16)
             .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.95)
             .opacity(hasAppeared || reduceMotion ? 1 : 0)
@@ -1497,6 +1495,8 @@ struct SheetChrome<Content: View>: View {
                     RoundedRectangle(cornerRadius: Theme.Radius.sheet, style: .continuous)
                         .strokeBorder(Theme.Colors.stroke, lineWidth: 0.5)
                 )
+                // Grouped first, or the shadow falls on every text and control inside the card.
+                .compositingGroup()
                 .shadow(color: .black.opacity(0.34), radius: 30, x: 0, y: 26)
                 .padding(.top, topOffset)
                 .scaleEffect(hasAppeared || reduceMotion ? 1 : 0.965)
