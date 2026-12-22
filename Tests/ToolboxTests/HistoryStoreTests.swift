@@ -515,6 +515,19 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(stopped.failureNote, "cancelled")
     }
 
+    func testAnEntrysFiguresAreKeptOnlyWhileOneOfItsFilesIsListed() async throws {
+        let env = try HeavyEnv()
+        compresses(env) { _ in 1_000 }
+        try await add([env.input, try Fixtures.imagePDF()], to: env.model)
+        try await run(env.model)
+
+        env.model.remove(env.model.jobs[0])
+        XCTAssertEqual(env.model.counted.count, 2)
+
+        env.model.remove(env.model.jobs[0])
+        XCTAssertTrue(env.model.counted.isEmpty)
+    }
+
     func testTheNoteCountsFailuresAndSaysTheirRealCause() async throws {
         let engine = HeldEngine()
         engine.failure = CocoaError(.fileWriteNoPermission)

@@ -796,7 +796,7 @@ final class QueueViewModel: ObservableObject {
     // MARK: recent-batches history (spec §6.9)
 
     /// What one row put into its history entry, so that a later change to the row can correct it.
-    private struct Counted {
+    struct Counted {
         let entry: UUID
         var saved: Int
         var searchable: Bool
@@ -805,7 +805,7 @@ final class QueueViewModel: ObservableObject {
         /// The most of this file's saving the lifetime total holds.
         var credited = 0
     }
-    private var counted: [ToolJob.ID: Counted] = [:]
+    private(set) var counted: [ToolJob.ID: Counted] = [:]
     /// Entries with files left unfinished, which finishing a read cannot complete.
     private var cutShortEntries: Set<UUID> = []
 
@@ -2892,6 +2892,10 @@ final class QueueViewModel: ObservableObject {
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
         queuedReads = queuedReads.filter { liveIDs.contains($0) }
+        // A removed row's figures still count towards its entry while another of its rows is listed.
+        let liveEntries = Set(counted.filter { liveIDs.contains($0.key) }.map(\.value.entry))
+        counted = counted.filter { liveEntries.contains($0.value.entry) }
+        cutShortEntries.formIntersection(liveEntries)
         armedExclusions = armedExclusions.filter { liveIDs.contains($0) }
         recompressErrors = recompressErrors.filter { liveIDs.contains($0.key) }
         keptVersionNotes = keptVersionNotes.filter { liveIDs.contains($0.key) }
