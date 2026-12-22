@@ -44,7 +44,7 @@ final class QuitGuardTests: XCTestCase {
         var stopped = false
         let (guardian, _) = quitGuard(files: { files }, answer: true)
         guardian.stopWork = { stopped = true }
-        guardian.finishQuit = { quit = true }
+        guardian.finishQuit = { quit = $0 }
 
         XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
         XCTAssertTrue(stopped)
@@ -58,11 +58,43 @@ final class QuitGuardTests: XCTestCase {
     func testAWorkThatNeverEndsStillQuits() async throws {
         var quit = false
         let (guardian, _) = quitGuard(files: { 1 }, answer: true)
-        guardian.finishQuit = { quit = true }
+        guardian.finishQuit = { quit = $0 }
         guardian.limit = 0.1
 
         XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
         try await waitUntil(timeout: 2) { quit }
+    }
+
+    func testAQuitDuringTheSwapAsksNothingAndWaitsForItToEnd() async throws {
+        var phase = SelfUpdater.Phase.installing
+        var reply: Bool?
+        let (guardian, asked) = quitGuard(files: { 0 }, answer: false)
+        guardian.updatePhase = { phase }
+        guardian.finishQuit = { reply = $0 }
+        guardian.limit = 0   // the limit for queued work must not cut a swap short
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+        XCTAssertEqual(asked(), [])
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(reply, "quitting mid-swap can leave no app in place")
+
+        phase = .failed(message: "", canRetry: true)
+        try await waitUntil(timeout: 2) { reply != nil }
+        XCTAssertEqual(reply, true)
+    }
+
+    func testAFailedRestoreKeepsTheAppOpenOnceThenLetsItQuit() async throws {
+        var phase = SelfUpdater.Phase.installing
+        var reply: Bool?
+        let (guardian, _) = quitGuard(files: { 0 }, answer: false)
+        guardian.updatePhase = { phase }
+        guardian.finishQuit = { reply = $0 }
+
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
+        phase = .restoreFailed(message: "", savedCopy: URL(fileURLWithPath: "/nowhere"))
+        try await waitUntil(timeout: 2) { reply != nil }
+        XCTAssertEqual(reply, false)
+        XCTAssertEqual(guardian.shouldTerminate(), .terminateNow)
     }
 
     private final class WindowDelegate: NSObject, NSWindowDelegate {

@@ -7,8 +7,8 @@
 
 import AppKit
 
-/// Stands between a quit or a window close and work that is still going on. With nothing running
-/// both stay silent.
+/// Stands between a quit or a window close and work that is still going on: files in the queue,
+/// or an update being swapped in. With nothing running both stay silent.
 @MainActor
 final class QuitGuard {
     static let shared = QuitGuard()
@@ -16,14 +16,21 @@ final class QuitGuard {
     /// Set by `watch`; replaceable so the rules can be tested without a queue or an alert.
     var filesInProgress: () -> Int = { 0 }
     var stopWork: () -> Void = {}
+    var updatePhase: () -> SelfUpdater.Phase = { .idle }
     var confirmStop: (String) -> Bool = QuitGuard.ask
-    var finishQuit: () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
+    var finishQuit: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     /// The longest a quit waits for the work to wind down, so it can never hang.
     var limit: TimeInterval = 8
 
     private var isHandlingQuit = false
 
-    var isBusy: Bool { filesInProgress() > 0 }
+    private var isSwapping: Bool { updatePhase() == .installing }
+
+    var isBusy: Bool { isSwapping || filesInProgress() > 0 }
+
+    func watch(_ updater: SelfUpdater) {
+        updatePhase = { [weak updater] in updater?.phase ?? .idle }
+    }
 
     func watch(_ model: QueueViewModel) {
         filesInProgress = { [weak model] in
@@ -43,25 +50,36 @@ final class QuitGuard {
         guard !isHandlingQuit else { return .terminateCancel }
         guard isBusy else { return .terminateNow }
         isHandlingQuit = true
+        // Ending the process part-way through the swap can leave no app in place, so there is
+        // nothing to ask and no time limit.
+        if isSwapping {
+            replyWhenIdle(deadline: .distantFuture) { [weak self] in
+                // Stay open after a failed restore: the window says where the old app went.
+                if case .restoreFailed = self?.updatePhase() { return false }
+                return true
+            }
+            return .terminateLater
+        }
         guard confirmStop(Self.question(files: filesInProgress())) else {
             isHandlingQuit = false
             return .terminateCancel
         }
         stopWork()
-        quitWhenIdle(deadline: Date(timeIntervalSinceNow: limit))
+        replyWhenIdle(deadline: Date(timeIntervalSinceNow: limit))
         return .terminateLater
     }
 
     /// The finished files reach history as the run ends, so the quit waits for that. A run-loop
     /// timer, not a task: it still fires if the quit was asked for from the main queue, which
     /// cannot drain while AppKit waits for the reply.
-    private func quitWhenIdle(deadline: Date) {
+    private func replyWhenIdle(deadline: Date,
+                               mayQuit: @escaping @MainActor () -> Bool = { true }) {
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self, !self.isBusy || Date() >= deadline else { return }
                 timer.invalidate()
                 self.isHandlingQuit = false
-                self.finishQuit()
+                self.finishQuit(mayQuit())
             }
         }
         RunLoop.main.add(timer, forMode: .common)

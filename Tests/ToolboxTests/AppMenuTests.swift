@@ -73,7 +73,7 @@ final class AppMenuTests: XCTestCase {
         var asked = ""
         var runningAtQuit: Bool?
         guardian.confirmStop = { asked = $0; return true }
-        guardian.finishQuit = { runningAtQuit = model.isRunning }
+        guardian.finishQuit = { _ in runningAtQuit = model.isRunning }
 
         XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
         XCTAssertEqual(asked, "Stop working on 1 file?")
