@@ -45,13 +45,14 @@ struct RecognisedDocument {
     let pagesSkipped: Int
     let pageCount: Int
 
-    /// Characters, not runs: one Latin page number must not carry a page of `?` past. A tenth,
-    /// because Latin-script languages with accents the font lacks (Polish, Czech, Turkish) stay
-    /// just under it, while Cyrillic and Chinese pages are far above.
+    /// Letters, not runs or all characters: one Latin page number must not carry a page of `?`
+    /// past, and a page of figures must not look readable because its digits are. Half, because
+    /// Latin-script languages with accents the font lacks lose up to about a third of their
+    /// letters, while Cyrillic and Chinese pages lose nearly all.
     var textLayerWouldBeLost: Bool {
-        let characters = pageText.values.joined().flatMap { $0.text.filter { !$0.isWhitespace } }
-        let lost = characters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count
-        return lost * 10 > characters.count
+        let letters = pageText.values.joined().flatMap { $0.text.filter(\.isLetter) }
+        let lost = letters.filter { PDFWriter.winAnsiWouldLose(String($0)) }.count
+        return lost * 2 > letters.count
     }
 
     /// The row's OCR outcome for this recognition — the single named partition every consumer

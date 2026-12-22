@@ -475,9 +475,24 @@ extension OCREngineTests {
         XCTAssertTrue(Self.recognised(runs).textLayerWouldBeLost)
     }
 
-    func testOneLostRunAmongReadableOnesKeepsTheLayer() {
-        let runs = Array(repeating: "Invoice", count: 20) + ["Договор"]
+    func testAHeavilyAccentedLatinPageKeepsItsLayer() {
+        let runs = ["Şişli'deki ışıklı çarşıda yağışlı bir akşam",
+                    "şoför şaşkınlığını gizleyemedi; yığılmış",
+                    "kışlık eşyaları taşıyışı ağır aksak, sığınağın",
+                    "ışığı yanıp sönüyordu. Ağaçların aşağısında",
+                    "yaşlı bir aşçı şişleri hazırlayışını anlattı."]
         XCTAssertFalse(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    /// Figures survive the font, so they must not count in the layer's favour.
+    func testAPageOfMostlyFiguresWithLostWordsIsLost() {
+        let runs = ["Счёт 2041 от 12.03.2025", "Итого: 14 500,00", "1  10 x 450,00 = 4 500,00",
+                    "2  20 x 500,00 = 10 000,00", "БИК 044525225  40702810900000012345"]
+        XCTAssertTrue(Self.recognised(runs).textLayerWouldBeLost)
+    }
+
+    func testAPageWithNoLettersKeepsItsLayer() {
+        XCTAssertFalse(Self.recognised(["€ 1 200 —", "2024–2025"]).textLayerWouldBeLost)
     }
 
     private static func recognised(_ runs: [String]) -> RecognisedDocument {
