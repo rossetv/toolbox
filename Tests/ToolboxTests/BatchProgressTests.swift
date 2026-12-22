@@ -305,8 +305,9 @@ final class BatchProgressTests: XCTestCase {
             model.runFinishedCount == 1 && model.rowETASeconds(for: slow) != nil
         }
 
+        // Publishes afresh, so both figures are of one moment, however late the wait woke.
+        model.setArmedExclusions([])
         let header = try XCTUnwrap(model.batchProgress?.etaSeconds)
-        // Read after the header, so it can only have grown by rounding.
         XCTAssertGreaterThanOrEqual(header + 1, try XCTUnwrap(model.rowETASeconds(for: slow)))
         await engine.gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
