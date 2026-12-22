@@ -15,6 +15,7 @@ final class QuitGuardTests: XCTestCase {
         let guardian = QuitGuard()
         var asked: [String] = []
         guardian.filesInProgress = files
+        guardian.comeForward = {}
         guardian.confirmStop = { asked.append($0); return answer }
         return (guardian, { asked })
     }
@@ -36,6 +37,45 @@ final class QuitGuardTests: XCTestCase {
         XCTAssertFalse(stopped)
         XCTAssertEqual(guardian.shouldTerminate(), .terminateCancel, "a later quit asks again")
         XCTAssertEqual(asked().count, 2)
+    }
+
+    func testTheAppComesForwardBeforeItAsks() {
+        let guardian = QuitGuard()
+        var steps: [String] = []
+        guardian.filesInProgress = { 1 }
+        guardian.comeForward = { steps.append("forward") }
+        guardian.confirmStop = { _ in steps.append("ask"); return false }
+
+        _ = guardian.shouldTerminate()
+
+        XCTAssertEqual(steps, ["forward", "ask"])
+    }
+
+    private final class Presses: NSObject {
+        var titles: [String] = []
+        @objc func pressed(_ sender: NSButton) { titles.append(sender.title) }
+    }
+
+    /// The real alert, never shown: its buttons report here instead of ending it.
+    func testReturnEscapeAndCommandPeriodAllKeepWorking() throws {
+        let alert = QuitGuard.alert("Stop?")
+        let presses = Presses()
+        for button in alert.buttons {
+            button.target = presses
+            button.action = #selector(Presses.pressed)
+        }
+        func press(_ key: String, _ modifiers: NSEvent.ModifierFlags = []) throws -> Bool {
+            alert.window.performKeyEquivalent(with: try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                windowNumber: 0, context: nil, characters: key,
+                charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0)))
+        }
+
+        XCTAssertEqual(alert.buttons.map(\.title), ["Keep Working", "Stop and Quit"])
+        XCTAssertEqual(alert.buttons.map(\.keyEquivalent), ["\r", ""])
+        XCTAssertTrue(try press("\u{1b}"))
+        XCTAssertTrue(try press(".", .command))
+        XCTAssertEqual(presses.titles, ["Keep Working", "Keep Working"])
     }
 
     func testStopAndQuitWaitsForTheWorkToEndBeforeQuitting() async throws {
@@ -66,10 +106,11 @@ final class QuitGuardTests: XCTestCase {
     }
 
     func testAQuitDuringTheSwapAsksNothingAndWaitsForItToEnd() async throws {
-        var phase = SelfUpdater.Phase.installing
+        var isSwapping = true
         var reply: Bool?
-        let (guardian, asked) = quitGuard(files: { 0 }, answer: false)
-        guardian.updatePhase = { phase }
+        // A version being rebuilt as well: it must not hold the quit once the swap is over.
+        let (guardian, asked) = quitGuard(files: { 1 }, answer: false)
+        guardian.isSwapping = { isSwapping }
         guardian.finishQuit = { reply = $0 }
         guardian.limit = 0   // the limit for queued work must not cut a swap short
 
@@ -78,7 +119,7 @@ final class QuitGuardTests: XCTestCase {
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertNil(reply, "quitting mid-swap can leave no app in place")
 
-        phase = .failed(message: "", canRetry: true)
+        isSwapping = false
         try await waitUntil(timeout: 2) { reply != nil }
         XCTAssertEqual(reply, true)
     }
@@ -87,6 +128,7 @@ final class QuitGuardTests: XCTestCase {
         var phase = SelfUpdater.Phase.installing
         var reply: Bool?
         let (guardian, _) = quitGuard(files: { 0 }, answer: false)
+        guardian.isSwapping = { phase == .installing }
         guardian.updatePhase = { phase }
         guardian.finishQuit = { reply = $0 }
 

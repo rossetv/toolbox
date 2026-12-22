@@ -16,7 +16,13 @@ final class QuitGuard {
     /// Set by `watch`; replaceable so the rules can be tested without a queue or an alert.
     var filesInProgress: () -> Int = { 0 }
     var stopWork: () -> Void = {}
+    var isSwapping: () -> Bool = { false }
     var updatePhase: () -> SelfUpdater.Phase = { .idle }
+    /// A question asked from the background, or while hidden, would hold up a log out unseen.
+    var comeForward: () -> Void = {
+        NSApp.unhide(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
     var confirmStop: (String) -> Bool = QuitGuard.ask
     var finishQuit: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     /// The longest a quit waits for the work to wind down, so it can never hang.
@@ -24,11 +30,10 @@ final class QuitGuard {
 
     private var isHandlingQuit = false
 
-    private var isSwapping: Bool { updatePhase() == .installing }
-
-    var isBusy: Bool { isSwapping || filesInProgress() > 0 }
+    var isBusy: Bool { isSwapping() || filesInProgress() > 0 }
 
     func watch(_ updater: SelfUpdater) {
+        isSwapping = { [weak updater] in updater?.isSwapping ?? false }
         updatePhase = { [weak updater] in updater?.phase ?? .idle }
         updater.quitIsWaiting = { [weak self] in self?.isHandlingQuit ?? false }
     }
@@ -53,31 +58,33 @@ final class QuitGuard {
         isHandlingQuit = true
         // Ending the process part-way through the swap can leave no app in place, so there is
         // nothing to ask and no time limit.
-        if isSwapping {
-            replyWhenIdle(deadline: .distantFuture) { [weak self] in
+        if isSwapping() {
+            reply(when: { [weak self] in self?.isSwapping() != true }) { [weak self] in
                 // Stay open after a failed restore: the window says where the old app went.
                 if case .restoreFailed = self?.updatePhase() { return false }
                 return true
             }
             return .terminateLater
         }
+        comeForward()
         guard confirmStop(Self.question(files: filesInProgress())) else {
             isHandlingQuit = false
             return .terminateCancel
         }
         stopWork()
-        replyWhenIdle(deadline: Date(timeIntervalSinceNow: limit))
+        let deadline = Date(timeIntervalSinceNow: limit)
+        reply(when: { [weak self] in self?.isBusy != true || Date() >= deadline })
         return .terminateLater
     }
 
     /// The finished files reach history as the run ends, so the quit waits for that. A run-loop
     /// timer, not a task: it still fires if the quit was asked for from the main queue, which
     /// cannot drain while AppKit waits for the reply.
-    private func replyWhenIdle(deadline: Date,
-                               mayQuit: @escaping @MainActor () -> Bool = { true }) {
+    private func reply(when isOver: @escaping @MainActor () -> Bool,
+                       mayQuit: @escaping @MainActor () -> Bool = { true }) {
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, !self.isBusy || Date() >= deadline else { return }
+                guard let self, isOver() else { return }
                 timer.invalidate()
                 self.isHandlingQuit = false
                 self.finishQuit(mayQuit())
@@ -87,12 +94,40 @@ final class QuitGuard {
     }
 
     private static func ask(_ question: String) -> Bool {
+        alert(question).runModal() == .alertSecondButtonReturn
+    }
+
+    static func alert(_ question: String) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = question
         alert.informativeText = "Files already finished are kept. The rest are left as they were."
-        alert.addButton(withTitle: "Keep Working")   // first, so it answers Return
+        let keepWorking = alert.addButton(withTitle: "Keep Working")   // first, so it answers Return
         alert.addButton(withTitle: "Stop and Quit")
-        return alert.runModal() == .alertSecondButtonReturn
+        alert.window.contentView?.addSubview(EscapeKey(pressing: keepWorking))
+        return alert
+    }
+}
+
+/// Lets Escape and ⌘. press a button that already answers Return: a button has room for one key.
+private final class EscapeKey: NSView {
+    private weak var button: NSButton?
+
+    init(pressing button: NSButton) {
+        self.button = button
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let key = event.charactersIgnoringModifiers
+        guard (key == "\u{1b}" && modifiers.isEmpty) || (key == "." && modifiers == .command) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        button?.performClick(nil)
+        return true
     }
 }
 
