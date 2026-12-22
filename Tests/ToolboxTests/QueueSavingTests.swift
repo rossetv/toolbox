@@ -441,6 +441,7 @@ final class QueueSavingTests: XCTestCase {
         try await desk.change(to: .maximumQuality)
 
         XCTAssertEqual(try desk.shipped().preset, .maximumQuality)
+        XCTAssertTrue(desk.note.contains("could not be kept"), desk.note)
         XCTAssertEqual(desk.row?.previous, kept)
         XCTAssertTrue(FileManager.default.fileExists(atPath: kept.url.path))
     }

@@ -2828,6 +2828,10 @@ final class QueueViewModel: ObservableObject {
                     // the slot's last occupant left.
                     versionStore.setSearchable(row.searchableByCard[.shipped], card: .previous,
                                                for: plan.id)
+                } else if old.variant != .original {
+                    // A copy of the original can be taken again; a result cannot.
+                    recompressErrors[plan.id] = "Your previous \(old.preset.title) version "
+                        + "could not be kept."
                 }
             } catch RunnerUpStore.ReplaceError.changed {
                 // Saved into or moved since: it takes a name below.
