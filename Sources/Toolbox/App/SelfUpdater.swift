@@ -525,7 +525,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         }
         guard installDestination(for: bundle, allowedRoots: allowedRoots) != nil,
               canDeleteContents(of: bundle) else {
-            return "Your account can't replace Toolbox. Download the new version from the release page."
+            return "Your account can't replace Toolbox. Download the new version from the release page. "
+                + "You'll need an administrator's password."
         }
         return nil
     }
