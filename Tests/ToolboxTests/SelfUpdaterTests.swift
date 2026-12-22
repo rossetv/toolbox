@@ -1326,10 +1326,12 @@ final class SelfUpdaterTests: XCTestCase {
         let refused = expectation(description: "the refusal is reported")
         let helper = SelfUpdater.relaunchAndTerminate(
             URL(fileURLWithPath: "/nonexistent/Toolbox.app"), quit: {}, refused: { refused.fulfill() })
+        let process = try XCTUnwrap(helper)
+        addTeardownBlock { if process.isRunning { process.terminate() } }
         await fulfillment(of: [refused], timeout: 5)
 
-        let process = try XCTUnwrap(helper)
-        process.waitUntilExit()
+        // Bounded: a helper left alive waits for this process, which would wait for it.
+        try await waitUntil(timeout: 5) { !process.isRunning }
         XCTAssertEqual(process.terminationReason, .uncaughtSignal)
     }
 
