@@ -77,6 +77,8 @@ final class AppMenuTests: XCTestCase {
 
         XCTAssertEqual(guardian.shouldTerminate(), .terminateLater)
         XCTAssertEqual(asked, "Stop working on 1 file?")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(runningAtQuit, "the run is still held, so the quit must not have happened")
         await gate.open()
         try await waitUntil(timeout: 5) { runningAtQuit != nil }
         XCTAssertEqual(runningAtQuit, false)
