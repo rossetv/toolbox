@@ -107,6 +107,8 @@ final class HeaderFooterTests: XCTestCase {
     }
 
     func testALongWaitReadsInMinutes() {
+        XCTAssertFalse(QueueHeaderView.workingStatus(fraction: 0.4, etaSeconds: 25, isStopping: true)
+            .contains("left"), "no time is promised once stopping")
         let status = QueueHeaderView.workingStatus(fraction: 0.4, etaSeconds: 200)
 
         XCTAssertEqual(status, "40% \u{00B7} about 3 min left")

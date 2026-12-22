@@ -270,7 +270,8 @@ struct QueueHeaderView: View {
         row {
             headline(Self.workingTitle(model: model))
             if let progress = model.batchProgress {
-                Text(Self.workingStatus(fraction: progress.fraction, etaSeconds: progress.etaSeconds))
+                Text(Self.workingStatus(fraction: progress.fraction, etaSeconds: progress.etaSeconds,
+                                    isStopping: model.isStopping))
                     .themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
             }
         } links: {
@@ -288,9 +289,9 @@ struct QueueHeaderView: View {
     }
 
     /// Never 100%: a row's own fraction can round to it before the row has landed.
-    static func workingStatus(fraction: Double, etaSeconds: Int?) -> String {
+    static func workingStatus(fraction: Double, etaSeconds: Int?, isStopping: Bool = false) -> String {
         let percent = min(99, Int((fraction * 100).rounded()))
-        guard let etaSeconds else { return "\(percent)%" }
+        guard let etaSeconds, !isStopping else { return "\(percent)%" }
         return "\(percent)% \u{00B7} about \(DurationText.short(etaSeconds)) left"
     }
 
