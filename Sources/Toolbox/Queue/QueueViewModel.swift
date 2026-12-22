@@ -3106,7 +3106,9 @@ final class QueueViewModel: ObservableObject {
             // in — the row keeps offering a switch the user can retry.
             return
         }
-        outcome = droppingUnwrittenRunnerUp(outcome, at: runnerUp)
+        // Unlike a first pass, a second version whose copy was not written keeps its slot: the row
+        // was offering it already, and the next switch can rebuild it again.
+        //
         // The re-run has to reproduce a PAIR — a second version is the entire reason it ran. A
         // no-gain verdict, or a regeneration that retained nothing, leaves nothing to switch to,
         // and the slot must stop advertising the file deleted above. That the pair came back at

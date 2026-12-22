@@ -1515,7 +1515,7 @@ final class QueueViewModelTests: XCTestCase {
         let instantID = try XCTUnwrap(model.jobs.first).id
 
         let unchangedID = try await env.addRow()
-        let armedID = try await env.addRow()
+        let armedID = try await env.addRow(try Fixtures.imagePDF())
         model.compress()  // both queued rows land at .balanced, same as the instant-switch row
         try await waitUntil(timeout: 5) { !model.isRunning }
         let unchangedShippedURL = try XCTUnwrap(model.versions(for: try XCTUnwrap(
