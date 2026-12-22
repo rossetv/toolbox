@@ -61,6 +61,16 @@ struct SaveFailure: LocalizedError, Equatable {
         // missing file or an unknown error.
         let fm = FileManager.default
         if !fm.fileExists(atPath: directory.path) { return .folderGone }
+        // A folder can look writable and still refuse, as privacy protection does.
+        for cause in [error, underlying].compactMap({ $0 }) {
+            switch (cause.domain, cause.code) {
+            case (NSCocoaErrorDomain, NSFileWriteNoPermissionError),
+                 (NSPOSIXErrorDomain, Int(EACCES)), (NSPOSIXErrorDomain, Int(EPERM)):
+                return .noPermission
+            default:
+                continue
+            }
+        }
         if !fm.isWritableFile(atPath: directory.path) { return .noPermission }
         return .other
     }

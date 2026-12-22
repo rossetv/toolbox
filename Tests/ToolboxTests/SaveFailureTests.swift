@@ -33,6 +33,17 @@ final class SaveFailureTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), Data("theirs".utf8))
     }
 
+    func testRefusalIsNamedEvenWhenTheFolderLooksWritable() {
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("out.pdf")
+        let denied = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+        let refused = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        let wrapped = CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: refused])
+
+        for error in [CocoaError(.fileWriteNoPermission), denied, wrapped] as [Error] {
+            XCTAssertEqual(SaveFailure(error, saving: destination).reason, .noPermission, "\(error)")
+        }
+    }
+
     func testMessageNamesTheFolderAndNeverTheTemporaryFile() {
         let destination = URL(fileURLWithPath: "/nowhere/Invoices/.toolbox-1234.pdf")
         let error = CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: destination.path])
