@@ -154,6 +154,8 @@ final class QueueViewModel: ObservableObject {
     var pickFolder: @MainActor (_ message: String, _ prompt: String) -> URL? = FilePicker.chooseFolder
     /// Rows whose new file was refused by the folder it was meant for, and which folder that was.
     private var refusedByFolder: [ToolJob.ID: String] = [:]
+    /// Why compressing was refused, for a row that asked for text too.
+    private(set) var attachmentRefusals: [ToolJob.ID: String] = [:]
     /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run
     /// and every plain instant swap), a read added later, a re-run's commit. Membership is
     /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearList`); only
@@ -2763,6 +2765,7 @@ final class QueueViewModel: ObservableObject {
         // The row's own wall-clock start (spec §6.8's "finished in 12 seconds") — set once, here,
         // regardless of which leg(s) this row runs.
         rowStartTimes[job.id] = Date()
+        attachmentRefusals[job.id] = nil
         pendingSources[job.id] = FileStamp(job.url)
         let protection: Protection?
         do {
@@ -2859,9 +2862,10 @@ final class QueueViewModel: ObservableObject {
                     // CompressError partition).
                     throw error
                 }
-            } catch is AttachedFilesError where readsText {
+            } catch where readsText && (error is AttachedFilesError || error is AttachmentTooLargeError) {
                 // Adding text leaves the attached files where they are.
                 let bytes = fileBytes(job.url) ?? 0
+                attachmentRefusals[job.id] = error.localizedDescription
                 state = PassState(outcome: RowOutcome(originalBytes: bytes, finalBytes: bytes,
                                                       compress: .skipped(problem: .compressFailed)))
             }
@@ -2882,7 +2886,13 @@ final class QueueViewModel: ObservableObject {
             state.outcome.ocr = .cancelled
             return state.result
         }
-        return try await runOCRLeg(job, state: state, report: report)
+        do {
+            return try await runOCRLeg(job, state: state, report: report)
+        } catch is UnwritableTextLayerError where attachmentRefusals[job.id] != nil {
+            // Failing the row would drop why it was not compressed, and offer a retry of both.
+            state.outcome.ocr = .failed(Self.unwritableAlphabet)
+            return state.result
+        }
     }
 
     /// The OCR leg: recognise ONCE from the ORIGINAL — better input than any compressed variant,

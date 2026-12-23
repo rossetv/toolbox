@@ -1144,13 +1144,15 @@ final class QueueViewStateTests: XCTestCase {
     func testAFileRefusedForItsAttachedFilesIsTriedAgainOnlyWhenTextWouldNowBeAdded() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
-        job.state = .failed(AttachedFilesError().localizedDescription)
         model.compressOn = true
 
-        for (ocr, offered) in [(false, [nil, "Skip"]), (true, ["Try Again", "Skip"])] {
-            model.ocrOn = ocr
-            XCTAssertEqual(titles(QueueRowsView.describe(job: job, model: model, state: .problems)), offered,
-                           "text asked for: \(ocr)")
+        for message in [AttachedFilesError().localizedDescription, AttachmentTooLargeError().localizedDescription] {
+            job.state = .failed(message)
+            for (ocr, offered) in [(false, [nil, "Skip"]), (true, ["Try Again", "Skip"])] {
+                model.ocrOn = ocr
+                XCTAssertEqual(titles(QueueRowsView.describe(job: job, model: model, state: .problems)), offered,
+                               "\(message) with text asked for: \(ocr)")
+            }
         }
     }
 

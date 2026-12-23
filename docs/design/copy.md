@@ -67,7 +67,7 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Finished — locked | "Same password." / "Weaker lock than the original." / "Locked with the password you typed." / "No text could be added to a locked file." (or "a file with limits on its use") |
 | Problems — moved/renamed | "Moved or renamed since you added it" |
 | Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
-| Problems — attached files | "Has files attached that compressing would lose. Left unchanged.", with "Try Again" only when changed settings could give another result. With text asked for, the row says "Now searchable, but couldn't be made smaller" |
+| Problems — attached files | "Has files attached that compressing would lose. Left unchanged." or "Has an attached file too large to check. Left unchanged.", with "Try Again" only when changed settings could give another result. With text asked for, a scan that can take it says "Now searchable, but couldn't be made smaller". A typed, locked, limited or too faint PDF keeps the reason |
 | Problems — no permission | "Toolbox isn't allowed to open this file. Check its permissions." |
 | Problems — the save folder refused | "Choose Folder…", tooltip "Choose another folder for the files that couldn't be saved. Finished files stay where they are." |
 | Folder panel | "Choose where to save the files not saved yet. Finished files stay where they are." / "Use Folder" |
