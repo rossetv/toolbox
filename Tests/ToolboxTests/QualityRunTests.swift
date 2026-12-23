@@ -296,40 +296,60 @@ final class QualityRunTests: XCTestCase {
         try await finish(model)
 
         XCTAssertEqual(own(), [nil, .maximumQuality, .maximumQuality])
-        XCTAssertEqual(model.armedJobs.map(\.id), [id(2, model)], "the stopped change is still on offer")
-        XCTAssertEqual(model.recompressState(for: model.jobs[2]), .armed(.smallestSize))
+        XCTAssertEqual(model.recompressState(for: model.jobs[2]), .armed(.maximumQuality),
+                       "what the file's own setting says is what Start would make")
 
         env.engine.held = []
         model.compress()
         try await finish(model)
-        XCTAssertEqual(try delivered(2, model), smallest)
-        XCTAssertEqual(own(), [nil, .maximumQuality, nil])
-        model.preset = .balanced
-        XCTAssertEqual(model.effectivePreset(for: id(1, model)), .maximumQuality,
-                       "another batch quality leaves the file its own")
+        XCTAssertEqual(try delivered(2, model), FileEngine.bytes(.maximumQuality))
+        XCTAssertEqual(own(), [nil, .maximumQuality, .maximumQuality])
     }
 
-    func testAfterAFailedChangeAPickForTheFileOrTheBatchGivesItItsOwnSettingAgain() async throws {
-        let env = try env(), model = env.model
-        let files = try await finished(1, env)
-        let file = id(0, model), own = RowOverride(preset: .maximumQuality)
-        model.setOverride(own, for: file)
+    /// A file with its own High quality, whose change to Smallest failed.
+    private func failedChangeOfAFileWithItsOwnQuality(_ env: Env) async throws -> ToolJob.ID {
+        let files = try await finished(1, env), model = env.model
+        let file = id(0, model)
+        model.setOverride(RowOverride(preset: .maximumQuality), for: file)
         env.engine.failing = [files[0]]
-        func failTheChange() async throws {
-            await model.changeQuality(to: .smallestSize, ids: [file])
-            try await finish(model)
-            XCTAssertEqual(model.effectivePreset(for: file), .smallestSize, "precondition")
-        }
+        await model.changeQuality(to: .smallestSize, ids: [file])
+        try await finish(model)
+        return file
+    }
 
-        try await failTheChange()
-        model.setOverride(own, for: file)
+    /// Flips one switch as the gear does, writing back everything else it holds.
+    private func assertFlippingKeepsTheFilesQuality(_ flip: (inout RowOverride) -> Void) async throws {
+        let env = try env(), model = env.model
+        let file = try await failedChangeOfAFileWithItsOwnQuality(env)
+        XCTAssertEqual(model.effectivePreset(for: file), .maximumQuality, "what the gear opens with")
+
+        var settings = try XCTUnwrap(model.overrides[file])
+        flip(&settings)
+        model.setOverride(settings, for: file)
+
         XCTAssertEqual(model.effectivePreset(for: file), .maximumQuality)
-        XCTAssertEqual(model.recompressState(for: model.jobs[0]), .armed(.maximumQuality))
+        XCTAssertEqual(model.overrides[file], settings)
+    }
 
-        try await failTheChange()
-        model.preset = .balanced
+    func testTheTextSwitchLeavesTheFilesQualityAsItWas() async throws {
+        try await assertFlippingKeepsTheFilesQuality { $0.ocr = true }
+    }
+
+    func testTheScanSwitchLeavesTheFilesQualityAsItWas() async throws {
+        try await assertFlippingKeepsTheFilesQuality { $0.rebuildScan = false }
+    }
+
+    func testAFailedChangeTriedAgainClearsTheFilesOwnQualityOnceItSucceeds() async throws {
+        let env = try env(), model = env.model
+        let file = try await failedChangeOfAFileWithItsOwnQuality(env)
         model.preset = .smallestSize
-        XCTAssertEqual(model.effectivePreset(for: file), .maximumQuality)
+        env.engine.failing = []
+
+        await model.tryChangeAgain(file)
+        try await finish(model)
+
+        XCTAssertEqual(try delivered(0, model), smallest)
+        XCTAssertNil(model.overrides[file]?.preset)
     }
 
     func testAFilesOwnQualityIsClearedWhenItsKeptVersionIsPutBack() async throws {

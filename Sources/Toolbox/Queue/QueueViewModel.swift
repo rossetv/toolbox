@@ -34,8 +34,6 @@ final class QueueViewModel: ObservableObject {
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
             restingRows = []
-            // A change still going clears them itself, as each file is made.
-            if !isRunning, !isPuttingKeptVersionsBack { replacedSettings = [:] }
             forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
@@ -87,7 +85,7 @@ final class QueueViewModel: ObservableObject {
     /// Finished rows a change of quality left out or failed on. Start leaves them alone too, until
     /// the batch's quality changes or the row is given one of its own.
     private var restingRows: Set<ToolJob.ID> = []
-    /// Files with a quality of their own that a change of quality stands in for. The setting is
+    /// Files with a quality of their own that the change now going stands in for. The setting is
     /// cleared only once the file has been made, so a stop or a failure leaves it.
     private var replacedSettings: [ToolJob.ID: CompressPreset] = [:]
     /// The last change of quality, until an ordinary run begins.
@@ -1279,14 +1277,14 @@ final class QueueViewModel: ObservableObject {
     /// displayed estimate and the provenance recorded against the delivered version — so an
     /// overridden row can never be measured against a preset it was not compressed at.
     func effectivePreset(for id: ToolJob.ID, batch: CompressPreset? = nil) -> CompressPreset {
-        // Only while the batch is still at the quality the change was for.
-        if let target = replacedSettings[id], target == (batch ?? activeSettings.preset) { return target }
-        return overrides[id]?.preset ?? batch ?? activeSettings.preset
+        replacedSettings[id] ?? overrides[id]?.preset ?? batch ?? activeSettings.preset
     }
 
-    /// For the batch quality having moved while a change was still going.
-    private func dropReplacedSettingsForAnotherQuality() {
-        replacedSettings = replacedSettings.filter { $0.value == preset }
+    /// The change is over: a file it did not make is back on its own setting, which Start would
+    /// use, so the change is no longer on offer for it.
+    private func endReplacedSettings() {
+        for id in replacedSettings.keys { stoppedRedos[id] = nil }
+        replacedSettings = [:]
     }
 
     private func clearReplacedSetting(_ id: ToolJob.ID, madeAt quality: CompressPreset) {
@@ -1364,15 +1362,13 @@ final class QueueViewModel: ObservableObject {
     func setOverride(_ override: RowOverride?, for id: ToolJob.ID) {
         let collapsed = override.map(collapsingBatchMatches)
         let normalised = (collapsed?.isEmpty ?? true) ? nil : collapsed
-        // Any pick here is what the file uses from now, even the one it already had.
-        let wasReplaced = replacedSettings.removeValue(forKey: id) != nil
+        // A quality chosen now is the file's own again.
+        if override?.preset != overrides[id]?.preset { replacedSettings[id] = nil }
         // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
-        let isWantedAgain = (wasReplaced || override?.preset != overrides[id]?.preset)
-            && restingRows.remove(id) != nil
+        let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
         if isWantedAgain { failedChanges[id] = nil }
         guard overrides[id] != normalised else {
-            if wasReplaced { forgetStopsForAnotherQuality() }
-            if wasReplaced || isWantedAgain { publishJobs() }
+            if isWantedAgain { publishJobs() }
             return
         }
         let rebuildChanged = (overrides[id]?.rebuildScan ?? true) != (normalised?.rebuildScan ?? true)
@@ -1401,7 +1397,11 @@ final class QueueViewModel: ObservableObject {
     /// A stopped or failed redo is no longer wanted once its row is set to another quality.
     private func forgetStopsForAnotherQuality() {
         stoppedRedos = stoppedRedos.filter { effectivePreset(for: $0.key) == $0.value }
-        failedChanges = failedChanges.filter { effectivePreset(for: $0.key) == $0.value }
+        // A file with its own setting failed on the batch's quality, not on that one.
+        failedChanges = failedChanges.filter {
+            effectivePreset(for: $0.key) == $0.value
+                || overrides[$0.key]?.preset != nil && $0.value == preset
+        }
     }
 
     /// Vision's `.fast` recognition covers only the six Latin-script entries of
@@ -2127,7 +2127,7 @@ final class QueueViewModel: ObservableObject {
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames.subtract(planned)
             lockedRun = nil
-            dropReplacedSettingsForAnotherQuality()
+            endReplacedSettings()
             runIDs = []
             runQueuedIDs = []
             runWeights = [:]
@@ -2194,6 +2194,7 @@ final class QueueViewModel: ObservableObject {
             qualityRun = QualityRun(target: target, files: files, listed: jobs.map(\.id))
         }
         restingRows.remove(id)
+        if overrides[id]?.preset != nil { replacedSettings[id] = target }
         await makeChanges([(id, target)], isQualityChange: true, engine: engine)?.value
     }
 
@@ -2254,7 +2255,7 @@ final class QueueViewModel: ObservableObject {
     private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
         guard !isChangeStopped, !isUpdating() else {
             for (id, target) in changes { stoppedRedos[id] = target }
-            dropReplacedSettingsForAnotherQuality()
+            endReplacedSettings()
             publishJobs()
             return
         }
@@ -2264,7 +2265,7 @@ final class QueueViewModel: ObservableObject {
             return (job, change.target)
         }
         guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
-            dropReplacedSettingsForAnotherQuality()
+            endReplacedSettings()
             publishJobs()
             return
         }
