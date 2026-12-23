@@ -59,6 +59,34 @@ final class AppMenuTests: XCTestCase {
         XCTAssertFalse(file.canStart)
         XCTAssertFalse(file.canClear)
         XCTAssertFalse(file.canShowRecentBatches)
+        XCTAssertFalse(file.canShowAbout)
+        XCTAssertTrue(menu(model).canShowAbout)
+    }
+
+    func testChangeQualityIsOnlyOfferedOnAFinishedListWithNoSheetOverIt() async throws {
+        let (model, _) = makeModel()
+        try addFile(to: model)
+        let appMenu = AppMenu(openedFiles: OpenedFiles())
+        appMenu.connect(model, UpdateChecker())
+        var opened = 0
+        func follow(sheetOpen: Bool) {
+            appMenu.follow(sheetOpen: sheetOpen, closeSheet: {}, showRecentBatches: {},
+                           changeQuality: { opened += 1 })
+        }
+        follow(sheetOpen: false)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 0, "nothing is compressed yet")
+
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && appMenu.file.canChangeQuality }
+
+        follow(sheetOpen: true)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 0)
+
+        follow(sheetOpen: false)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 1)
     }
 
     func testASheetKeepsCancelFromStoppingTheRunBehindIt() async throws {
@@ -77,20 +105,68 @@ final class AppMenuTests: XCTestCase {
 
     private final class ClosableWindow: NSWindow {
         var closes = 0
+        var alert: NSWindow?
+        override var attachedSheet: NSWindow? { alert }
         override func performClose(_ sender: Any?) { closes += 1 }
+    }
+
+    func testAnAlertHoldsTheMenusAndCloseUntilItIsAnswered() throws {
+        let (model, _) = makeModel()
+        try addFile(to: model)
+        let appMenu = AppMenu(openedFiles: OpenedFiles())
+        appMenu.connect(model, UpdateChecker())
+        var opened = 0, abouts = 0, sheetCloses = 0
+        func follow(sheetOpen: Bool) {
+            appMenu.follow(sheetOpen: sheetOpen, closeSheet: { sheetCloses += 1 },
+                           showRecentBatches: { opened += 1 }, changeQuality: {})
+        }
+        follow(sheetOpen: false)
+        let window = ClosableWindow()
+        window.alert = NSWindow()
+        defer { window.alert = nil }
+
+        appMenu.showRecentBatches()
+        appMenu.showAbout { abouts += 1 }
+        appMenu.clearList()
+        appMenu.close(window: window)
+        follow(sheetOpen: true)
+        appMenu.close(window: window)
+
+        XCTAssertEqual(opened, 0)
+        XCTAssertEqual(abouts, 0)
+        XCTAssertEqual(model.jobs.count, 1)
+        XCTAssertEqual(window.closes, 0)
+        XCTAssertEqual(sheetCloses, 0, "the sheet under the alert stays")
+
+        window.alert = nil
+        appMenu.close(window: window)
+        XCTAssertEqual(sheetCloses, 1)
+    }
+
+    /// A banner already on screen has no change of its own to speak of.
+    func testCheckingForAnUpdateThatIsThereAsksTheBannerToSpeak() async {
+        let release = #"{"tag_name":"v999.0","html_url":"https://github.com/rossetv/toolbox/releases/tag/v999.0"}"#
+        let checker = UpdateChecker(fetchLatest: { Data(release.utf8) })
+        let asked = expectation(forNotification: UpdateBannerView.askedFor, object: nil)
+
+        await ToolboxCommands.checkForUpdates(checker).value
+
+        await fulfillment(of: [asked], timeout: 1)
     }
 
     func testCloseTakesTheSheetFirstAndTheWindowNext() {
         let menu = AppMenu(openedFiles: OpenedFiles())
         let window = ClosableWindow()
         var sheetCloses = 0
-        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {},
+                    changeQuality: {})
 
         menu.close(window: window)
         XCTAssertEqual(sheetCloses, 1)
         XCTAssertEqual(window.closes, 0, "closing the window quits the app and loses the list")
 
-        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {},
+                    changeQuality: {})
         menu.close(window: window)
         XCTAssertEqual(sheetCloses, 1)
         XCTAssertEqual(window.closes, 1)

@@ -16,18 +16,23 @@ struct FileMenu: Equatable {
     var canCancel = false
     var canClear = false
     var canShowRecentBatches = false
+    var canChangeQuality = false
+    var canShowAbout = false
     var canClose = false
 
     init() {}
 
     @MainActor
     init(model: QueueViewModel, sheetOpen: Bool, isMinimised: Bool = false) {
+        let isRedoing = model.isRebuildingVersion || model.isPuttingKeptVersionsBack
         canAdd = !sheetOpen
         canStart = !sheetOpen && model.canStart
-        canCancel = !sheetOpen
-            && (model.isRunning || model.isRebuildingVersion || model.isPuttingKeptVersionsBack)
+        canCancel = !sheetOpen && (model.isRunning || isRedoing)
         canClear = !sheetOpen && model.canClearList
         canShowRecentBatches = !sheetOpen
+        canChangeQuality = !sheetOpen && !model.isRunning && !isRedoing
+            && model.settled.offersChangeQuality
+        canShowAbout = !sheetOpen
         canClose = !isMinimised
     }
 }
@@ -41,13 +46,14 @@ final class AppMenu: ObservableObject {
     /// Published only when an item really changes, so progress does not rebuild the menu bar.
     @Published private(set) var file = FileMenu()
     @Published private(set) var updateChecker: UpdateChecker?
+    @Published private(set) var sheetOpen = false
 
     private let openedFiles: OpenedFiles
     private weak var model: QueueViewModel?
     private var changes: AnyCancellable?
-    private var sheetOpen = false
     private var closeSheet: () -> Void = {}
     private var openRecentBatches: () -> Void = {}
+    private var openChangeQuality: () -> Void = {}
 
     init(openedFiles: OpenedFiles = .shared) { self.openedFiles = openedFiles }
 
@@ -65,10 +71,12 @@ final class AppMenu: ObservableObject {
     }
 
     /// Told by the queue screen, which alone knows its sheets.
-    func follow(sheetOpen: Bool, closeSheet: @escaping () -> Void, showRecentBatches: @escaping () -> Void) {
+    func follow(sheetOpen: Bool, closeSheet: @escaping () -> Void, showRecentBatches: @escaping () -> Void,
+                changeQuality: @escaping () -> Void) {
         self.sheetOpen = sheetOpen
         self.closeSheet = closeSheet
         openRecentBatches = showRecentBatches
+        openChangeQuality = changeQuality
         // Files opened from Finder wait for the same sheets.
         openedFiles.sheetOpen = sheetOpen
         refresh()
@@ -85,11 +93,20 @@ final class AppMenu: ObservableObject {
         if now != file { file = now }
     }
 
-    /// Asks again whether the item applies, and refuses under a file panel, which a shortcut
-    /// would otherwise reach past.
+    /// An alert hangs from its window as a sheet, which `NSApp.modalWindow` does not see.
+    private var isAlertUp: Bool { NSApp.windows.contains { $0.attachedSheet != nil } }
+
+    /// Asks again whether the item applies, and refuses under a file panel or an alert, which a
+    /// shortcut would otherwise reach past.
     private func run(_ item: KeyPath<FileMenu, Bool>, _ action: (QueueViewModel) -> Void) {
-        guard let model, NSApp.modalWindow == nil, current()[keyPath: item] else { return }
+        guard let model, NSApp.modalWindow == nil, !isAlertUp, current()[keyPath: item] else { return }
         action(model)
+    }
+
+    func showAbout(_ show: () -> Void) {
+        guard NSApp.modalWindow == nil, !isAlertUp else { return }
+        WindowSetup.bringBack()
+        show()
     }
 
     func addFiles() {
@@ -110,8 +127,17 @@ final class AppMenu: ObservableObject {
         }
     }
 
+    func changeQuality() {
+        run(\.canChangeQuality) { _ in
+            WindowSetup.bringBack()
+            openChangeQuality()
+        }
+    }
+
     /// The sheet in front closes first: closing the only window quits the app and loses the list.
     func close(window: NSWindow? = NSApp.keyWindow) {
+        // An alert is answered first: closing what is under it would take its question along.
+        guard !isAlertUp else { return }
         if sheetOpen, NSApp.modalWindow == nil {
             closeSheet()
         } else {
@@ -132,9 +158,9 @@ struct ToolboxCommands: Commands {
         // give the app two different About surfaces.
         CommandGroup(replacing: .appInfo) {
             Button("About Toolbox") {
-                WindowSetup.bringBack()
-                showAbout = true
+                menu.showAbout { showAbout = true }
             }
+            .disabled(!menu.file.canShowAbout)
             Button("Check for Updates…") {
                 if let updateChecker = menu.updateChecker { Self.checkForUpdates(updateChecker) }
             }
@@ -147,6 +173,8 @@ struct ToolboxCommands: Commands {
             item("Cancel", ".", enabled: menu.file.canCancel, action: menu.cancel)
             item("Clear List", "k", modifiers: [.command, .shift], enabled: menu.file.canClear,
                  action: menu.clearList)
+            Button("Change Quality\u{2026}") { menu.changeQuality() }
+                .disabled(!menu.file.canChangeQuality)
             Divider()
             item("Recent Batches", "y", enabled: menu.file.canShowRecentBatches,
                  action: menu.showRecentBatches)
@@ -168,11 +196,13 @@ struct ToolboxCommands: Commands {
     }
 
     @MainActor
-    private static func checkForUpdates(_ checker: UpdateChecker) {
+    @discardableResult
+    static func checkForUpdates(_ checker: UpdateChecker) -> Task<Void, Never> {
         Task { @MainActor in
             let outcome = await checker.checkNow()
             guard outcome != .available else {
                 WindowSetup.bringBack()   // the banner in it is the answer
+                NotificationCenter.default.post(name: UpdateBannerView.askedFor, object: nil)
                 return
             }
             // Not from inside this task: a modal alert there would stall the main queue.

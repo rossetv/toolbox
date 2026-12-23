@@ -186,7 +186,7 @@ struct CompressEstimator {
                 // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
                 let ratio = try await EngineWork.$qos.withValue(.utility) { try await compress(preset) }
                 let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
-                analysis.estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)
+                analysis.estimates[preset] = SizeEstimate(predictedBytes: predicted)
                 report(analysis)
             }
         } catch {

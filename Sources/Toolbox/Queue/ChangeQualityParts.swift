@@ -34,7 +34,7 @@ struct ChangeQualityCard: View {
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 18, height: 18)
-                            .background(Theme.Colors.accent, in: Circle())
+                            .background(Theme.Colors.accentFill, in: Circle())
                             .transition(reduceMotion ? .identity : .scale(scale: 0.4))
                     }
                 }
@@ -81,7 +81,7 @@ struct ChangeQualityTick: View {
     var body: some View {
         let box = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
         ZStack {
-            box.fill(mark == .none ? .clear : Theme.Colors.accent)
+            box.fill(mark == .none ? .clear : Theme.Colors.accentFill)
             box.strokeBorder(mark == .none ? Theme.Colors.textTertiary : .clear, lineWidth: 1)
             if mark != .none {
                 Image(systemName: mark == .all ? "checkmark" : "minus")

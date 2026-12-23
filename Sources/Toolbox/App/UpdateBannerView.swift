@@ -15,6 +15,9 @@ struct UpdateBannerView: View {
     /// Where the version the person dismissed for good is kept, so a newer release raises the
     /// banner again.
     static let dismissKey = "bannerDismissed"
+    /// Posted when the person checks for an update and there is one. A banner already up has no
+    /// change of its own to speak of, so it says its words again.
+    static let askedFor = Notification.Name("updateAskedFor")
 
     /// Caps the content's width, so the button stays near the words on a wide window.
     private static let contentWidth: CGFloat = 852
@@ -140,10 +143,22 @@ struct UpdateBannerView: View {
         }
     }
 
+    /// What VoiceOver is told when the banner arrives or changes. A run and a list are left out, so
+    /// that neither has it said again, and a download says one thing however far it has got.
+    static func announcement(for phase: SelfUpdater.Phase, version: String,
+                             isCancelling: Bool = false) -> String {
+        let content = content(for: phase, version: version, isBusy: false, hasList: false,
+                              isCancelling: isCancelling)
+        if let progress = content.progress { return progress.label }
+        return [content.headline, content.message].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    private var shownVersion: String {
+        Self.shownVersion(phase: updater.phase, working: updater.version, latest: release.version)
+    }
+
     private var content: Content {
-        let version = Self.shownVersion(phase: updater.phase, working: updater.version,
-                                        latest: release.version)
-        return Self.content(for: updater.phase, version: version, isBusy: isBusy,
+        Self.content(for: updater.phase, version: shownVersion, isBusy: isBusy,
                      hasList: hasList, isCancelling: isCancelling)
     }
 
@@ -193,6 +208,16 @@ struct UpdateBannerView: View {
         .onChange(of: updater.phase) { _, phase in
             if !phase.isActiveUpdate { isCancelling = false }
         }
+        .onChange(of: spokenWords, initial: true) { _, words in
+            AccessibilityNotification.Announcement(words).post()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.askedFor)) { _ in
+            AccessibilityNotification.Announcement(spokenWords).post()
+        }
+    }
+
+    private var spokenWords: String {
+        Self.announcement(for: updater.phase, version: shownVersion, isCancelling: isCancelling)
     }
 
     /// The headline and link, with the message beside them while it fits on the line and on a

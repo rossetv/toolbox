@@ -27,7 +27,7 @@ and drives the batch UI.
 | `Sources/Toolbox/Compress/BilevelScan.swift` | `BilevelScan.binarise(_:)` — near-bilevel gate (`isNearBilevel`) + Otsu-threshold reduction to 1-bit `/DeviceGray` |
 | `Sources/Toolbox/Compress/CCITTEncoder.swift` | `CCITTEncoder.encode(_:)` — CCITT Group 4 via an in-memory TIFF (ImageIO), strip lifted back out for `/CCITTFaxDecode` |
 | `Sources/Toolbox/Compress/BilevelPDFComposer.swift` | `BilevelPDFComposer.compose(pages:)` — builds a fresh classic-xref PDF whose pages are CCITT image XObjects |
-| `Sources/Toolbox/Compress/CompressEstimator.swift` | `CompressEstimator.estimate(_:preset:)` (single preset) and `.analyse(_:mrcEligible:)` (every preset from one analysis pass, feeds `recompressPrediction`) — time-boxed, parse-only pre-run size prediction |
+| `Sources/Toolbox/Compress/CompressEstimator.swift` | `CompressEstimator.analyse(_:mrcEligible:keeps:first:onlyFirst:password:)` — a time-boxed pre-run size prediction from a compressed sample, streamed preset by preset |
 | `Sources/Toolbox/Queue/QueueViewModel.swift` | `@MainActor` state for the **whole queue** — Compress and OCR share one view model and one job list, one instance per `RootView` (see [App](app.md)); this doc covers only its Compress-specific surface (OCR's is in [OCR](ocr.md)): the recompress/arm flow (`recompressState(for:)`, `armedJobs`, `recompressPrediction(for:at:)`, `runRecompressPhase`) and the version switch (`versions(for:)`, `useVersion(_:for:)`) — both drive `VersionStore`. Formerly `Compress/CompressViewModel.swift`, folded in when Compress and OCR became one queue |
 | `Sources/Toolbox/Queue/QueueView.swift`, `QueueRowsView.swift`, `QueueHeaderView.swift`, `QueueFooterView.swift` | Drop zone, file rows, preset picker, output-folder row, run/cancel — the unified queue UI that replaced `Compress/CompressView.swift` |
 | `Sources/Toolbox/Compress/VersionStore.swift` | `VersionStore` — `@MainActor` display authority for every row's versions (R14); `RowVersions` (shipped/runnerUp/previous + `cards`, `capsuleTitle`), `FileVersion`, `EngineVariant` (`.mrc`/`.plain`/`.original`); the only path that discards a parked file (`setSlot`, `discardRow`, `retain(only:)`) |
@@ -141,13 +141,9 @@ and drives the batch UI.
   `overrides[id]?.rebuildScan` and threads it through every call site that needs the same
   three-way answer — the live compress, `CompressEstimator.analyse(_:mrcEligible:)`'s pricing, and
   `recompressPrediction(for:at:)`.
-- **The estimator prices a rebuild-eligible `.scanColour` document off its own table, not the
-  general one** (`CompressEstimator.predict`): `scanColourRebuildReduction` applies only when
-  `mrcEligible && contentType == .scanColour && preset != .maximumQuality` — the same three-way
-  test `CompressEngine.compress` runs for `wantsMRC` — else the estimate falls back to
-  `baseReduction[contentType]` (or `typicalReduction` when analysis failed, flagged `isFallback`).
-  Opting a row out of the rebuild (`rebuildScan == false`) therefore also switches which table
-  prices it, not just what the engine ships.
+- **An estimate is a measurement**: `CompressEstimator.analyse` runs the engine over a sample of
+  the file, within a time box, and scales the ratio to the file's size. A row's `rebuildScan`
+  opt-out reaches it through `mrcEligible`.
 - **MRC renders at the scan's native resolution, never above** (`CompressEngine.mrcCompress`
   and `fallbackJPEG` cap `maxDimension` at `MRCClassifier.sourceImageLongEdge`): the presets'
   `bilevelDPI` (300 balanced) over-renders a typical ~200-dpi scan, upsampling for no real
@@ -224,10 +220,6 @@ and drives the batch UI.
 - `CompressPreset.gsArguments()` figures (DPI, `/ebook` etc.) are a **concrete
   provisional baseline**, not corpus-tuned — expect them to change without an
   architecture change.
-- `CompressEstimator`'s reduction percentages are heuristic (byte-density-per-page
-  proxy for image payload), not measured against a real corpus; `isFallback` flags
-  when the time-box (0.5 s) was exceeded or analysis failed, falling back to a flat
-  per-preset typical range.
 
 ## Extension points
 

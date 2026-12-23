@@ -38,6 +38,8 @@ Only Latin letters can be added for now, so a page in Chinese, for example, stay
 |---|---|
 | Needs a password to open | Type it. The new file has the same password, but can't be made searchable. |
 | Moved or renamed since you added it | **Locate…** |
+| Toolbox isn't allowed to open this file | Change the file's permissions, then **Try Again** where offered, or **Skip** it. |
+| **Choose Folder…** is offered | Pick another folder for the files not saved yet. Finished files stay where they are. |
 | This file can't be read as a PDF | **Skip** |
 | This copy's form fields can't be filled in any more | Use your original to fill in the form. |
 | Has files attached that compressing would lose | To still make it searchable, turn **Compress** off and **OCR** on. |
@@ -58,3 +60,6 @@ Open a second copy of Toolbox while one is running and it passes your PDFs to th
 | Cancel | <kbd>⌘</kbd> <kbd>.</kbd> |
 | Clear the list | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>K</kbd> |
 | Recent batches | <kbd>⌘</kbd> <kbd>Y</kbd> |
+| Show the selected row in Finder | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>R</kbd> |
+| Compare: zoom | <kbd>⌘</kbd> <kbd>+</kbd> and <kbd>⌘</kbd> <kbd>−</kbd> |
+| Compare: change page | <kbd>Page Up</kbd> <kbd>Page Down</kbd> |

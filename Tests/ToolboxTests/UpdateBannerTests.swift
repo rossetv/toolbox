@@ -92,6 +92,24 @@ final class UpdateBannerTests: XCTestCase {
         XCTAssertEqual(cancelling.close, .none)
     }
 
+    func testADownloadIsSaidOnceAndEachStepAfterItOnce() {
+        let phases: [SelfUpdater.Phase] = [.idle, .blockedByRun, .downloading(0), .downloading(0.2),
+                                           .downloading(0.9), .verifying, .installing, .relaunching]
+        // The banner speaks when its words change.
+        let said = phases.map { Banner.announcement(for: $0, version: "2.0") }
+            .reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
+
+        XCTAssertEqual(said, ["A newer version 2.0 is available", "Downloading…", "Verifying…",
+                              "Installing…", "Restarting…"])
+    }
+
+    func testAWarningIsSaidWithItsReason() {
+        XCTAssertEqual(Banner.announcement(for: .degradedToReleasePage(reason: "No room."), version: "2.0"),
+                       "A newer version 2.0 is available. No room.")
+        XCTAssertEqual(Banner.announcement(for: .failed(message: "No network.", canRetry: true), version: "2.0"),
+                       "Version 2.0 wasn't installed. No network.")
+    }
+
     func testDismissalIsPerVersion() {
         XCTAssertTrue(Banner.isHidden("2.0", dismissed: "2.0", hiddenForNow: nil))
         XCTAssertTrue(Banner.isHidden("2.0", dismissed: "", hiddenForNow: "2.0"))

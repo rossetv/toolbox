@@ -6,18 +6,18 @@ What each screen shows and does. This is §9 of [DESIGN.md](../../DESIGN.md): "�
 
 Centred: the real app icon at 76pt (parallax on hover — §8), "Drop PDFs to begin"
 (`windowHeadline`-scale display text), "Compress them, OCR them, or both." (`textSecondary`),
-a `PrimaryButton` "Choose Files…", and "Nothing leaves this Mac" beside a lock glyph
+a `PrimaryButton` "Choose Files…" (files that are not PDFs: see 03), and "Nothing leaves this Mac" beside a lock glyph
 (`textTertiary`). Below a 1px `sep`: a history strip — `sectionLabel` "EARLIER TODAY" with
-a right-aligned lifetime total ("1.4 GB saved since you installed Toolbox"), two
+a right-aligned lifetime total ("1.4 GB saved since you installed Toolbox", once something is saved), two
 `BatchCard`s side by side with a `trailingLink` "Open folder". Hidden entirely when there
-is no history.
+is no history. A batch whose folder has gone says "Folder not found".
 
 ## 02 — Drag-over
 
 The content area tints `accent` at 5%; an inset dashed 2px `accent` ring (`row` radius)
 pulses opacity 0.55→1→0.55 over 1.8s. A fan of mock PDF pages floats mid-window — count
 mirrors the drag (1, 2, 3, or 3 + "+N" badge) — entering with a stagger then looping a
-float. Headline: "Drop {n} PDFs" in `accent`; subtitle "Nothing runs until you press
+float. Headline: "Drop {n} PDFs" in `link`; subtitle "Nothing runs until you press
 Start." (`textSecondary`).
 
 ## 03 — Ready
@@ -34,13 +34,24 @@ and vectors"). Hover reveals the gear in its reserved slot; the × that removes 
 from the list is always drawn at the row's trailing end. Below the rows: a drop hint,
 "Drop more PDFs anywhere in this window" (`textTertiary`). Footer above a 1px `sep`:
 total → predicted total (`bodyStrong`) over "Your originals stay exactly where they are." (`textTertiary`);
-a `PrimaryButton` "Start", disabled with zero verbs on or zero healthy rows.
+a `PrimaryButton` "Start", disabled with zero verbs on or zero healthy rows. A locked row
+waiting for its password is neutral, with a lock (10).
+
+Files that are not PDFs are never taken. A small capsule says so for 5 seconds, at the foot of
+the empty screen's centre or of the list, and moves nothing: "Only PDFs can be added", plus
+". {n} files were left out." when others were taken. Each addition counts its own, and the
+drop hint hides while the capsule shows.
+
+The File menu holds Add Files (⌘O), Start (⌘↩), Cancel (⌘.), Clear List (⇧⌘K), Change Quality…
+(→ 07) and Recent Batches (⌘Y). A sheet turns them off, and the update banner too. While an alert
+or a file panel is up, they and About do nothing. ⌘W does nothing under an alert; under a file
+panel it goes to the panel.
 
 ## 04 — Quality popover
 
 `PopoverChrome` (440pt) anchored under the Compress chip, wrapping three `RadioRow`s
-(`showsUnselectedIndicator: false` — no glyph on an unselected row), each with a
-right-aligned predicted total:
+(no glyph on an unselected row), each with a
+right-aligned predicted total. Every row keeps room for the tick:
 
 - **Smallest** — "For email limits. Photographs soften." — predicted total
 - **Balanced** (selected — accent-9% row, RECOMMENDED badge) — "Indistinguishable on
@@ -55,7 +66,7 @@ shows a dash for the other two until then. The words are those of the cards in 0
 ## 04b — OCR popover
 
 Chip reads "OCR · {language} ⌄". `PopoverChrome` (350pt): `sectionLabel` "LANGUAGE ON THE
-PAGE" + a `DropdownRow` (English default; curated list), `sectionLabel` "HOW CAREFULLY TO
+PAGE" + a `DropdownRow` ("Automatic", the default, then a curated list), `sectionLabel` "HOW CAREFULLY TO
 READ" + a `SegmentedRow` (Fast/Accurate, Accurate default), a caption "Accurate takes
 about three times as long and is worth it for handwriting, faint fax paper and small
 print.", a hairline, and the footnote "Pages that already contain text are left alone."
@@ -69,7 +80,8 @@ rendered, whether or not this row has left the batch, so the popover's height ne
 as the quality segments are clicked. Two `ToggleRow`s: "Sharp text" (default
 ON — a scan is rebuilt unless the user opts out; off reads "Real paper only") and "Read the
 text (OCR)" (state line names language +
-accuracy). Footer: "Estimate **{size}**" left, a `LinkButton` "Reset override" right
+accuracy; while Compress is off it stays on and disabled, with a dimmed title and "Stays on while
+Compress is off"). Footer: "Estimate **{size}**" left, a `LinkButton` "Reset override" right
 (clears them). That link is drawn only while the row actually overrides something — hidden,
 never removed, so the popover's height stays put. A field that says exactly what the batch
 says is not an override: setting a row's quality back to the batch's preset (or its OCR
@@ -110,6 +122,9 @@ semibold `text`). "Clear" empties the whole list, on a ready list too; no file i
 | Only text added | green check | "Your file is now searchable" / "{n} files are now searchable" |
 | Nothing to do | grey "−" | "Nothing needed doing" |
 | Some left out | green check if only skipped, amber "!" if any failed | "{n} of {m} files done" |
+| Every file skipped | amber "!" | "{n} files skipped" |
+| Only files waiting for a password left (and any skipped) | none, as before the run | the ready header, with "needs a password" |
+| No new file, none failed, a password waited for beside files that needed nothing | amber "!" | "{n} files need a look" |
 | No new file, one or more with a note | amber "!" (red triangle if any failed) | "Nothing new was made", or "{n} files need a look" |
 | Every file failed | red triangle | "This file couldn't be done" / "None of the {n} files could be done" |
 | Stopped | grey pause | "Stopped after {n} of {m} files" |
@@ -143,7 +158,8 @@ read can help. A file asked to be read again that waits for the others says "Wil
 when you press {button}", naming the footer's button. A page whose letters the text layer
 cannot hold gets no text; where other pages do, the row says "Some pages aren't searchable.
 Toolbox can't add this alphabet yet." with a note mark, and no version of it is labelled
-searchable or not. The reason stays with the row when its version is switched. A new
+searchable or not. The reason stays with the row when its version is switched. Where compressing ran out of time but
+the text was added: "Compressing took too long, but the text was added". A new
 file that lost the original's form fields says so on a second line, as a note: "This copy’s
 form fields can’t be filled in any more." Fields drawn on the pages count even where the file
 lists no form. A
@@ -159,7 +175,7 @@ with a line saying whether that is beside the originals — and the next step, t
 filled button. The line says "with “-compressed” added to the name", adding ", and a number where
 that name was taken" where any has one. With files added, it says that the files already done stay
 as they are, or, where Start will read some, "Text will also be added to {n} of the {m} files you
-already did."
+already did." ("the {n} files you already did" when all of them).
 
 | Waiting | Next step | Beside it |
 |---|---|---|
@@ -217,7 +233,8 @@ would change. The change makes the picked quality the batch's.
 ## 08 — Compare
 
 One page at a time, two versions laid over each other with a line to drag across (arrow keys
-move it), with zoom and page buttons.
+move it), with zoom and page buttons. ↑ ↓ move a zoomed page, ⌘+ and ⌘− zoom, Page Up and Page
+Down change page, and Return is "Done".
 
 For a scan still waiting: "Which one do you want to keep?", "Sharp text" against "Real paper",
 each with its size, what it is and "Keep sharp text" / "Keep real paper"; "Do this for every
@@ -238,16 +255,20 @@ the tick box of 08 or the `⋯` menu (§9 06).
 ## 10 — Problems
 
 Not a screen of its own: files that need a look rise to the top of 06, under "{n} need a
-look", each tinted `danger` 7% with its reason and its way out. "Needs a password to open"
+look", each tinted `danger` 7% with its reason and its way out. A locked file, even one a run left
+locked, is not tinted: it has a grey lock, and VoiceOver says "Waiting for a password". "Needs a password to open"
 offers a `PasswordEntry` and "Skip", and reads "Opening…" while the password is tried. The
 right one turns the row ordinary, along with any other row it opens, and the row says the new
 file will have the same password (a weaker lock for an AES original). A file that opens for
 anyone but limits its use has no field, and says the new file keeps those limits. "Locked" is
 said only of a file a password opens. Neither kind can take text, which the row says before
 Start, and its settings offer neither sharp text nor OCR.
-No password is taken during a run. A file that cannot be read offers "Skip"; a moved file
+No password is taken during a run. A file that cannot be read, or that Toolbox isn't allowed to
+open, offers "Skip" ("Try Again" too if a run found it out); a moved file
 offers "Locate…" and "Skip"; any other failure offers "Try Again" and "Skip" (not a lost version switch, whose
-message says where the file is). "Locate…" and "Try Again" run the file at once
+message says where the file is). Where the save folder refused the file, "Choose Folder…" takes
+"Try Again"'s place: the panel it opens holds the app until answered, the files not saved yet go
+to the chosen folder, and every file the old one refused is tried again. Finished files stay. "Locate…" and "Try Again" run the file at once
 when nothing else is waiting in a list that has run; otherwise it joins "ready to start".
 A skipped row reads "Skipped. The original hasn't been changed." with "Undo". Any row can be
 removed while nothing is working on it.
@@ -255,15 +276,16 @@ removed while nothing is working on it.
 ## 11 — Recent batches / Update banner / About
 
 **Recent batches** (`⋯` menu): `SheetChrome` (520pt, 52px below the titlebar, over a
-`black 22%` dim). Title + "{total} saved in total". Grouped by `sectionLabel`
+`black 22%` dim). Title + "{total} saved in total" (once something is saved). Grouped by `sectionLabel`
 TODAY/YESTERDAY; rows: a status square, "{n} files in {folder}" (`bodyStrong`), "{time} ·
 {preset} · one made searchable" (`caption`), a right-aligned savings figure
 (`bodyStrong`, success — "no change" in grey for an OCR-only batch) via `BatchCard`'s
 `trailingValue`. A row's figure and file count are of the files that run compressed, redone
 ones with their whole saving; the total counts each file's saving once, as it is now. Row
-click opens the folder. Footer: "Kept on this Mac. Clearing it
-doesn't delete any files." + a "Clear list" link + a `PrimaryButton` "Done".
-**Update banner** (`UpdateBannerChrome`, under the titlebar): a download-circle icon, "A
+click opens the folder, or says "Folder not found". Footer: "Kept on this Mac. Clearing it
+doesn't delete any files." + a "Clear list" link (asks first; off when the list is empty) + a `PrimaryButton` "Done"
+(Return).
+**Update banner** (under the titlebar): a download-circle icon, "A
 newer version {version} is available" with a `LinkButton` "See what changed" (→ the
 release's tag page) beside it on the leading side, trailing a `PrimaryButton` "Update" +
 a × dismiss (persists per-version).
@@ -276,13 +298,14 @@ hung. Then it stops at "Version {version} is ready to install" with "Restart to 
 cannot replace itself the button is "Download…" and opens the release page; a failure reads "Version
 {version} wasn't installed", with its reason. The banner keeps one height while it works, and
 changing percentages never move what is beside them. Under Reduce Motion the sweep and glow stop and
-the fill still moves.
+the fill still moves. VoiceOver hears it arrive and each step, not each percent,
+and hears it again when "Check for Updates…" finds that version.
 **About** (`⋯` menu and app menu): `SheetChrome` (330pt) — the app icon at 84pt (same
 parallax), "Toolbox" (19/semibold), "Version {version} · macOS 14 or later" (12.5,
 `textTertiary`), "Compress PDFs and make scans searchable. / Free forever, entirely on your
 Mac." (`body13`, `textSecondary`, centred, `lineLimit(2)` — each line must fit the 330pt card
 on one line), links "Source Code" · "Licence" ·
-"Contact me", "© 2026 Vilmar Rosset · AGPL-3.0" (11, `textTertiary`), × close.
+"Contact me", "© 2026 Vilmar Rosset · AGPL-3.0" (11, `textTertiary`), × close (also Return).
 
 ## 12 — Dark
 

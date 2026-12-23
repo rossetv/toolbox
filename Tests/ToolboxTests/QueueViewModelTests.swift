@@ -387,7 +387,7 @@ final class QueueViewModelTests: XCTestCase {
         try await waitUntil(timeout: 5) {
             guard let job = model.jobs.first else { return false }
             guard let estimate = job.estimate else { return false }
-            return estimate.predictedBytes != balancedEstimate.predictedBytes || estimate.isFallback
+            return estimate.predictedBytes != balancedEstimate.predictedBytes
         }
     }
 

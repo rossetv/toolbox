@@ -61,7 +61,7 @@ struct DragOverlayView: View {
                 VStack(spacing: 4) {
                     Text("Drop \(QueueByteFormat.count(fileCount, "PDF"))")
                         .font(.system(size: 26, weight: .semibold))
-                        .foregroundStyle(Theme.Colors.accent)
+                        .foregroundStyle(Theme.Colors.link)
                     Text("Nothing runs until you press Start.")
                         .font(.system(size: 14))
                         .foregroundStyle(Theme.Colors.textSecondary)

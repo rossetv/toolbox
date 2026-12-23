@@ -17,11 +17,20 @@ struct RecentBatchesSheet: View {
     /// caller-supplied closure — `@Environment(\.dismiss)` has no presentation to dismiss here.
     let onClose: () -> Void
 
+    @State private var listHeight: CGFloat = 0
+    @State private var isAskingToClear = false
+    @State private var missingFolder: String?
+    @AccessibilityFocusState private var isTitleFocused: Bool
+
     var body: some View {
         SheetChrome(width: 520) {
             VStack(alignment: .leading, spacing: 14) {
                 SheetTitleRow(title: "Recent batches",
-                             caption: "\(QueueByteFormat.string(history.lifetimeSavedBytes)) saved in total")
+                             caption: Self.totalSaved(history.lifetimeSavedBytes)
+                                 .map { "\($0) saved in total" } ?? "")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($isTitleFocused)
                 if history.groupedByDay.isEmpty {
                     Text("No batches yet.").themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
                 } else {
@@ -29,6 +38,7 @@ struct RecentBatchesSheet: View {
                         VStack(alignment: .leading, spacing: 10) {
                             ForEach(history.groupedByDay, id: \.day) { group in
                                 SectionLabel(Self.dayLabel(group.day))
+                                    .padding(.horizontal, 10)
                                 VStack(spacing: 2) {
                                     ForEach(group.batches) { batch in
                                         BatchCard(
@@ -37,28 +47,55 @@ struct RecentBatchesSheet: View {
                                             subtitle: Self.subtitle(for: batch),
                                             trailingValue: (text: Self.savedText(batch),
                                                            isMuted: !batch.hasSaving),
-                                            action: { NSWorkspace.shared.open(batch.folderURL) })
+                                            action: { open(batch) })
                                     }
                                 }
                             }
                         }
+                        .padding(.top, 2)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                     }
-                    .frame(maxHeight: 360)
+                    // A scroll view takes all the height it is offered, however little is in it.
+                    .frame(height: min(listHeight, 360))
+                    // Out by the cards' own padding, so their badges line up with the title.
+                    .padding(.horizontal, -10)
                 }
                 Divider()
                 HStack {
                     Text("Kept on this Mac. Clearing it doesn't delete any files.")
                         .themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
                     Spacer(minLength: Theme.Spacing.small)
-                    LinkButton(title: "Clear list") { history.clearList() }
+                    LinkButton(title: "Clear list") { isAskingToClear = true }
+                        .disabled(history.batches.isEmpty)
+                        .opacity(history.batches.isEmpty ? 0.4 : 1)
                     PrimaryButton(title: "Done", action: onClose)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
         }
+        .onAppear { isTitleFocused = true }
+        .alert("Clear the list of recent batches?", isPresented: $isAskingToClear) {
+            Button("Clear list", role: .destructive) { history.clearList() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Only the list is cleared. No files are deleted.")
+        }
+        .escapeAnswersAlert($isAskingToClear)
+        .missingFolderAlert($missingFolder)
+    }
+
+    private func open(_ batch: HistoryBatch) {
+        missingFolder = EmptyStateView.missingFolderMessage(for: batch)
+        if missingFolder == nil { NSWorkspace.shared.open(batch.folderURL) }
     }
 
     // MARK: pure logic (PopoverLogicTests)
+
+    /// Nil while nothing has been saved, which would otherwise read "Zero KB".
+    static func totalSaved(_ bytes: Int) -> String? {
+        bytes > 0 ? QueueByteFormat.string(bytes) : nil
+    }
 
     static func title(for batch: HistoryBatch) -> String {
         batch.displayTitle

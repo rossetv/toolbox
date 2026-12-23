@@ -191,6 +191,8 @@ struct CompareViewer: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .background(Color(hex: 0x1D1D1F, alpha: 0.86), in: Capsule())
+            // The edge that keeps it from vanishing into the dark backdrop.
+            .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 1))
     }
 
     // MARK: the line
@@ -205,7 +207,7 @@ struct CompareViewer: View {
             .font(.system(size: 9, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: 32, height: 32)
-            .background(Theme.Colors.accent, in: Circle())
+            .background(Theme.Colors.accentFill, in: Circle())
             .shadow(color: .black.opacity(0.35), radius: 2.5, y: 1)
             .overlay(Circle().inset(by: -4)
                 .stroke(isLineFocused ? Theme.Colors.accent : .clear, lineWidth: 2))
@@ -224,10 +226,14 @@ struct CompareViewer: View {
             step(press.key == .leftArrow ? -1 : 1)
             return .handled
         }
-        .accessibilityElement()
-        .accessibilityLabel(lineLabel)
-        .accessibilityValue("\(Int(geometry.line.rounded())) per cent")
-        .accessibilityAdjustableAction { step($0 == .increment ? 1 : -1) }
+        // VoiceOver offers to adjust a slider, and nothing for a shape that is merely adjustable.
+        // No adjustable action of its own: that would take the slider's role away again.
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { geometry.line }, set: { geometry.moveLine(to: $0) }), in: 0...100) {
+                Text(lineLabel)
+            }
+            .accessibilityValue("\(Int(geometry.line.rounded())) per cent")
+        }
     }
 
     private func step(_ direction: CGFloat) {

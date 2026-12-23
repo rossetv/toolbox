@@ -21,11 +21,6 @@ struct OCRPopover: View {
                 DropdownRow(label: "Language on the page",
                            options: Self.languageDisplayNames,
                            selection: languageSelection)
-                Text(alsoAvailableLine)
-                    .themeFont(.caption)
-                    .foregroundStyle(Theme.Colors.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-
                 VStack(alignment: .leading, spacing: 6) {
                     SectionLabel("How carefully to read")
                     SegmentedRow(options: Accuracy.allCases.map(\.title), selection: accuracyIndex)
@@ -62,31 +57,23 @@ struct OCRPopover: View {
             : "Accurate takes about three times as long and is worth it for handwriting, faint fax paper and small print."
     }
 
-    private var currentLanguageDisplay: String {
-        let code = model.ocrOptions.languages.first ?? OCROptions.curatedLanguages[0].code
-        return OCROptions.curatedLanguages.first { $0.code == code }?.display
-            ?? OCROptions.curatedLanguages[0].display
+    private static let automatic = "Automatic"
+
+    static var languageDisplayNames: [String] { [automatic] + OCROptions.curatedLanguages.map(\.display) }
+
+    /// No chosen language leaves recognition to work it out.
+    static func languageName(for languages: [String]) -> String {
+        OCROptions.curatedLanguages.first { $0.code == languages.first }?.display ?? automatic
     }
 
-    /// The design's static "Also available: …" hint, kept honest against whichever language is
-    /// actually selected by excluding it from the list rather than hard-coding English's seven
-    /// alternatives.
-    private var alsoAvailableLine: String {
-        let others = OCROptions.curatedLanguages
-            .map(\.display)
-            .filter { $0 != currentLanguageDisplay }
-        return "Also available: \(others.joined(separator: ", "))."
+    static func languages(named name: String) -> [String] {
+        OCROptions.curatedLanguages.filter { $0.display == name }.map(\.code)
     }
-
-    static var languageDisplayNames: [String] { OCROptions.curatedLanguages.map(\.display) }
 
     private var languageSelection: Binding<String> {
         Binding(
-            get: { currentLanguageDisplay },
-            set: { display in
-                guard let code = OCROptions.curatedLanguages.first(where: { $0.display == display })?.code else { return }
-                model.ocrOptions.languages = [code]
-            }
+            get: { Self.languageName(for: model.ocrOptions.languages) },
+            set: { model.ocrOptions.languages = Self.languages(named: $0) }
         )
     }
 

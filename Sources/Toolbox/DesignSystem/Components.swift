@@ -97,7 +97,7 @@ struct MotionButtonStyle: ButtonStyle {
 
 // MARK: - PrimaryButton
 
-/// The primary call-to-action. Filled with `Theme.Colors.accent`, white label, disabled/hover
+/// The primary call-to-action. Filled with `Theme.Colors.accentFill`, white label, disabled/hover
 /// states.
 ///
 /// Radius is DESIGN.md §5's `control` token (8px), not the `pill` token (980px): pill radius
@@ -122,14 +122,10 @@ struct PrimaryButton: View {
                 .foregroundStyle(.white)
                 .padding(.vertical, compact ? 6 : 10)
                 .padding(.horizontal, compact ? 16 : 22)
-                // Solid `accent`, no shadow: DESIGN.md §7 forbids gradient backgrounds, §2's
-                // `accent` token is a flat #0071e3 fill, and §6 puts buttons at Flat (Level 0) —
-                // the one system shadow is the card's. The gradient (with its raw #0A84FF
-                // literal) and the accent-tinted glow this replaces were an unrecorded
-                // divergence: DECISIONS.md holds no entry for either. Drawn inside the label so
+                // Flat fill, no shadow or gradient (DESIGN.md §6, §7). Drawn inside the label so
                 // `MotionButtonStyle`'s press scale carries the pill, not just the text.
                 .background(
-                    Theme.Colors.accent,
+                    Theme.Colors.accentFill,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                 )
                 // A plain-rendering style hit-tests only opaque content, so without an explicit
@@ -142,10 +138,8 @@ struct PrimaryButton: View {
         .buttonStyle(MotionButtonStyle(lifts: true, hoverOpacity: Theme.Motion.hoverOpacity))
         .clearsClickFocus()
         .opacity(isEnabled ? 1 : 0.4)
+        .pointingHandCursor()
         .disabled(!isEnabled)
-        // Only offer the "clickable" cursor when the button can actually be pressed — a hand
-        // over a disabled control promises something that will not happen.
-        .modifier(HandCursorWhen(isEnabled: isEnabled))
     }
 }
 
@@ -285,13 +279,16 @@ struct PDFThumbnail: View {
     var width: CGFloat = 30
     /// Opens a locked file; without it the file has no preview.
     var password: FilePassword? = nil
+    /// What the file is like now; a change draws the preview again after it was written over.
+    var stamp: FileStamp? = nil
     @State private var preview: NSImage?
     @State private var loaded: Request?
 
-    /// What a preview is drawn from: a password typed later draws it afresh.
+    /// What a preview is drawn from: a change to any of it draws it afresh.
     private struct Request: Equatable {
         let url: URL?
         let password: FilePassword?
+        let stamp: FileStamp?
     }
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
@@ -323,7 +320,9 @@ struct PDFThumbnail: View {
         // size and is most of why the first attempt looked cheap.
         .shadow(color: .black.opacity(0.28), radius: 0.8, x: 0, y: 0.5)
         .shadow(color: .black.opacity(0.14), radius: 3, x: 0, y: 1.5)
-        .task(id: Request(url: url, password: password)) { await loadPreview() }
+        // The file's name is always beside it, so it tells VoiceOver nothing.
+        .accessibilityHidden(true)
+        .task(id: Request(url: url, password: password, stamp: stamp)) { await loadPreview() }
     }
 
     /// The page itself, filling the card above the label band.
@@ -348,7 +347,7 @@ struct PDFThumbnail: View {
 
     private func loadPreview() async {
         // The task runs again when a lazy row scrolls back: what it already drew stays.
-        let request = Request(url: url, password: password)
+        let request = Request(url: url, password: password, stamp: stamp)
         if preview != nil, loaded == request { return }
         preview = nil
         guard let url else { return }
@@ -686,7 +685,8 @@ extension View {
         modifier(ClearsClickFocusModifier())
     }
 
-    /// Show the hand ("this is clickable") cursor while the pointer is inside.
+    /// Show the hand ("this is clickable") cursor while the pointer is inside, unless the view
+    /// is disabled: put `.disabled` after it.
     ///
     /// SwiftUI leaves the arrow in place for a tappable card, so a control built from a card
     /// rather than a `Button` gives the user no hover affordance at all.
@@ -732,13 +732,14 @@ private struct ClearsClickFocusModifier: ViewModifier {
 /// changes nothing. Re-asserting per move also fixes the synthetic/warped pointer that never
 /// crosses an AppKit tracking area at all (see `continuousHover`'s own note).
 private struct PointingHandCursorModifier: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isShowingHandCursor = false
 
     func body(content: Content) -> some View {
         content
             .continuousHover { isInside in
-                isShowingHandCursor = isInside
-                (isInside ? NSCursor.pointingHand : NSCursor.arrow).set()
+                isShowingHandCursor = isInside && isEnabled
+                (isShowingHandCursor ? NSCursor.pointingHand : NSCursor.arrow).set()
             }
             .onDisappear {
                 if isShowingHandCursor {
@@ -746,14 +747,5 @@ private struct PointingHandCursorModifier: ViewModifier {
                     NSCursor.arrow.set()
                 }
             }
-    }
-}
-
-/// Applies the hand cursor only when a control is enabled.
-private struct HandCursorWhen: ViewModifier {
-    let isEnabled: Bool
-
-    func body(content: Content) -> some View {
-        if isEnabled { content.pointingHandCursor() } else { content }
     }
 }
