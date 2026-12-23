@@ -55,7 +55,8 @@ enum BilevelPDFComposer {
         case tooManyCharacters
     }
 
-    static func compose(pages: [Page]) throws -> Data {
+    /// - Parameter details: what the source says about itself, which the new document says too.
+    static func compose(pages: [Page], details: SourceDetails? = nil) throws -> Data {
         guard !pages.isEmpty else { throw Failure.noPages }
 
         var out = Data()
@@ -82,16 +83,17 @@ enum BilevelPDFComposer {
         guard let blankFont = BlankFont(for: otherText) else { throw Failure.tooManyCharacters }
         let blankFontObject = fontObject + 1
         let blankFontResource = "F1"
-        let kids = (0..<pages.count).map { "\(firstPageObject + $0 * 3) 0 R" }.joined(separator: " ")
+        let pageObjects = pages.indices.map { firstPageObject + $0 * 3 }
+        let kids = pageObjects.map { "\($0) 0 R" }.joined(separator: " ")
 
         beginObject(1)
-        append("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        append("<< /Type /Catalog /Pages 2 0 R\(details?.catalog(pageObjects: pageObjects) ?? "") >>\nendobj\n")
 
         beginObject(2)
         append("<< /Type /Pages /Kids [\(kids)] /Count \(pages.count) >>\nendobj\n")
 
         for (index, page) in pages.enumerated() {
-            let pageObject = firstPageObject + index * 3
+            let pageObject = pageObjects[index]
             let contentObject = pageObject + 1
             let imageObject = pageObject + 2
 
@@ -109,13 +111,14 @@ enum BilevelPDFComposer {
             let width = Self.number(page.size.width)
             let height = Self.number(page.size.height)
 
+            let boxes = boxEntries(crop: page.crop, userUnit: page.userUnit) + (details?.pageEntries[index] ?? "")
             let needsBlankFont = page.text.contains { $0.runs.contains { BlankFont.needs($0.text) } }
             let blankFontEntry = needsBlankFont ? " /\(blankFontResource) \(blankFontObject) 0 R" : ""
             let fontEntry = page.text.isEmpty
                 ? "" : " /Font << /\(fontResource) \(fontObject) 0 R\(blankFontEntry) >>"
             beginObject(pageObject)
             append("""
-            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxEntries(crop: page.crop, userUnit: page.userUnit)) \
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxes) \
             /Resources << /XObject << /Im0 \(imageObject) 0 R >>\(fontEntry) >> \
             /Contents \(contentObject) 0 R >>
             endobj
@@ -184,6 +187,13 @@ enum BilevelPDFComposer {
             }
         }
 
+        let information = details?.information
+        if let information {
+            beginObject(offsets.count)
+            append("\(information)\nendobj\n")
+        }
+        let infoEntry = information == nil ? "" : " /Info \(offsets.count - 1) 0 R"
+
         let objectCount = offsets.count            // includes the free object 0
         let startxref = out.count
         append("xref\n0 \(objectCount)\n")
@@ -191,7 +201,7 @@ enum BilevelPDFComposer {
         for offset in offsets.dropFirst() {
             append(xrefEntry(offset: offset))
         }
-        append("trailer\n<< /Size \(objectCount) /Root 1 0 R >>\nstartxref\n\(startxref)\n%%EOF\n")
+        append("trailer\n<< /Size \(objectCount) /Root 1 0 R\(infoEntry) >>\nstartxref\n\(startxref)\n%%EOF\n")
         return out
     }
 
