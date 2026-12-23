@@ -85,6 +85,9 @@ final class SizeClaimOnScreenTests: XCTestCase {
         try await env.waitForEveryEstimate(asking: false)
         XCTAssertEqual(popover(model), "up to about \(original)")
         XCTAssertEqual(try waitingRow(model), .sizeColumn(current: original, target: "≈\(original)"))
+        let row = QueueRowsView.describe(job: model.jobs[0], model: model, state: .ready)
+        XCTAssertTrue(row.meta.hasSuffix(" · may stay as it is, or grow with its text"), row.meta)
+        XCTAssertEqual(model.settled.place, "up to about \(original)")
 
         model.compress()
         try await waitUntil(timeout: 10) { !model.isRunning }
@@ -200,6 +203,53 @@ final class SizeClaimOnScreenTests: XCTestCase {
         XCTAssertEqual(PerFileSettingsPopover.estimateText(for: model.jobs[0], model: model), "≤\(original)")
         XCTAssertEqual(popover(model), "up to \(original)")
         XCTAssertEqual(model.settled.place, "\(original) total")
+    }
+
+    /// Two files, the second added once the first is priced, so that `samples` can be set for it alone.
+    private func pricedFile() async throws -> (env: HeavyEnv, samples: StubCompressEngine) {
+        let samples = StubCompressEngine(outcome: .noGain(bytes: 1_000), shippedBytes: 0, runnerUpBytes: 0)
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: samples,
+                               defaults: try XCTUnwrap(UserDefaults(suiteName: "claims-\(UUID().uuidString)")))
+        env.model.ocrOn = false
+        try await env.addRow()
+        try await env.waitForEveryEstimate(asking: false)
+        return (env, samples)
+    }
+
+    private func addSecondFile(_ env: HeavyEnv) async throws {
+        try await env.addRow(try Fixtures.imagePDF())
+        try await waitUntil(timeout: 5) { env.model.analysis(for: env.model.jobs[1])?.isFinal == true }
+    }
+
+    func testAFileWithNoEstimateIsNamedBesideTheTotalOfTheRest() async throws {
+        let (env, samples) = try await pricedFile(), model = env.model
+        let first = QueueByteFormat.string(TestSupport.fileSize(env.input))
+        samples.throwOnCall = samples.callCount + 1
+        try await addSecondFile(env)
+
+        XCTAssertEqual(model.settled.place, "\(first) → up to \(first), plus 1 not known")
+    }
+
+    /// Its chosen quality is measured before the sample of the next one fails.
+    func testAQualityWithNoEstimateForOneFileNamesIt() async throws {
+        let (env, samples) = try await pricedFile(), model = env.model
+        samples.throwOnCall = samples.callCount + 2
+        try await addSecondFile(env)
+
+        let total = QualityPopover.total(rows: QualityPopover.rows(for: model), candidate: .maximumQuality)
+        XCTAssertEqual(total.leftOut, "plus 1 not known")
+    }
+
+    func testAFileStillBeingEstimatedIsNotCalledNotKnown() async throws {
+        let (env, samples) = try await pricedFile(), model = env.model
+        let gate = Gate()
+        samples.gate = gate
+        let second = try Fixtures.imagePDF()
+        try await env.addRow(second)
+
+        let both = TestSupport.fileSize(env.input) + TestSupport.fileSize(second)
+        XCTAssertEqual(model.settled.place, "\(QueueByteFormat.string(both)) total")
+        await gate.open()
     }
 
     func testAVersionKeptFromEarlierCountsAtItsOwnSizeInThePopoverToo() async throws {

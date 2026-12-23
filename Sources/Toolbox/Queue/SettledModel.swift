@@ -104,6 +104,8 @@ extension QueueViewModel {
                 file.originalBytes = QueueByteFormat.size(of: job)
                 if effectiveVerbs(for: job.id).compress {
                     file.claim = forecast(for: job, at: effectivePreset(for: job.id))
+                    file.isSizeNotKnown = file.claim == nil && !isPricing(job.id)
+                        && analysis(for: job)?.isFinal == true
                 }
             }
         case .running, .done:

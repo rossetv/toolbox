@@ -155,13 +155,7 @@ struct QualityChange: Equatable, Sendable {
         case .swap: line = ["Ready at once, kept from earlier", replaced].compactMap { $0 }.joined(separator: " · ")
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
-            let mayStay: String?
-            switch claim {
-            case .atMost?: mayStay = "may stay as it is"
-            case .atMostBeforeText?: mayStay = "may stay as it is, or grow with its text"
-            case .exact?, .about?, nil: mayStay = nil
-            }
-            let parts = [pages, time, replaced, mayStay].compactMap { $0 }
+            let parts = [pages, time, replaced, claim?.caveat].compactMap { $0 }
             line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,
@@ -221,7 +215,7 @@ struct QualityChange: Equatable, Sendable {
         let difference: String
         if totals.pending > 0 {
             (total, difference) = ("Estimating…", "")
-        } else if totals.unknown > 0, totals.unknown == totals.changing {
+        } else if totals.unknown > 0, totals.unknown == files.count {
             (total, difference) = ("Size not known", "")
         } else if totals.unknown > 0 {
             total = totals.size.text

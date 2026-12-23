@@ -35,6 +35,13 @@ struct PerFileSettingsPopover: View {
             rebuildToggle(for: job)
             ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
             Divider()
+            estimateRow(job)
+        }
+        .padding(10)
+    }
+
+    private func estimateRow(_ job: ToolJob) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 (Text("Estimate ").themeFont(.body13)
                     + Text(Self.estimateText(for: job, model: model)).themeFont(.body13).fontWeight(.semibold))
@@ -50,8 +57,10 @@ struct PerFileSettingsPopover: View {
                     .disabled(!hasOverride)
                     .accessibilityHidden(!hasOverride)
             }
+            if let note = model.forecast(for: job, at: model.effectivePreset(for: job.id))?.textCaveat {
+                Text(note).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+            }
         }
-        .padding(10)
     }
 
     /// The same question the row's mark asks (`QueueViewModel.differsFromBatch`), not "is there an

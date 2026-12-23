@@ -40,6 +40,21 @@ enum SizeClaim: Equatable, Sendable {
         }
     }
 
+    /// The words that go with the figure.
+    var caveat: String? {
+        switch self {
+        case .atMost: return "may stay as it is"
+        case .atMostBeforeText: return "may stay as it is, or grow with its text"
+        case .exact, .about: return nil
+        }
+    }
+
+    /// The words no sign on the figure carries: "≤" says a file may stay as it is, none that it may grow.
+    var textCaveat: String? {
+        if case .atMostBeforeText = self { return caveat }
+        return nil
+    }
+
     var text: String {
         let size = QueueByteFormat.string(bytes)
         switch self {

@@ -74,7 +74,8 @@ struct QualityPopover: View {
             }
             return RowInput(overridePreset: own,
                             claims: claims,
-                            isEstimating: analysis?.isFinal != true,
+                            isEstimating: analysis?.isFinal != true || model.isPricing(job.id),
+                            isPricedAlone: model.chosenAlone.contains(job.id),
                             // A finished file without its original cannot be made again.
                             runsAt: finished != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
                             currentBytes: finished.map { model.bytesInUse(job, $0) },
@@ -88,6 +89,8 @@ struct QualityPopover: View {
         let claims: [CompressPreset: SizeClaim]
         /// An estimate missing now may still come.
         var isEstimating = false
+        /// Priced for the chosen quality alone, so a figure missing at another was never asked for.
+        var isPricedAlone = false
         /// The batch qualities at which Start would compress this file.
         var runsAt = Set(CompressPreset.allCases)
         /// The size of a finished file, which it keeps at a quality that would not run it again.
@@ -105,13 +108,15 @@ struct QualityPopover: View {
 
     /// The total for one preset, "as if the whole batch ran there", and how many files with no
     /// estimate it leaves out. "Estimating…" while one may still come. A dash when there is
-    /// nothing to add up, or a waiting file is priced at another quality and not yet at this one.
+    /// nothing to add up, or a file priced for another quality alone has no figure for this one.
     static func total(rows: [RowInput], candidate: CompressPreset) -> (text: String, leftOut: String?) {
         let rows = rows.filter { $0.runsAt.contains(candidate) || $0.currentBytes != nil }
         guard !rows.isEmpty else { return ("—", nil) }
         let unknown = rows.filter { $0.claim(at: candidate) == nil }
         if unknown.contains(where: \.isEstimating) { return ("Estimating…", nil) }
-        if unknown.contains(where: { $0.currentBytes == nil && !$0.claims.isEmpty }) { return ("—", nil) }
+        if unknown.contains(where: { $0.currentBytes == nil && $0.isPricedAlone && !$0.claims.isEmpty }) {
+            return ("—", nil)
+        }
         guard unknown.isEmpty || unknown.count < rows.filter({ $0.runsAt.contains(candidate) }).count else {
             return ("Not known", nil)
         }

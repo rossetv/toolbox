@@ -267,9 +267,10 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertNil(change.disabledReason)
     }
 
-    func testWithOnlyTheUnchangedSizesKnownTheCardAndTheSentenceBothSayNotKnown() {
+    func testWithOnlyTheUnchangedSizesKnownTheCardGivesThoseAndNamesTheRest() {
         let change = change([file("there", quality: .smallestSize), file("unknown")])
-        XCTAssertEqual(card(change).total, "Size not known")
+        XCTAssertEqual(card(change).total, "4 MB")
+        XCTAssertEqual(card(change).difference, "plus 1 not known")
         XCTAssertEqual(change.footer.title, "8 MB → size not known until it's made")
     }
 

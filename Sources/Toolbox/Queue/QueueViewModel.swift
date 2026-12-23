@@ -507,7 +507,7 @@ final class QueueViewModel: ObservableObject {
     private var estimationTasks: [UUID: Task<Void, Never>] = [:]
     /// Waiting rows this far down the list are priced for the chosen quality alone.
     private static let rowsPricedInFull = 60
-    private var chosenAlone: Set<UUID> = []
+    private(set) var chosenAlone: Set<UUID> = []
     private var isPublishOwed = false
 
     /// Production entry point: resolves the real Ghostscript-backed engine.
