@@ -322,6 +322,8 @@ struct PDFThumbnail: View {
         // size and is most of why the first attempt looked cheap.
         .shadow(color: .black.opacity(0.28), radius: 0.8, x: 0, y: 0.5)
         .shadow(color: .black.opacity(0.14), radius: 3, x: 0, y: 1.5)
+        // The file's name is always beside it, so it tells VoiceOver nothing.
+        .accessibilityHidden(true)
         .task(id: Request(url: url, password: password, stamp: stamp)) { await loadPreview() }
     }
 
