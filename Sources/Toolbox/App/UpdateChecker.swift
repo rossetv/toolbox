@@ -8,7 +8,7 @@
 import Foundation
 
 /// Update check — the app's only unprompted network request (a deliberate, documented
-/// exception to the no-network posture; see README "Good to know").
+/// exception to the no-network posture; see README "Use").
 ///
 /// On launch, fetches the latest GitHub release tag and compares it against the running
 /// version. If newer, the UI shows an update banner. Updating is the person's choice, in two

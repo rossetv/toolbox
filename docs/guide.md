@@ -1,0 +1,54 @@
+# Using Toolbox
+
+This page follows the code on `main`, so the [latest release](https://github.com/rossetv/toolbox/releases/latest) may not have everything here yet.
+
+## Pick a quality
+
+Click the arrow on **Compress**. Each choice shows the size to expect before you start.
+
+| Quality | Good for | Photos kept at |
+|---|---|---|
+| Smallest | Email limits; photos soften | 100 dpi |
+| **Balanced** | Reading on screen | 150 dpi |
+| High quality | Printing at full size | 300 dpi |
+
+A file that can't be made smaller is left alone. To treat one file differently, point at its row and click the gear.
+
+## Choose how a colour scan looks
+
+![The compare screen: the same page as Sharp text and as Real paper, with a line to drag between them](images/two-ways.svg)
+
+This can happen on Smallest and Balanced. Until you choose, you have the smaller of the two. Tick **Do this for every colour scan from now on** to stop being asked.
+
+## Make a scan searchable
+
+Turn on **OCR**. Pages look the same, but you can search and copy their words; pages that already have text are skipped. **Accurate** is slower than **Fast**, and better for handwriting and faint print.
+
+Only Latin letters can be added for now, so a page in Chinese, for example, stays unsearchable.
+
+## Change your mind
+
+**Change Quality…** makes finished files again from the originals. Earlier versions are kept until you quit.
+
+## When a file needs a look
+
+| The row says | Do this |
+|---|---|
+| Needs a password to open | Type it. The new file has the same password, but can't be made searchable. |
+| Moved or renamed since you added it | **Locate…** |
+| This file can't be read as a PDF | **Skip** |
+| This copy's form fields can't be filled in any more | Use your original to fill in the form. |
+
+## Find your new files
+
+`report.pdf` becomes `report-compressed.pdf`, or `report-ocr.pdf` if you only used OCR. To save somewhere else, click **Saving beside the originals**.
+
+## Shortcuts
+
+| | |
+|---|---|
+| Add files | <kbd>⌘</kbd> <kbd>O</kbd> |
+| Start | <kbd>⌘</kbd> <kbd>↩</kbd> |
+| Cancel | <kbd>⌘</kbd> <kbd>.</kbd> |
+| Clear the list | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>K</kbd> |
+| Recent batches | <kbd>⌘</kbd> <kbd>Y</kbd> |

@@ -55,7 +55,13 @@ Hard byte ceiling: ≤8,000 B — its SessionStart block is the file alone (10,0
 
 | Doc | Covers |
 |-----|--------|
+| `README.md` | what it is, install, first use |
+| `docs/guide.md` | using the app |
+| `docs/how-it-works.md` | one file's path, and where each step's code is |
+| `CONTRIBUTING.md` | build, test, release |
+| `CODE_GUIDELINES.md` | code rules, cited by § — reviewer enforces |
 | `DESIGN.md` | visual language — reviewer enforces on UI diffs |
+| `docs/design/screens.md`, `docs/design/copy.md` | `DESIGN.md` §9 and §10 in full |
 | `LICENSE` | AGPL-3.0-or-later, full text |
 
 ## Central vs peripheral
