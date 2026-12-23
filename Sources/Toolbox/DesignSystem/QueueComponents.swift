@@ -1335,10 +1335,13 @@ struct ToggleRow: View {
     let stateLine: String
     @Binding var isOn: Bool
 
+    @Environment(\.isEnabled) private var isEnabled
+
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                Text(title).themeFont(.bodyStrong)
+                    .foregroundStyle(isEnabled ? Theme.Colors.text : Theme.Colors.textSecondary)
                 // One line, always: a state line that wraps changes the row's height, and these
                 // rows sit inside a popover whose height must not move as its controls are clicked.
                 Text(stateLine).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)

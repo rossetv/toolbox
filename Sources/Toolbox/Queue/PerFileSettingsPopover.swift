@@ -144,7 +144,9 @@ struct PerFileSettingsPopover: View {
     // MARK: OCR toggle
 
     private var ocrStateLine: String {
-        guard model.effectiveVerbs(for: jobID).ocr else { return "Off" }
+        let verbs = model.effectiveVerbs(for: jobID)
+        guard verbs.ocr else { return "Off" }
+        guard verbs.compress else { return "Stays on while Compress is off" }
         let language = OCRPopover.languageName(for: model.ocrOptions.languages)
         return "\(language) · \(model.ocrOptions.accuracy.title)"
     }

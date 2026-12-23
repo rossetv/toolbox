@@ -1493,6 +1493,22 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertFalse(descriptor.meta.contains("new file"), descriptor.meta)
     }
 
+    func testTheSettingsOfAFileWithCompressOffSayWhyOCRStaysOn() async throws {
+        let env = try HeavyEnv()
+        let id = try await env.addRow()
+        env.model.compressOn = false
+        env.model.ocrOn = true
+        ViewProbe.listen(true)
+        let window = offScreenWindow(PerFileSettingsPopover(model: env.model, jobID: id))
+        defer { ViewProbe.close(window) }
+        window.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let tree = ViewProbe.dump(window)
+
+        XCTAssertTrue(tree.contains("Stays on while Compress is off"), tree)
+    }
+
     func testAFinishedRowSaysWhatLockItsNewFileHas() async throws {
         let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner()))
         model.ocrOn = true
