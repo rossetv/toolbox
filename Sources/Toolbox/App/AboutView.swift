@@ -22,6 +22,7 @@ struct AboutView: View {
     /// Same ±1 pointer the empty state's icon leans on (DESIGN.md §9 11: "the app icon at 84pt
     /// (same parallax)"); the stage here is the card's own content.
     @State private var pointer: CGPoint?
+    @AccessibilityFocusState private var isTitleFocused: Bool
 
     static let repositoryURL = URL(string: "https://github.com/rossetv/toolbox")!
     static let licenceURL = URL(string: "https://github.com/rossetv/toolbox/blob/main/LICENSE")!
@@ -44,6 +45,9 @@ struct AboutView: View {
                 Text("Toolbox")
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(Theme.Colors.text)
+                    .accessibilityLabel("About Toolbox")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($isTitleFocused)
 
                 Text(version)
                     .font(.system(size: 12.5, weight: .regular))
@@ -90,10 +94,12 @@ struct AboutView: View {
             // than the card's.
             .overlay(alignment: .topTrailing) {
                 PopoverCloseButton(action: onClose, style: .about)
+                    .keyboardShortcut(.defaultAction)
                     .padding(.top, 14)
                     .padding(.trailing, 12)
             }
         }
+        .onAppear { isTitleFocused = true }
     }
 }
 

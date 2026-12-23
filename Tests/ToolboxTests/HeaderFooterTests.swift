@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -145,6 +146,49 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertFalse(QueueHeaderView.announces(from: .working, to: .empty))
     }
 
+    func testAWaitingScanIsAskedAboutInTheSameBreathAsTheResult() {
+        let spoken = QueueHeaderView.spoken(readyList(), waitingScans: 1)
+
+        XCTAssertTrue(spoken.hasSuffix(". \(CompareSides.bannerTitle(1))"), spoken)
+        XCTAssertFalse(QueueHeaderView.spoken(readyList()).contains("two ways"))
+    }
+
+    /// An icon's own name is not what a control is for.
+    func testTheHeaderControlsAreNamedForWhatTheyDo() async throws {
+        let env = try HeavyEnv()
+        try await env.addRow()
+        ViewProbe.listen(true)
+        let window = offScreenWindow(QueueHeaderView(
+            model: env.model, state: .ready, onAdd: {}, onClear: {}, onChooseFolder: {}, onRecentBatches: {},
+            onAbout: {}, onCancel: {}, qualityPresented: .constant(false), ocrPresented: .constant(false)))
+        defer { ViewProbe.close(window) }
+        window.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let names = ViewProbe.elements(window).flatMap {
+            [ViewProbe.text($0, "accessibilityLabel"), ViewProbe.text($0, "accessibilityTitle")]
+        }
+
+        let tree = ViewProbe.dump(window)
+        XCTAssertTrue(names.contains { $0.hasPrefix("Save destination") }, tree)
+        // The folder's own name, which the menu shows.
+        XCTAssertTrue(names.contains { $0.hasPrefix("out") }, tree)
+        XCTAssertTrue(names.contains("Add files"), tree)
+        XCTAssertFalse(names.contains { $0.localizedCaseInsensitiveContains("arrow") || $0.contains("+") }, tree)
+    }
+
+    // MARK: About
+
+    func testReturnClosesAbout() async throws {
+        var isClosed = false
+        let window = offScreenWindow(AboutView(onClose: { isClosed = true }))
+        defer { ViewProbe.close(window) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertTrue(try ViewProbe.pressReturn(in: window))
+        try await waitUntil(timeout: 2) { isClosed }
+    }
+
     // MARK: history
 
     func testAStoppedRunGetsNoGreenTickAndSaysItStopped() {
@@ -200,5 +244,57 @@ final class HeaderFooterTests: XCTestCase {
                      fileCount: 3, presetTitle: "Balanced", compressOn: true, ocrOn: false,
                      savedBytes: 21_200_000, searchableCount: 0, successCount: 2, failureNote: note,
                      partial: false, problem: note != nil, cancelled: cancelled)
+    }
+}
+
+/// A view as VoiceOver and the keyboard find it, with no window in front.
+@MainActor
+enum ViewProbe {
+    /// SwiftUI builds no tree until something says it is listening.
+    static func listen(_ isListening: Bool) {
+        for attribute in ["AXEnhancedUserInterface", "AXManualAccessibility"] {
+            NSApp.accessibilitySetValue(isListening, forAttribute: NSAccessibility.Attribute(rawValue: attribute))
+        }
+    }
+
+    static func elements(_ window: NSWindow) -> [NSObject] {
+        func walk(_ element: NSObject, _ depth: Int) -> [NSObject] {
+            let selector = NSSelectorFromString("accessibilityChildren")
+            guard depth < 30, element.responds(to: selector),
+                  let children = element.perform(selector)?.takeUnretainedValue() as? [NSObject]
+            else { return [element] }
+            return [element] + children.flatMap { walk($0, depth + 1) }
+        }
+        return window.contentView.map { walk($0, 0) } ?? []
+    }
+
+    static func text(_ element: NSObject, _ name: String) -> String {
+        let selector = NSSelectorFromString(name)
+        guard element.responds(to: selector), let value = element.perform(selector)?.takeUnretainedValue()
+        else { return "" }
+        return "\(value)"
+    }
+
+    static func dump(_ window: NSWindow) -> String {
+        elements(window).map { element in
+            ["accessibilityRole", "accessibilityLabel", "accessibilityTitle", "accessibilityValue",
+             "accessibilityValueDescription"].map { text(element, $0) }.joined(separator: "|")
+        }.joined(separator: "\n")
+    }
+
+    /// Whether anything in the window took the key.
+    static func pressReturn(in window: NSWindow) throws -> Bool {
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\r",
+            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        return window.performKeyEquivalent(with: event)
+    }
+
+    /// Takes the view out first, so that it hears that it has gone.
+    static func close(_ window: NSWindow) {
+        window.contentView = nil
+        window.close()
+        listen(false)
     }
 }

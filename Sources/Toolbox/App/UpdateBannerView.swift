@@ -140,10 +140,22 @@ struct UpdateBannerView: View {
         }
     }
 
+    /// What VoiceOver is told when the banner arrives or changes. A run and a list are left out, so
+    /// that neither has it said again, and a download says one thing however far it has got.
+    static func announcement(for phase: SelfUpdater.Phase, version: String,
+                             isCancelling: Bool = false) -> String {
+        let content = content(for: phase, version: version, isBusy: false, hasList: false,
+                              isCancelling: isCancelling)
+        if let progress = content.progress { return progress.label }
+        return [content.headline, content.message].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    private var shownVersion: String {
+        Self.shownVersion(phase: updater.phase, working: updater.version, latest: release.version)
+    }
+
     private var content: Content {
-        let version = Self.shownVersion(phase: updater.phase, working: updater.version,
-                                        latest: release.version)
-        return Self.content(for: updater.phase, version: version, isBusy: isBusy,
+        Self.content(for: updater.phase, version: shownVersion, isBusy: isBusy,
                      hasList: hasList, isCancelling: isCancelling)
     }
 
@@ -192,6 +204,10 @@ struct UpdateBannerView: View {
         .geometryGroup()
         .onChange(of: updater.phase) { _, phase in
             if !phase.isActiveUpdate { isCancelling = false }
+        }
+        .onChange(of: Self.announcement(for: updater.phase, version: shownVersion,
+                                        isCancelling: isCancelling), initial: true) { _, words in
+            AccessibilityNotification.Announcement(words).post()
         }
     }
 
