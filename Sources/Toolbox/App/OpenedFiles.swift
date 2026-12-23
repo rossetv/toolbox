@@ -81,10 +81,13 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     private let tell: @MainActor (String, String) -> Void
     private let quit: @MainActor () -> Void
     private let later: (TimeInterval, @escaping @MainActor () -> Void) -> Void
+    private let leaveDock: @MainActor () -> Void
     private var waiting: [URL] = []
     private var passed: Set<URL> = []
+    private var hasTold = false
 
     init(running: Running, version: String?,
+         leaveDock: @escaping @MainActor () -> Void = { NSApp.setActivationPolicy(.accessory) },
          tell: @escaping @MainActor (String, String) -> Void = SecondCopy.alert,
          quit: @escaping @MainActor () -> Void = { exit(0) },
          later: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, block in
@@ -92,18 +95,22 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
          }) {
         self.running = running
         self.version = version
+        self.leaveDock = leaveDock
         self.tell = tell
         self.quit = quit
         self.later = later
     }
 
-    /// The copy to yield to. Not one with no Dock icon, which is a test host or a second copy on
-    /// its way out; nor one still listed though its process has ended, as the old copy can be when
-    /// an update starts the new one.
+    /// The copy to yield to: the earliest launched, so no two later ones pick each other. Not one
+    /// with no Dock icon, which is a test host or a second copy on its way out; nor one still listed
+    /// though its process has ended, as the old copy can be when an update starts the new one.
     static func runningCopy(among apps: [(pid: pid_t, policy: NSApplication.ActivationPolicy)],
-                            me: pid_t) -> pid_t? {
+                            me: pid_t,
+                            launched: (pid_t) -> Date? = { NSRunningApplication(processIdentifier: $0)?.launchDate }
+    ) -> pid_t? {
         // `kill` with no signal only asks whether the process is there; below 1 it means a group.
-        apps.first { $0.pid != me && $0.policy == .regular && $0.pid > 0 && kill($0.pid, 0) == 0 }?.pid
+        apps.filter { $0.pid != me && $0.policy == .regular && $0.pid > 0 && kill($0.pid, 0) == 0 }
+            .min { launched($0.pid) ?? .distantFuture < launched($1.pid) ?? .distantFuture }?.pid
     }
 
     /// Does not return.
@@ -121,6 +128,9 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // First, while this copy is still the active one and may hand that on.
         running.bringForward()
+        // No other copy may yield to this one, which is on its way out; nor, should the running copy
+        // just have quit, the one the hand-over then starts.
+        leaveDock()
         handOver()
     }
 
@@ -130,36 +140,41 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         guard !files.isEmpty else { return finish(lost: 0) }
         guard running.takesFiles else { return finish(lost: files.count) }
         var answered = false
-        let answer: @MainActor (Bool) -> Void = { delivered in
+        let answer: @MainActor (Bool, Bool) -> Void = { delivered, timedOut in
             guard !answered else { return }
             answered = true
             // More may have been opened while these were on their way.
-            if delivered { self.handOver() } else { self.finish(lost: files.count) }
+            if delivered { self.handOver() } else { self.finish(lost: files.count, mayArrive: timedOut) }
         }
-        later(Self.limit) { answer(false) }
-        running.open(files, answer)
+        later(Self.limit) { answer(false, true) }
+        running.open(files) { answer($0, false) }
     }
 
-    private func finish(lost: Int) {
-        var notice = ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
+    private func finish(lost: Int, mayArrive: Bool = false) {
+        let otherVersion = ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
+        var notice = hasTold ? nil : otherVersion
         if lost > 0 {
-            let (files, them) = lost == 1 ? ("Your PDF was", "it") : ("Your PDFs were", "them")
-            notice = (notice?.title ?? "Toolbox is already running",
-                      "\(files) not passed to it. \(notice?.detail ?? "Add \(them) in the Toolbox window.")")
+            let (files, was, them) = lost == 1 ? ("Your PDF", "was", "it") : ("Your PDFs", "were", "them")
+            // An answer that is only late leaves the files on their way.
+            let fate = mayArrive ? "may not have been" : "\(was) not"
+            let advice = mayArrive ? "Add any that are missing from the Toolbox window."
+                : "Add \(them) in the Toolbox window."
+            notice = (otherVersion?.title ?? "Toolbox is already running",
+                      "\(files) \(fate) passed to it. \(otherVersion?.detail ?? advice)")
         }
         if let notice {
+            hasTold = true
             tell(notice.title, notice.detail)
             running.bringForward()
         }
-        quit()
+        // The notice runs the event loop, so more may have been opened under it. Only files not yet
+        // tried lead to another notice, so this ends.
+        if waiting.isEmpty { quit() } else { handOver() }
     }
 
     /// Hands `files` to the copy at `app`, and answers whether a copy other than this one got them.
     static func send(_ files: [URL], to app: URL?, answer: @escaping @MainActor (Bool) -> Void) {
         guard let app else { return answer(false) }
-        // Should the running copy just have quit, this starts another, which must not yield to
-        // this one.
-        NSApp.setActivationPolicy(.accessory)
         let configuration = NSWorkspace.OpenConfiguration()
         // Otherwise any running app with this bundle id may be given them, this one included.
         configuration.allowsRunningApplicationSubstitution = false
@@ -172,7 +187,6 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     }
 
     private static func alert(title: String, detail: String) {
-        NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = title

@@ -97,9 +97,13 @@ final class SecondCopyTests: XCTestCase {
     private var told: [(title: String, detail: String)] = []
     private var answers: [@MainActor (Bool) -> Void] = []
     private var timeouts: [@MainActor () -> Void] = []
+    private var inDock = true
+    private var toldFromDock: [Bool] = []
+    private var openedDuringNotice: [[URL]] = []
+    private weak var copy: SecondCopy?
 
     private func secondCopy(takesFiles: Bool = true, running: String = "1.0", opening: String = "1.0") -> SecondCopy {
-        SecondCopy(
+        let second = SecondCopy(
             running: .init(
                 version: running, takesFiles: takesFiles,
                 bringForward: { self.events.append("forward") },
@@ -108,9 +112,19 @@ final class SecondCopyTests: XCTestCase {
                     self.answers.append(answer)
                 }),
             version: opening,
-            tell: { self.told.append(($0, $1)) },
+            leaveDock: { self.inDock = false },
+            tell: {
+                self.told.append(($0, $1))
+                self.toldFromDock.append(self.inDock)
+                // The alert runs the event loop, so files can be opened while it shows.
+                if !self.openedDuringNotice.isEmpty, let copy = self.copy {
+                    self.open(self.openedDuringNotice.removeFirst(), in: copy)
+                }
+            },
             quit: { self.events.append("quit") },
             later: { _, block in self.timeouts.append(block) })
+        copy = second
+        return second
     }
 
     private func open(_ urls: [URL], in copy: SecondCopy) {
@@ -172,7 +186,9 @@ final class SecondCopyTests: XCTestCase {
 
         timeouts.removeFirst()()
 
-        XCTAssertEqual(told.map(\.detail), ["Your PDFs were not passed to it. Add them in the Toolbox window."])
+        XCTAssertEqual(told.map(\.detail), [
+            "Your PDFs may not have been passed to it. Add any that are missing from the Toolbox window.",
+        ])
         XCTAssertEqual(events.last, "quit")
         // An answer that comes after all changes nothing.
         answers.removeFirst()(true)
@@ -199,6 +215,55 @@ final class SecondCopyTests: XCTestCase {
         answers.removeFirst()(true)
 
         XCTAssertEqual(told.map(\.detail), ["Quit it first, then open version 1.0 again."])
+    }
+
+    func testAFileOpenedWhileTheNoticeShowsIsHandedOverBeforeItQuits() {
+        let second = secondCopy(running: "0.9")
+        openedDuringNotice = [[two]]
+        launch(second)
+
+        XCTAssertEqual(events, ["forward", "forward", "open b.pdf"])
+        answers.removeFirst()(true)
+
+        XCTAssertEqual(events, ["forward", "forward", "open b.pdf", "quit"])
+        // The other version has been named once, and is not named again.
+        XCTAssertEqual(told.count, 1)
+    }
+
+    func testAFileOpenedWhileTheNoticeShowsIsCountedWhenTheRunningCopyCannotTakeIt() {
+        let second = secondCopy(takesFiles: false, running: "0.9")
+        open([one], in: second)
+        openedDuringNotice = [[one, two]]
+        launch(second)
+
+        XCTAssertEqual(told.map(\.detail),
+                       Array(repeating: "Your PDF was not passed to it. Quit it first, then open version 1.0 again.",
+                             count: 2))
+        XCTAssertEqual(events.filter { $0 == "quit" }.count, 1)
+        XCTAssertEqual(events.last, "quit")
+    }
+
+    /// The running copy is picked among those with a Dock icon.
+    func testItHasNoDockIconByTheTimeItShowsANotice() {
+        let second = secondCopy(takesFiles: false)
+        open([one], in: second)
+        launch(second)
+
+        XCTAssertEqual(toldFromDock, [false])
+    }
+
+    func testOfSeveralRunningCopiesTheEarliestLaunchedIsPicked() throws {
+        let alive = ProcessInfo.processInfo.processIdentifier
+        let earlier = Process()
+        earlier.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        earlier.arguments = ["30"]
+        try earlier.run()
+        addTeardownBlock { earlier.terminate() }
+        let other = earlier.processIdentifier
+        let launched = [alive: Date(timeIntervalSince1970: 2), other: Date(timeIntervalSince1970: 1)]
+
+        XCTAssertEqual(SecondCopy.runningCopy(
+            among: [(alive, .regular), (other, .regular)], me: 0, launched: { launched[$0] }), other)
     }
 
     /// An update's new copy starts while the old one can still be listed as running.
