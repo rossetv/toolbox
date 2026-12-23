@@ -34,18 +34,19 @@ final class PageBoxTests: XCTestCase {
         return try XCTUnwrap(document.page(at: 0))
     }
 
-    private func scan(colour: Bool = false, rotation: Int = 0, overlay: String = "", font: String = "Helvetica",
-                      extra: String = "") throws -> URL {
+    private func scan(colour: Bool = false, origin: CGPoint = PageBoxTests.origin, rotation: Int = 0,
+                      overlay: String = "", font: String = "Helvetica",
+                      fontObjects: [(num: Int, body: Data)] = [], extra: String = "") throws -> URL {
         let picture = try ShiftedPages.barsPicture(colour: colour, landscape: rotation % 180 != 0)
-        return try ShiftedPages.scan(picture, origin: Self.origin, rotation: rotation, overlay: overlay,
-                                     font: font, extra: extra)
+        return try ShiftedPages.scan(picture, origin: origin, rotation: rotation, overlay: overlay,
+                                     font: font, fontObjects: fontObjects, extra: extra)
     }
 
     // MARK: - Crop
 
     /// `crop` is measured from the page's own corner.
-    private func cropBox(_ crop: CGRect) -> String {
-        let r = crop.offsetBy(dx: Self.origin.x, dy: Self.origin.y)
+    private func cropBox(_ crop: CGRect, origin: CGPoint = PageBoxTests.origin) -> String {
+        let r = crop.offsetBy(dx: origin.x, dy: origin.y)
         return "/CropBox [ \(r.minX) \(r.minY) \(r.maxX) \(r.maxY) ]"
     }
 
@@ -139,9 +140,23 @@ final class PageBoxTests: XCTestCase {
         return found
     }
 
+    /// Readers may list the words in another order, so each is matched with the nearest of its name.
+    private func assertSamePlaces(_ before: [(text: String, box: CGRect)], _ after: [(text: String, box: CGRect)],
+                                  _ name: String) {
+        XCTAssertEqual(after.map(\.text).sorted(), before.map(\.text).sorted(), name)
+        for old in before {
+            let off = after.filter { $0.text == old.text }.map { new in
+                max(abs(old.box.minX - new.box.minX), abs(old.box.maxX - new.box.maxX),
+                    abs(old.box.minY - new.box.minY), abs(old.box.maxY - new.box.maxY))
+            }.min()
+            XCTAssertLessThan(off ?? .infinity, 0.75, "\(name): \(old.text) \(old.box) moved")
+        }
+    }
+
     /// Compresses again and again, each time harder so that the result is smaller than its source.
-    private func assertWordsStay(in input: URL, count: Int, rebuilt: Bool, _ name: String = "") async throws {
-        let before = try words(onlyPage(input))
+    private func assertWordsStay(in input: URL, where source: URL? = nil, count: Int, rebuilt: Bool,
+                                 _ name: String = "") async throws {
+        let before = try words(onlyPage(source ?? input))
         XCTAssertEqual(before.count, count, "\(name): the made-up page must hold its words")
         var current = input, passes = 0
         for preset in [CompressPreset.maximumQuality, .balanced, .smallestSize] {
@@ -152,13 +167,7 @@ final class PageBoxTests: XCTestCase {
             if rebuilt {
                 XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)), name)
             }
-            let after = try words(onlyPage(output))
-            XCTAssertEqual(after.map(\.text), before.map(\.text), "\(name), pass \(passes)")
-            for (old, new) in zip(before, after) {
-                let off = max(abs(old.box.minX - new.box.minX), abs(old.box.maxX - new.box.maxX),
-                              abs(old.box.minY - new.box.minY), abs(old.box.maxY - new.box.maxY))
-                XCTAssertLessThan(off, 0.75, "\(name), pass \(passes): \(old.text) \(old.box) is now \(new.box)")
-            }
+            assertSamePlaces(before, try words(onlyPage(output)), "\(name), pass \(passes)")
         }
         XCTAssertGreaterThanOrEqual(passes, rebuilt ? 2 : 1, name)
     }
@@ -174,9 +183,11 @@ final class PageBoxTests: XCTestCase {
         return output
     }
 
+    /// - Parameter angle: the way the text reads, counter-clockwise from the page's bottom edge.
     private static func invisible(_ text: String, size: Double, stretch: Double = 100, at x: Double, _ y: Double,
-                                  turned: Bool = false) -> String {
-        "BT 3 Tr /F0 \(size) Tf \(stretch) Tz \(turned ? "0 1 -1 0" : "1 0 0 1") \(x) \(y) Tm (\(text)) Tj ET\n"
+                                  angle: Int = 0) -> String {
+        let matrix = [0: "1 0 0 1", 90: "0 1 -1 0", 180: "-1 0 0 -1", 270: "0 -1 1 0"][angle] ?? ""
+        return "BT 3 Tr /F0 \(size) Tf \(stretch) Tz \(matrix) \(x) \(y) Tm (\(text)) Tj ET\n"
     }
 
     func testRecognisedWordsStayPutHoweverOftenAScanIsCompressed() async throws {
@@ -185,7 +196,7 @@ final class PageBoxTests: XCTestCase {
 
     func testRecognisedWordsStayPutOnATurnedPage() async throws {
         for rotation in [90, 180, 270] {
-            try await assertWordsStay(in: recognising(scan(rotation: rotation)), count: 9, rebuilt: false,
+            try await assertWordsStay(in: recognising(scan(rotation: rotation)), count: 9, rebuilt: true,
                                       "rotation \(rotation)")
         }
     }
@@ -206,20 +217,111 @@ final class PageBoxTests: XCTestCase {
         }
     }
 
-    func testSidewaysWordsOnAnUprightPageStayPut() async throws {
-        let overlay = Self.invisible("RIVER STONE", size: 20, at: 300, 300, turned: true)
-        try await assertWordsStay(in: scan(overlay: overlay), count: 2, rebuilt: false)
+    func testLinesReadingOtherWaysStayPut() async throws {
+        let overlay = Self.invisible("plain line", size: 12, at: 90, 650)
+            + Self.invisible("RIVER STONE", size: 14, at: 300, 300, angle: 90)
+            + Self.invisible("margin note", size: 10, stretch: 80, at: 560, 500, angle: 270)
+            + Self.invisible("over turned", size: 12, at: 400, 200, angle: 180)
+            + Self.invisible("7", size: 12, at: 330, 20)
+        for rotation in [0, 90] {
+            try await assertWordsStay(in: scan(rotation: rotation, overlay: overlay), count: 9, rebuilt: true,
+                                      "rotation \(rotation)")
+        }
     }
 
-    func testWordsUnderTheCropAreKeptAsTheirPixelsAre() async throws {
-        let overlay = Self.invisible("hidden words", size: 12, at: 90, 700)
-            + Self.invisible("shown words", size: 12, at: 150, 400)
-        let input = try scan(overlay: overlay, extra: cropBox(CGRect(x: 60, y: 190, width: 400, height: 400)))
-        let (_, output) = try await compress(input, .balanced, ghostscript: false)
-        XCTAssertEqual(try words(onlyPage(output)).map(\.text), ["shown", "words"])
-        var data = try Data(contentsOf: output)
-        data.replaceSubrange(try XCTUnwrap(data.range(of: Data("/CropBox".utf8))), with: Data("/NoCrops".utf8))
-        try data.write(to: output)
-        XCTAssertEqual(try words(onlyPage(output)).map(\.text), ["hidden", "words", "shown", "words"])
+    func testATextLayerWrittenTwiceIsKeptOnceInItsPlace() async throws {
+        let layer = Self.invisible("RIVER STONE BRIDGE", size: 14, at: 90, 650)
+            + Self.invisible("second line of it", size: 12, at: 90, 600)
+        try await assertWordsStay(in: scan(overlay: layer + layer), where: scan(overlay: layer), count: 7,
+                                  rebuilt: true)
+    }
+
+    // MARK: - Invisible words on a cropped page
+
+    /// The words of the page with its crop taken off. The other name has as many letters, so nothing
+    /// in the file moves.
+    private func allWords(_ url: URL) throws -> [(text: String, box: CGRect)] {
+        var data = try Data(contentsOf: url)
+        while let entry = data.range(of: Data("/CropBox".utf8)) {
+            data.replaceSubrange(entry, with: Data("/NoCrops".utf8))
+        }
+        let copy = url.deletingLastPathComponent().appendingPathComponent("whole-\(UUID().uuidString).pdf")
+        try data.write(to: copy)
+        return try words(onlyPage(copy))
+    }
+
+    func testWordsStayPutWhereverThePageStarts() async throws {
+        for rotation in ShiftedPages.rotations {
+            for origin in [CGPoint(x: 300, y: 200), CGPoint(x: -30, y: -40)] {
+                for cropped in [false, true] {
+                    let crop = cropped ? cropBox(Self.inside, origin: origin) : ""
+                    let input = try recognising(scan(origin: origin, rotation: rotation, extra: crop))
+                    let (_, output) = try await compress(input, .smallestSize, ghostscript: false)
+                    let name = "rotation \(rotation), origin \(origin), cropped \(cropped)"
+                    XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)), name)
+                    let before = try allWords(input)
+                    XCTAssertEqual(before.count, 9, name)
+                    assertSamePlaces(before, try allWords(output), name)
+                }
+            }
+        }
+    }
+
+    /// An empty font, as text recognition tools embed it: every character is one blank glyph, and
+    /// only the Unicode map tells what it stands for.
+    private static let blankFont = "AAEAAAAKAIAAAwAgT1MvMlPiUt8AAACsAAAAYGNtYXAADAAzAAABDAAAACxnbHlmAAAAAAAAATgAAAAEaGVhZIbli9IAAAE8AAAA"
+        + "NmhoZWEFFgEvAAABdAAAACRobXR4A+gAAAAAAZgAAAAIbG9jYQAAAAAAAAGgAAAABm1heHAAAwAAAAABqAAAACBuYW1lAeISfAAA"
+        + "AcgAAABIcG9zdAADAAEAAAIQAAAAIAADAfQBkAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        + "AAAAAABOT05FAEAAAP//AyD/OAAAAyAAyAAAAAAAAAAAAAAAAAAAACAAAAAAAAEAAwABAAAADAAEACAAAAAEAAQAAQAAAAD//wAA"
+        + "AAD//wABAAEAAAAAAAAAAAABAAAAAQAAJdtHzV8PPPUAAwPoAAAAAAAAAAAAAAAAAAAAAAAAAAAB9AMgAAAACAACAAAAAAAAAAEA"
+        + "AAMg/zgAAAH0AAAAAAH0AAEAAAAAAAAAAAAAAAAAAAACAfQAAAH0AAAAAAAAAAAAAAABAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        + "AAAAAAAAAAAABAA2AAMAAQQJAAEAEgAAAAMAAQQJAAIAEgAAAAMAAQQJAAQAEgAAAAMAAQQJAAYAEgAAAEcAbAB5AHAAaABMAGUA"
+        + "cwBzAAMAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAA="
+
+    private static func blankFontObjects(embedded: Bool) throws -> [(num: Int, body: Data)] {
+        let map = """
+        /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Adobe-Identity-UCS def
+        /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange
+        1 beginbfrange <0000> <FFFF> <0000> endbfrange endcmap end end
+        """
+        let glyphs = Data((0..<65536).flatMap { _ in [UInt8(0), 1] })
+        let file = try XCTUnwrap(Data(base64Encoded: blankFont))
+        return [
+            Fixtures.rawObject(6, "<< /Type /Font /Subtype /Type0 /BaseFont /GlyphLess /Encoding /Identity-H "
+                + "/DescendantFonts [ 7 0 R ] /ToUnicode 8 0 R >>"),
+            Fixtures.rawObject(7, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /GlyphLess /DW 500 "
+                + "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> "
+                + "/FontDescriptor 9 0 R /CIDToGIDMap 10 0 R >>"),
+            Fixtures.rawStream(8, body: Data(map.utf8)),
+            Fixtures.rawObject(9, "<< /Type /FontDescriptor /FontName /GlyphLess /Flags 5 /FontBBox [ 0 0 500 1000 ] "
+                + "/ItalicAngle 0 /Ascent 1000 /Descent -1 /CapHeight 1000 /StemV 80 "
+                + (embedded ? "/FontFile2 11 0 R " : "") + ">>"),
+            Fixtures.rawStream(10, body: glyphs),
+            Fixtures.rawStream(11, body: file, extraKeys: "/Length1 \(file.count)"),
+        ]
+    }
+
+    func testWordsInABlankFontStayPut() async throws {
+        func blank(_ words: String, width: Double, at x: Double, _ y: Double) -> String {
+            let codes = (words + " ").utf16.map { String(format: "%04X", $0) }.joined()
+            let stretch = width / (Double(words.count) * 5) * 100
+            return "BT 3 Tr 1 0 0 1 \(x) \(y) Tm /F0 10 Tf \(stretch) Tz [ <\(codes)> ] TJ ET\n"
+        }
+        let overlay = blank("hidden", width: 40, at: 90, 700) + blank("RIVER", width: 38, at: 150, 400)
+            + blank("little", width: 22, at: 194, 400) + blank("stone", width: 27, at: 150, 380)
+        for embedded in [true, false] {
+            for cropped in [false, true] {
+                let name = "embedded \(embedded), cropped \(cropped)"
+                let crop = cropped ? cropBox(CGRect(x: 60, y: 190, width: 400, height: 400)) : ""
+                let input = try scan(overlay: overlay, fontObjects: Self.blankFontObjects(embedded: embedded),
+                                     extra: crop)
+                let before = try words(onlyPage(input))
+                XCTAssertEqual(before.count, cropped ? 3 : 4, "\(name): the made-up page must hold its words")
+                let (_, output) = try await compress(input, .balanced, ghostscript: false)
+                XCTAssertNotNil(try Data(contentsOf: output).range(of: Data("CCITTFaxDecode".utf8)), name)
+                assertSamePlaces(before, try words(onlyPage(output)), name)
+                XCTAssertTrue(try allWords(output).allSatisfy { ["hidden", "RIVER", "little", "stone"].contains($0.text) }, name)
+            }
+        }
     }
 }

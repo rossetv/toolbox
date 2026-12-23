@@ -585,14 +585,19 @@ struct CompressEngine {
     private static func displayedCrop(of page: PDFPage, mediaBox: CGRect) -> CGRect? {
         guard let crop = page.pageRef?.getBoxRect(.cropBox), crop != mediaBox,
               [crop.minX, crop.minY, crop.maxX, crop.maxY].allSatisfy(\.isFinite) else { return nil }
-        // Turning a point of the source page upright is the inverse of `userPoint`, which is
-        // `userPoint` with the opposite rotation on the page as displayed.
-        let upright = CGRect(origin: .zero, size: PDFWriter.displayedSize(mediaBox: mediaBox, rotation: page.rotation))
+        return turned(crop, on: mediaBox, by: page.rotation)
+    }
+
+    /// Where `box` lies once the page is turned clockwise by `rotation` and starts at 0,0.
+    static func turned(_ box: CGRect, on mediaBox: CGRect, by rotation: Int) -> CGRect {
+        // Turning a point is the inverse of `userPoint`, which is `userPoint` with the opposite
+        // rotation on the page as displayed.
+        let upright = CGRect(origin: .zero, size: PDFWriter.displayedSize(mediaBox: mediaBox, rotation: rotation))
         func turned(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
             PDFWriter.userPoint(displayed: CGPoint(x: x - mediaBox.minX, y: y - mediaBox.minY),
-                                mediaBox: upright, rotation: -page.rotation)
+                                mediaBox: upright, rotation: -rotation)
         }
-        let a = turned(crop.minX, crop.minY), b = turned(crop.maxX, crop.maxY)
+        let a = turned(box.minX, box.minY), b = turned(box.maxX, box.maxY)
         return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
     }
 
@@ -621,7 +626,7 @@ struct CompressEngine {
 
             // Preserve an OCR text layer if the page carries one. Text that cannot be faithfully
             // re-embedded declines the whole document to gs, which keeps it.
-            guard let ocrText = ScanTextLayer.runs(on: page) else { return nil }
+            guard let ocrText = ScanTextLayer.text(on: page) else { return nil }
             if !ocrText.isEmpty { textPageIndices.append(index) }
 
             // Render at the preset's bilevel DPI, bounded so a hostile /MediaBox cannot blow memory.
@@ -664,7 +669,7 @@ struct CompressEngine {
         if !textPageIndices.isEmpty {
             guard let rebuilt = PDFDocument(url: staged) else { return nil }
             for index in textPageIndices {
-                guard let page = rebuilt.page(at: index), ScanTextLayer.runs(on: page)?.isEmpty == false
+                guard let page = rebuilt.page(at: index), ScanTextLayer.text(on: page)?.isEmpty == false
                 else { return nil }
             }
         }

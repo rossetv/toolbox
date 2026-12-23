@@ -26,15 +26,12 @@ enum BilevelPDFComposer {
         let size: CGSize
         /// The page's `/CropBox`, in the composed page's own space. Nil when the source has none.
         let crop: CGRect?
-        /// An invisible OCR text layer to re-embed on this page, its boxes **normalised to the
-        /// composed page's own displayed space** (bottom-left origin, 0…1). Empty for a scan with
-        /// no text. Because the composed page has origin (0,0), no `/Rotate`, and MediaBox equal to
-        /// `size`, the identity geometry `PageGeometry(mediaBox: [0 0 size], rotation: 0)` maps
-        /// these straight through `PDFWriter.contentStream` — the same emitter the OCR tool uses,
-        /// so a scan that was OCR'd keeps its searchable layer through a Rung-2 rebuild.
-        let text: [PositionedText]
+        /// An invisible OCR text layer to re-embed on this page. Empty for a scan with no text.
+        /// `PDFWriter.contentStream` — the same emitter the OCR tool uses — sets text that reads
+        /// upright on a turned page, so each part is written with its own rotation as the page's.
+        let text: [TurnedText]
 
-        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, text: [PositionedText] = []) {
+        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, text: [TurnedText] = []) {
             self.image = image
             self.size = size
             self.crop = crop
@@ -112,13 +109,12 @@ enum BilevelPDFComposer {
             """)
 
             // Paint the image across the whole page, then the invisible OCR layer (render mode 3)
-            // on top via the shared emitter. The page has origin (0,0), no `/Rotate` and MediaBox
-            // = displayed size, so an identity geometry maps the normalised boxes straight through.
+            // on top via the shared emitter.
             var content = "q\n\(width) 0 0 \(height) 0 0 cm\n/Im0 Do\nQ\n"
-            if !page.text.isEmpty {
+            for part in page.text {
                 content += "\n" + PDFWriter.contentStream(
-                    for: page.text,
-                    geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: 0),
+                    for: part.runs,
+                    geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: part.rotation),
                     fontResource: fontResource)
             }
             // WinAnsi text carries bytes 0x80…0xFF that must be emitted **one byte each**, not
