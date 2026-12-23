@@ -61,10 +61,11 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.total(rows: [], candidate: .balanced).text, "—")
     }
 
-    /// The quality cards call the same total not known.
-    func testQualityPopoverGivesNoTotalWhenOnlyTheUnchangedSizesAreKnown() {
+    func testQualityPopoverGivesTheUnchangedSizesAndNamesTheRest() {
         let finished = QualityPopover.RowInput(overridePreset: nil, claims: [:], runsAt: [], currentBytes: 1_000_000)
-        XCTAssertEqual(QualityPopover.total(rows: [finished, row([:])], candidate: .balanced).text, "Not known")
+        let total = QualityPopover.total(rows: [finished, row([:])], candidate: .balanced)
+        XCTAssertEqual(total.text, "1 MB")
+        XCTAssertEqual(total.leftOut, "plus 1 not known")
     }
 
     func testQualityPopoverTotalsOnlyTheFilesStillToRun() async throws {
