@@ -769,7 +769,9 @@ struct QueueRow<Trailing: View>: View {
             if let open = speech.open {
                 Button(accessibilityLabel, action: open)
             } else {
+                // An element with no role gives no value.
                 Color.clear.accessibilityElement().accessibilityLabel(accessibilityLabel)
+                    .accessibilityAddTraits(.isStaticText)
             }
         }
         .accessibilityInputLabels([name])
