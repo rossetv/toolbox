@@ -3783,6 +3783,8 @@ final class QueueViewModel: ObservableObject {
         case bytes(Int)
         /// It would not beat the original, which leaves the file as it is.
         case notSmaller
+        /// Too close to the original to say whether the run would keep the file.
+        case unclear
     }
 
     /// The row's predicted size at `target`, or nil when no confident number can be given.
@@ -3830,12 +3832,13 @@ final class QueueViewModel: ObservableObject {
                 predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
             }
         }
-        // A prediction that does not beat the original is never shown as a confident number. Nor is
-        // growth to within an estimate's error of it, 15 per cent: the run may well keep the file.
+        // A prediction that does not beat the original is never shown as a confident number.
+        guard predicted < row.originalBytes else { return .notSmaller }
+        // Anything under the original ships, so growth to within an estimate's error of it,
+        // 15 per cent, may or may not happen.
         let isGrowth = predicted > row.shipped?.bytes ?? row.originalBytes
         let isNearlyOriginal = max(raw, predicted) >= original - original * 15 / 100
-        return predicted < row.originalBytes && !(isGrowth && isNearlyOriginal)
-            ? .bytes(predicted) : .notSmaller
+        return isGrowth && isNearlyOriginal ? .unclear : .bytes(predicted)
     }
 
     // MARK: heavy-version switch (R8–R11)

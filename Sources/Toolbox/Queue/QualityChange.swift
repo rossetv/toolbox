@@ -33,6 +33,8 @@ struct QualityChange: Equatable, Sendable {
         var isOriginalMissing = false
         /// Qualities predicted to make it no smaller than the original, which leaves it as it is.
         var notSmaller: Set<CompressPreset> = []
+        /// Qualities whose outcome cannot be told, however long it is priced.
+        var unclear: Set<CompressPreset> = []
         /// The predicted size at each quality that has one.
         var estimates: [CompressPreset: Int] = [:]
         /// More estimates are still coming.
@@ -163,7 +165,7 @@ struct QualityChange: Equatable, Sendable {
                 row.newSize = "≈" + QueueByteFormat.string(estimate)
                 row.hasNewFigure = true
             } else {
-                row.newSize = file.isPricing ? "Estimating…" : "Not known"
+                row.newSize = file.isPricing && !file.unclear.contains(picked) ? "Estimating…" : "Not known"
             }
         }
         return row
@@ -203,7 +205,7 @@ struct QualityChange: Equatable, Sendable {
                         bytes += file.currentBytes
                     } else if let estimate = file.estimates[quality] {
                         bytes += estimate
-                    } else if file.isPricing {
+                    } else if file.isPricing && !file.unclear.contains(quality) {
                         pending += 1
                     } else {
                         unknown += 1

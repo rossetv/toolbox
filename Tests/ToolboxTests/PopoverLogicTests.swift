@@ -49,6 +49,18 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 340)
     }
 
+    func testQualityPopoverNamesAFileWhoseOutcomeCannotBeTold() {
+        let known = QualityPopover.RowInput(overridePreset: nil, estimates: [
+            .maximumQuality: SizeEstimate(predictedBytes: 200_000, isFallback: false),
+        ])
+        let unclear = QualityPopover.RowInput(overridePreset: nil, estimates: [:], isEstimating: true,
+                                              currentBytes: 50_000, unclear: [.maximumQuality])
+
+        XCTAssertEqual(QualityPopover.totalText(rows: [known, unclear], candidate: .maximumQuality),
+                       "\(QueueByteFormat.string(200_000)) + 1 not known")
+        XCTAssertEqual(QualityPopover.totalText(rows: [unclear], candidate: .maximumQuality), "Not known")
+    }
+
     /// An overridden row never moves off its own preset, whichever candidate the popover is
     /// asking about — the override always wins (spec §6.1).
     func testQualityPopoverBatchTotalRespectsRowOverrides() {

@@ -1311,10 +1311,9 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.forecast(for: job, at: .maximumQuality), .notSmaller)
     }
 
-    /// An estimate a little under the original may as well be over it, where the run keeps the
-    /// file it has.
-    func testGrowthToNearlyTheOriginalsSizeIsNotPromised() async throws {
-        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: NearlyAsLargeAtHighQuality())
+    /// A 1,200 byte version of a file whose High estimate is `percent` of the original's size.
+    private func forecastAtHighQuality(percent: Int) async throws -> (QueueViewModel.SizeForecast?, Int) {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: ShareAtHighQuality(percent: percent))
         let model = env.model
         env.stub.script = { _, _ in
             .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
@@ -1324,8 +1323,22 @@ final class QueueViewModelTests: XCTestCase {
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
         try await env.waitForEveryEstimate()
+        // Scaled by what the delivered file did against its own estimate, half the original.
+        let size = TestSupport.fileSize(env.input)
+        return (model.forecast(for: model.jobs[0], at: .maximumQuality),
+                Int(Double(1_200) / Double(size / 2) * Double(size * percent / 100)))
+    }
 
-        XCTAssertEqual(model.forecast(for: model.jobs[0], at: .maximumQuality), .notSmaller)
+    /// Anything under the original ships, so a run may well change the file, or may keep it.
+    func testGrowthToNearlyTheOriginalsSizeIsClaimedNeitherWay() async throws {
+        let (forecast, _) = try await forecastAtHighQuality(percent: 95)
+        XCTAssertEqual(forecast, .unclear)
+    }
+
+    func testGrowthWellShortOfTheOriginalsSizeKeepsItsFigure() async throws {
+        let (forecast, expected) = try await forecastAtHighQuality(percent: 70)
+        guard case .bytes(let bytes)? = forecast else { return XCTFail("\(String(describing: forecast))") }
+        XCTAssertEqual(Double(bytes), Double(expected), accuracy: 2)
     }
 
     /// The shipped quality's own figure is what turns an estimate into a prediction.
@@ -2535,12 +2548,14 @@ private struct NoGainAtHighQuality: Compressing {
     }
 }
 
-private struct NearlyAsLargeAtHighQuality: Compressing {
+private struct ShareAtHighQuality: Compressing {
+    let percent: Int
+
     func compress(_ input: URL, preset: CompressPreset, to output: URL,
                   alternateOutput: URL?, rebuildScan: Bool?,
                   mrcReport: ((MRCDocumentReport) -> Void)?,
                   progress: @escaping (Double) -> Void) async throws -> RowOutcome {
-        .compressed(before: 1000, after: preset == .maximumQuality ? 950 : 500)
+        .compressed(before: 1000, after: preset == .maximumQuality ? percent * 10 : 500)
     }
 }
 

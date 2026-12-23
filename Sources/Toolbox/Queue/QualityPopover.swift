@@ -61,6 +61,7 @@ struct QualityPopover: View {
             let analysis = model.analysis(for: job)
             let current = finished.map { $0.shipped?.bytes ?? $0.originalBytes }
             var estimates = analysis?.estimates
+            var unclear: Set<CompressPreset> = []
             // A finished file is priced as the change screen prices it.
             if let current {
                 estimates = estimates.map { raw in
@@ -70,6 +71,9 @@ struct QualityPopover: View {
                             return (quality, SizeEstimate(predictedBytes: bytes, isFallback: estimate.isFallback))
                         case .notSmaller:
                             return (quality, SizeEstimate(predictedBytes: current, isFallback: estimate.isFallback))
+                        case .unclear:
+                            unclear.insert(quality)
+                            return nil
                         case nil: return nil
                         }
                     })
@@ -81,7 +85,8 @@ struct QualityPopover: View {
                             isEstimating: analysis?.isFinal != true,
                             // A finished file without its original cannot be made again.
                             runsAt: current != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
-                            currentBytes: current)
+                            currentBytes: current,
+                            unclear: unclear)
         }
     }
 
@@ -100,6 +105,8 @@ struct QualityPopover: View {
         var runsAt = Set(CompressPreset.allCases)
         /// The size of a finished file, which it keeps at a quality that would not run it again.
         var currentBytes: Int? = nil
+        /// Qualities whose outcome cannot be told.
+        var unclear: Set<CompressPreset> = []
     }
 
     /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
@@ -113,6 +120,8 @@ struct QualityPopover: View {
                 total += row.currentBytes ?? 0
                 continue
             }
+            // Left out: `totalText` says how many.
+            if row.unclear.contains(row.overridePreset ?? candidate) { continue }
             guard let estimate = row.estimates?[row.overridePreset ?? candidate] else { return nil }
             total += estimate.predictedBytes
         }
@@ -123,10 +132,15 @@ struct QualityPopover: View {
     /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, a
     /// size cannot be read, or a file is priced at another quality and not yet at this one.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
-        let rows = rows.filter { $0.runsAt.contains(candidate) || $0.currentBytes != nil }
+        var rows = rows.filter { $0.runsAt.contains(candidate) || $0.currentBytes != nil }
         guard !rows.isEmpty else { return "—" }
+        let count = rows.count
+        rows.removeAll { $0.runsAt.contains(candidate) && $0.unclear.contains($0.overridePreset ?? candidate) }
+        let unclear = count - rows.count
+        guard !rows.isEmpty else { return "Not known" }
         if let predicted = batchTotal(rows: rows, candidate: candidate) {
-            return QueueByteFormat.string(predicted)
+            let total = QueueByteFormat.string(predicted)
+            return unclear == 0 ? total : "\(total) + \(unclear) not known"
         }
         let running = rows.filter { $0.runsAt.contains(candidate) }
         if running.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
@@ -140,7 +154,8 @@ struct QualityPopover: View {
         }
         let sizes = rows.compactMap { $0.runsAt.contains(candidate) ? $0.inputBytes : $0.currentBytes }
         guard sizes.count == rows.count else { return "—" }
-        return "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
+        let total = "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
+        return unclear == 0 ? total : "\(total) + \(unclear) not known"
     }
 
     /// Copy verbatim from the handoff (screen 04).

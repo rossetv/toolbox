@@ -175,6 +175,20 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertTrue(change.footer.detail.hasSuffix("1 may stay as it is."), change.footer.detail)
     }
 
+    func testAFileWhoseOutcomeCannotBeToldIsLeftOutOfBothSidesAndNamed() {
+        var unclear = file("unclear", 1_000)
+        unclear.unclear = [.maximumQuality]
+        // The other qualities being priced still would not settle this one.
+        unclear.isPricing = true
+
+        let change = change([file("grows", high: 6_000), unclear], .maximumQuality)
+
+        XCTAssertEqual(change.rows[1].newSize, "Not known")
+        XCTAssertEqual(card(change, .maximumQuality).total, "≈6 MB")
+        XCTAssertEqual(card(change, .maximumQuality).difference, "plus 1 file of unknown size")
+        XCTAssertEqual(change.footer.title, "4 MB → about 6 MB, plus 1 file of unknown size")
+    }
+
     func testAFilesOwnSettingThatTheChangeReplacesIsSaidOnItsRow() {
         var unapplied = file("unapplied")
         unapplied.ownQuality = .maximumQuality

@@ -39,6 +39,8 @@ final class ForecastAccuracyTests: XCTestCase {
             switch try XCTUnwrap(forecast) {
             case .bytes(let bytes):
                 XCTAssertEqual(Double(bytes), Double(now), accuracy: Double(now) * 0.15)
+            case .unclear:
+                break
             case .notSmaller:
                 XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .smallestSize, "it stayed")
             }
