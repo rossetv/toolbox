@@ -541,6 +541,27 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(env.stub.callCount, calls + 2)
     }
 
+    func testARowARunLeftLockedLooksAsItDidBeforeTheRun() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let healthy = try await env.addRow()
+        let locked = try await env.addRow(Fixtures.encryptedPDF())
+        try await waitUntil(timeout: 5) { model.inspections[locked]?.problem == .locked }
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        guard case .failed = try job(model, locked).state else { return XCTFail("expected the run to leave it") }
+        let row = QueueRowsView.describe(job: try job(model, locked), model: model, state: .problems)
+        XCTAssertEqual(row.emphasis, QueueRow<AnyView>.Emphasis.none)
+        guard case .locked = row.trailing else { return XCTFail("\(row.trailing)") }
+
+        model.remove(try job(model, healthy))
+
+        XCTAssertTrue(model.settled.waitsForPassword)
+        XCTAssertEqual(model.settled.mark, .same)
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {

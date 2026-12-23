@@ -1904,10 +1904,11 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: what a row offers
 
-    /// A locked file nothing has tried yet: it waits for its password and has not failed.
+    /// A locked file, one a run left locked included: it waits for its password and has not failed.
     func isWaitingForPassword(_ job: ToolJob) -> Bool {
         switch job.state {
         case .queued, .analysing: return inspections[job.id]?.problem == .locked
+        case .failed(let message): return RowProblem.fromRunTimeFailure(message) == .locked
         default: return false
         }
     }

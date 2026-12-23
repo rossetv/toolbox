@@ -226,7 +226,7 @@ struct SettledList: Equatable {
         var line: [Detail]
 
         if made.isEmpty, missed > 0 || !fruitless.isEmpty {
-            mark = rows.blocked.isEmpty ? .note : .blocked
+            mark = rows.blocked.allSatisfy(\.awaitsPassword) ? .note : .blocked
             // A file with a note was worked on, and may hold text already: "couldn't be done"
             // would not be true of it.
             headline = !fruitless.isEmpty ? (look?.text ?? "Nothing new was made")

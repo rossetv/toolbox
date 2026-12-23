@@ -138,6 +138,7 @@ extension QueueViewModel {
         case .failed(let message):
             file.originalBytes = QueueByteFormat.size(of: job)
             file.problem = RowProblem.fromRunTimeFailure(message)
+            file.awaitsPassword = file.problem == .locked
             file.lost = switchFailures[job.id] != nil
         }
         return file

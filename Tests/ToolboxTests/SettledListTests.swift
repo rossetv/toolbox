@@ -292,7 +292,8 @@ final class SettledListTests: XCTestCase {
 
     func testOnlyAFileThatCouldNotBeDoneGetsTheRedMark() {
         XCTAssertEqual(SettledList(files: [row("a", .same), row("b", .skipped)]).mark, .note)
-        XCTAssertEqual(SettledList(files: [row("a", .same), blocked("b", .locked)]).mark, .blocked)
+        XCTAssertEqual(SettledList(files: [row("a", .same), blocked("b", .missing)]).mark, .blocked)
+        XCTAssertEqual(SettledList(files: [row("a", .same), waiting("b")]).mark, .note)
     }
 
     func testAFileThatGotNoNewFileAndANoteIsNotCalledNothingToDo() {
