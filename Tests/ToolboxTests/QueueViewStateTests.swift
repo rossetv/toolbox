@@ -1518,6 +1518,8 @@ final class QueueViewStateTests: XCTestCase {
         let model = try lockedModel()
         model.ocrOn = true
         let scan = try await add(Fixtures.imagePDF(), to: model)
+        // Sharp text is offered only once the estimator has named the file a scan, after `add` returns.
+        try await waitUntil(timeout: 30) { model.inspections[scan.id]?.contentType == .scanColour }
         let before = try await popover(in: model, for: scan.id)
         XCTAssertEqual(before.switches, 2, "precondition: sharp text and OCR")
 
@@ -1566,7 +1568,12 @@ final class QueueViewStateTests: XCTestCase {
             (view is NSSwitch ? 1 : 0) + view.subviews.reduce(0) { $0 + count($1) }
         }
         // SwiftUI's own text and buttons have no view to look for, so what is drawn is read.
-        let shot = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        // Two pixels a point whatever the screen: at one, Vision drops letters.
+        let shot = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width) * 2, pixelsHigh: Int(host.bounds.height) * 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        shot.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: shot)
         let request = VNRecognizeTextRequest()
         try VNImageRequestHandler(cgImage: XCTUnwrap(shot.cgImage)).perform([request])
@@ -1644,7 +1651,7 @@ final class QueueViewStateTests: XCTestCase {
     }
 
     func testReturnSendsTheTypedPasswordAndEmptiesTheField() async throws {
-        let field = try PasswordFieldHost()
+        let field = try await PasswordFieldHost()
 
         field.type("madeup-pass-1")
         field.press("\r", keyCode: 36)
@@ -1654,7 +1661,7 @@ final class QueueViewStateTests: XCTestCase {
     }
 
     func testTypingInTheFieldIsHeard() async throws {
-        let field = try PasswordFieldHost()
+        let field = try await PasswordFieldHost()
 
         field.type("m")
 
@@ -1662,7 +1669,7 @@ final class QueueViewStateTests: XCTestCase {
     }
 
     func testEscapeEmptiesTheFieldAndSendsNothing() async throws {
-        let field = try PasswordFieldHost()
+        let field = try await PasswordFieldHost()
 
         field.type("madeup-pass-1")
         field.press("\u{1B}", keyCode: 53)
@@ -1823,6 +1830,7 @@ private extension NSBitmapImageRep {
 /// A password field in a window nobody sees, typed into as the keyboard does it.
 @MainActor
 private final class PasswordFieldHost {
+    private var isFocused = false
     private(set) var sent: [String] = []
     private(set) var escapes = 0
     private(set) var typings = 0
@@ -1832,6 +1840,7 @@ private final class PasswordFieldHost {
     private struct Content: View {
         @FocusState private var focus: ToolJob.ID?
         let id = UUID()
+        let focused: () -> Void
         let send: (String) -> Void
         let escape: () -> Void
         let typing: () -> Void
@@ -1840,14 +1849,16 @@ private final class PasswordFieldHost {
             PasswordEntry(fileName: "Lease.pdf", id: id, isChecking: false, refusal: nil, focus: $focus,
                           onSubmit: send, onEscape: escape, onType: typing)
                 .onAppear { focus = id }
+                .onChange(of: focus) { _, focus in if focus == id { focused() } }
         }
     }
 
-    init() throws {
+    init() async throws {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80), styleMask: [.titled],
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: Content(send: { [weak self] in self?.sent.append($0) },
+        let host = NSHostingView(rootView: Content(focused: { [weak self] in self?.isFocused = true },
+                                                   send: { [weak self] in self?.sent.append($0) },
                                                    escape: { [weak self] in self?.escapes += 1 },
                                                    typing: { [weak self] in self?.typings += 1 }))
         host.frame = window.contentLayoutRect
@@ -1856,9 +1867,9 @@ private final class PasswordFieldHost {
         // Behind everything and unseen: SwiftUI gives the keyboard only in a window that is in.
         window.orderBack(nil)
         window.makeKey()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        // The field takes typing before SwiftUI knows it has the focus, and Escape is lost until it does.
+        try await waitUntil(timeout: 5) { self.isFocused }
         field = try XCTUnwrap(Self.textField(in: host))
-        if editor == nil { XCTAssertTrue(window.makeFirstResponder(field)) }
     }
 
     var text: String { field.stringValue }
