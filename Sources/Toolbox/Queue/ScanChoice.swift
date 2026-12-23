@@ -44,8 +44,8 @@ enum ScanPreference: String, CaseIterable {
 struct ScanNotice: Equatable {
     /// The kind now kept without asking.
     let kept: EngineVariant
-    /// The other scans that were waiting, which this answers too.
-    let alsoWaiting: Int
+    /// The other scans that were waiting, which this has answered too.
+    var alsoWaiting: Int
 }
 
 /// One version of a finished file, and what choosing it would take, known before it is chosen.

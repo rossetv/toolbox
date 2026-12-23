@@ -35,6 +35,7 @@ final class QueueViewModel: ObservableObject {
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
             restingRows = []
+            forgetReplacedSettingsForAnotherQuality()
             forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
@@ -86,8 +87,8 @@ final class QueueViewModel: ObservableObject {
     /// Finished rows a change of quality left out or failed on. Start leaves them alone too, until
     /// the batch's quality changes or the row is given one of its own.
     private var restingRows: Set<ToolJob.ID> = []
-    /// Files with a quality of their own that a change of quality stands in for. The setting is
-    /// cleared only once the file has been made, so a stop or a failure leaves it.
+    /// Files with a quality of their own that a change of quality stands in for, until the batch's
+    /// quality changes. The setting is cleared only once the file has been made.
     private var replacedSettings: [ToolJob.ID: CompressPreset] = [:]
     /// The last change of quality, until an ordinary run begins.
     @Published private(set) var qualityRun: QualityRun?
@@ -723,9 +724,8 @@ final class QueueViewModel: ObservableObject {
     ///
     /// `announcing` has the footer say so, for a choice made where nothing else shows it.
     func setScanPreference(_ preference: ScanPreference, announcing: Bool = false) async {
-        let others = isUpdating() ? 0 : waitingScans.count
         scanPreference = preference
-        scanNotice = announcing ? preference.variant.map { ScanNotice(kept: $0, alsoWaiting: others) } : nil
+        scanNotice = announcing ? preference.variant.map { ScanNotice(kept: $0, alsoWaiting: 0) } : nil
         guard let kept = preference.variant, !isUpdating() else { return }
         defer { lookForWaitingScans() }
         // A file being read or made again can take minutes, which the others need not wait for.
@@ -735,7 +735,10 @@ final class QueueViewModel: ObservableObject {
             // Chosen again while an earlier file waited its turn.
             guard scanPreference == preference else { return }
             if isScanUnanswered(id) {
-                await settle(id, keeping: kept)
+                // Nothing is said again once something newer has dropped the note.
+                if await settle(id, keeping: kept), scanPreference == preference {
+                    scanNotice?.alsoWaiting += 1
+                }
             } else {
                 // Another version is in use by now, which no preference takes away.
                 pendingConsents.removeAll { $0 == id }
@@ -745,18 +748,19 @@ final class QueueViewModel: ObservableObject {
 
     /// Answers a waiting question by the saved preference. The question stays until that is done, so
     /// that a version chosen by hand meanwhile can answer it first.
-    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async {
+    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async -> Bool {
         await waitToSwitch(id)
         guard pendingConsents.contains(id), scanPreference.variant == kept, isFinishedFileThere(id),
               let pair = versionStore.versions(for: id)?.scanPair,
               pair.shipped.variant == kept || FileManager.default.fileExists(
                 atPath: (kept == .mrc ? pair.sharp : pair.paper).url.path) else {
             endSwitch(id)
-            return
+            return false
         }
         settlingByPreference.insert(id)
-        _ = await keep(kept, for: id)
+        let isKept = await keep(kept, for: id)
         settlingByPreference.remove(id)
+        return isKept
     }
 
     /// Puts back a question whose answer did not take effect, while there is still a choice.
@@ -1287,9 +1291,15 @@ final class QueueViewModel: ObservableObject {
     /// displayed estimate and the provenance recorded against the delivered version — so an
     /// overridden row can never be measured against a preset it was not compressed at.
     func effectivePreset(for id: ToolJob.ID, batch: CompressPreset? = nil) -> CompressPreset {
-        // Only while the batch is still at the quality the change was for.
-        if let target = replacedSettings[id], target == (batch ?? activeSettings.preset) { return target }
-        return overrides[id]?.preset ?? batch ?? activeSettings.preset
+        replacedSettings[id] ?? overrides[id]?.preset ?? batch ?? activeSettings.preset
+    }
+
+    /// A change still going keeps them all, to clear each as its file is made.
+    private func forgetReplacedSettingsForAnotherQuality() {
+        let kept = replacedSettings.filter { $0.value == preset }
+        guard !isRunning, !isPuttingKeptVersionsBack, kept.count < replacedSettings.count else { return }
+        replacedSettings = kept
+        forgetStopsForAnotherQuality()
     }
 
     private func clearReplacedSetting(_ id: ToolJob.ID, madeAt quality: CompressPreset) {
@@ -1370,8 +1380,6 @@ final class QueueViewModel: ObservableObject {
         // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
         let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
         if isWantedAgain { failedChanges[id] = nil }
-        // A quality chosen now is the file's own again.
-        if override?.preset != overrides[id]?.preset { replacedSettings[id] = nil }
         guard overrides[id] != normalised else {
             if isWantedAgain { publishJobs() }
             return
@@ -1384,14 +1392,13 @@ final class QueueViewModel: ObservableObject {
         // §6.7), so a flip must re-price the row — the sibling of the reservation invalidation
         // above. Only a `rebuildScan` change: a preset change is priced from the same analysis
         // (every preset is predicted in one pass), and re-analysing on one would blank the whole
-        // list back into its "analysing" state on every click.
+        // list back into its "analysing" state on every click. Unlike the reservation, a row that
+        // has already shipped is re-priced too: `prediction` reads these same estimates, and a
+        // stale rebuild-path figure there is an over-promise.
         if rebuildChanged, !isRunning, let job = queue.jobs.first(where: { $0.id == id }) {
-            // A finished row's figures only predict its re-run, so the other path's must not stay,
-            // and new ones are for when they are asked for.
-            if isDone(job) {
-                analyses[id] = CompressEstimator.Analysis(contentType: analyses[id]?.contentType)
-            }
-            if !isDone(job) || isShowingPrices || estimationTasks[id] != nil { scheduleEstimate(for: job) }
+            // A finished row's figures only predict its re-run, so the other path's must not stay.
+            if case .done = job.state { analyses[id] = nil }
+            scheduleEstimate(for: job)
         } else {
             // A finished file's figures wait until they are asked for.
             priceTheChosenQuality(of: queue.jobs.filter { $0.id == id && !isDone($0) })
@@ -1650,6 +1657,7 @@ final class QueueViewModel: ObservableObject {
         // which would otherwise be handed to the engine as if it were a local path.
         let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
         guard !dropped.isEmpty else { return }
+        scanNotice = nil
         // A finished row still to be read, or not yet done with by this run, would give the same
         // file a second output.
         let waiting = Set(unreadJobs.map(\.id))
@@ -2070,6 +2078,7 @@ final class QueueViewModel: ObservableObject {
         // A row being redone or switched still shows as done in the queue, and removing it would
         // discard the files that work is using.
         guard !isRunning, !switchesInFlight.contains(job.id) else { return }
+        scanNotice = nil
         queue.remove(job.id)
     }
 
@@ -2322,6 +2331,7 @@ final class QueueViewModel: ObservableObject {
             runCompleted = []
             isStopping = false
             isRunning = false
+            forgetReplacedSettingsForAnotherQuality()
             resumeEstimates()
             // A row still waiting takes its names afresh under the live settings: a cancelled
             // compress-less rescue gave its `-compressed` name up, and settings moved mid-run
@@ -2347,8 +2357,8 @@ final class QueueViewModel: ObservableObject {
             publishJobs()
             return
         }
-        for id in changing where overrides[id]?.preset != nil { replacedSettings[id] = target }
         preset = target
+        for id in changing where overrides[id]?.preset != nil { replacedSettings[id] = target }
         restingRows = Set(files.map(\.id)).subtracting(changing)
         stoppedRedos = stoppedRedos.filter { !restingRows.contains($0.key) }
         qualityRun = QualityRun(target: target, files: files.filter { changing.contains($0.id) },
@@ -2438,6 +2448,7 @@ final class QueueViewModel: ObservableObject {
     private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
         guard !isChangeStopped, !isUpdating() else {
             for (id, target) in changes { stoppedRedos[id] = target }
+            forgetReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }
@@ -2447,6 +2458,7 @@ final class QueueViewModel: ObservableObject {
             return (job, change.target)
         }
         guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
+            forgetReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }
@@ -3058,6 +3070,21 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    /// Why compressing failed, in the words a file's first run would use.
+    private static func cause(of error: Error) -> String? {
+        switch error {
+        case let failure as CompressError:
+            switch failure {
+            case .ghostscriptFailed, .validationFailed:
+                return CompressLegFailure(cause: failure).errorDescription
+            case .encrypted, .corrupt, .sameInputOutput:
+                return failure.errorDescription
+            }
+        default:
+            return (error as? LocalizedError)?.errorDescription
+        }
+    }
+
     /// Give back the `-compressed` name and take `<name>-ocr.pdf` instead — the ledger's ONE mid-run
     /// mutation (spec §6.5), through the same main-actor allocator every other reservation uses, so
     /// the rescue's name cannot collide with a concurrent add's.
@@ -3453,19 +3480,24 @@ final class QueueViewModel: ObservableObject {
             // exactly as it was. A no-gain row has no shipped file at all (`ingestCompletedJobs`'s
             // `.noGain` arm records `shipped: nil`), so it must not be told it "kept" a version it
             // never received.
-            let why = Self.words(for: error)
+            let why = Self.words(for: error) ?? Self.cause(of: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
                 let title = shipped.preset.title
                 if isFinishedFileThere(plan.id) {
                     noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
                         ?? "Recompress failed — kept your \(title) version")
                 } else {
-                    noteKept(plan.id, why ?? "Recompress failed.")
+                    // With the saved file gone, "your file" can only be read as that one.
+                    noteKept(plan.id, why?.replacingOccurrences(of: "Your file is unchanged.",
+                                                                with: "Your original is unchanged.")
+                        ?? "Recompress failed.")
                 }
             } else if let why, error is LockedPDF.Failure || why == OriginalChangedError.message {
                 recompressErrors[plan.id] = why
             } else {
-                recompressErrors[plan.id] = why.map { "\($0) This file is unchanged." }
+                recompressErrors[plan.id] = why.map {
+                    $0.contains("unchanged") ? $0 : "\($0) This file is unchanged."
+                }
                     ?? "Recompress failed — this file is unchanged"
             }
         }
@@ -3736,13 +3768,9 @@ final class QueueViewModel: ObservableObject {
         return chosenAlone.contains(job.id) && analysis.estimates[effectivePreset(for: job.id)] == nil
     }
 
-    /// Whether a view is showing what another quality would make of the finished files.
-    private var isShowingPrices = false
-
     /// Prices the finished files at every quality, where that is not done yet: for a view that
     /// shows what another quality would make of them.
     func priceFinishedRows() {
-        isShowingPrices = true
         guard !isRunning else { return }
         for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
             && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
@@ -3755,7 +3783,6 @@ final class QueueViewModel: ObservableObject {
 
     /// That view has gone. The figures it got are kept, and the rest are owed again.
     func stopPricingFinished() {
-        isShowingPrices = false
         for job in queue.jobs where isDone(job) {
             guard let task = estimationTasks.removeValue(forKey: job.id) else { continue }
             task.cancel()
@@ -3994,16 +4021,31 @@ final class QueueViewModel: ObservableObject {
         !FileManager.default.fileExists(atPath: job.url.path)
     }
 
+    enum SizeForecast: Equatable {
+        case bytes(Int)
+        /// It would not beat the original, which leaves the file as it is.
+        case notSmaller
+    }
+
     /// The row's predicted size at `target`, or nil when no confident number can be given.
+    func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
+        if case .bytes(let bytes) = forecast(for: job, at: target) { return bytes }
+        return nil
+    }
+
+    /// What making the row again at `target` is expected to give, or nil when that is not known.
     ///
     /// The estimator's figure is calibrated by what the engine actually did, but only when the
     /// same path is expected to run again: the row's `rebuildScan` opt-out, `.scanColour` and a
     /// preset other than `.maximumQuality`. A ratio learned on one path does not transfer to the
     /// other.
-    func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
+    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeForecast? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
               let row = versions(for: job) else { return nil }
+        // A sample that gained nothing gives the original's own size, which no scaling may turn
+        // into a gain.
+        guard raw < row.shipped?.source?.size ?? row.originalBytes else { return .notSmaller }
 
         var predicted = raw
         if let shipped = row.shipped,
@@ -4030,8 +4072,7 @@ final class QueueViewModel: ObservableObject {
             }
         }
         // A prediction that does not beat the original is never shown as a confident number.
-        guard predicted < row.originalBytes else { return nil }
-        return predicted
+        return predicted < row.originalBytes ? .bytes(predicted) : .notSmaller
     }
 
     // MARK: heavy-version switch (R8–R11)

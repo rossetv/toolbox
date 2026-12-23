@@ -36,6 +36,19 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .maximumQuality), 580)
     }
 
+    /// The totals are of the same files at every quality.
+    func testQualityPopoverCountsAFinishedFileAtItsOwnSizeWhereItWouldNotRunAgain() {
+        let estimate = [CompressPreset.smallestSize: SizeEstimate(predictedBytes: 100, isFallback: false)]
+        let rows = [
+            QualityPopover.RowInput(overridePreset: nil, estimates: estimate,
+                                    runsAt: [.smallestSize], currentBytes: 300),
+            QualityPopover.RowInput(overridePreset: nil, estimates: [:], runsAt: [], currentBytes: 40),
+        ]
+
+        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize), 140)
+        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 340)
+    }
+
     /// An overridden row never moves off its own preset, whichever candidate the popover is
     /// asking about — the override always wins (spec §6.1).
     func testQualityPopoverBatchTotalRespectsRowOverrides() {
@@ -83,6 +96,18 @@ final class PopoverLogicTests: XCTestCase {
         try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
 
         XCTAssertEqual(running(), 1)
+    }
+
+    func testAFinishedFileWhoseOriginalHasGoneIsCountedAtTheSizeItHas() async throws {
+        let env = try HeavyEnv(before: 50_000_000)
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
+        try FileManager.default.removeItem(at: env.input)
+
+        let rows = QualityPopover.rows(for: env.model)
+
+        XCTAssertEqual(CompressPreset.allCases.map { QualityPopover.batchTotal(rows: rows, candidate: $0) },
+                       Array(repeating: HeavyEnv.heavyBytes, count: 3))
     }
 
     /// Such a file never gets an estimate, so counting it would hide every total for good.

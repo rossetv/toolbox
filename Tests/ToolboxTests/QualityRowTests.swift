@@ -61,6 +61,15 @@ final class QualityRowTests: XCTestCase {
                        ["1 file changed to Smallest, 3 KB smaller than before. 2 stayed as they were."])
     }
 
+    func testAFileLeftAsItWasBecauseItsOriginalWentStillSaysSo() async throws {
+        let env = try await finished(2)
+        try FileManager.default.removeItem(at: env.model.jobs[1].url)
+
+        try await change(env, [0, 1])
+
+        XCTAssertEqual(row(1, env).meta, "The original was moved or deleted. It's still Balanced")
+    }
+
     func testAChangeAtWorkListsItsOwnFilesAndSaysWhereEachStands() async throws {
         let env = try await finished(3)
         let model = env.model

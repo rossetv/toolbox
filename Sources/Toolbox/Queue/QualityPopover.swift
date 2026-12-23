@@ -58,11 +58,29 @@ struct QualityPopover: View {
             }
             guard !runsAt.isEmpty else { return nil }
             let analysis = model.analysis(for: job)
+            let current = isWaiting ? nil : model.versions(for: job)?.shipped?.bytes
+            var estimates = analysis?.estimates
+            // A finished file is priced as the change screen prices it.
+            if let current {
+                estimates = estimates.map { raw in
+                    Dictionary(uniqueKeysWithValues: raw.compactMap { quality, estimate in
+                        switch model.forecast(for: job, at: quality) {
+                        case .bytes(let bytes):
+                            return (quality, SizeEstimate(predictedBytes: bytes, isFallback: estimate.isFallback))
+                        case .notSmaller:
+                            return (quality, SizeEstimate(predictedBytes: current, isFallback: estimate.isFallback))
+                        case nil: return nil
+                        }
+                    })
+                }
+            }
             return RowInput(overridePreset: model.overrides[job.id]?.preset,
-                            estimates: analysis?.estimates,
+                            estimates: estimates,
                             inputBytes: fileSize(of: job.url),
                             isEstimating: analysis?.isFinal != true,
-                            runsAt: Set(runsAt))
+                            // A finished file without its original cannot be made again.
+                            runsAt: current != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
+                            currentBytes: current)
         }
     }
 
@@ -79,6 +97,8 @@ struct QualityPopover: View {
         var isEstimating = false
         /// The batch qualities at which Start would compress this file.
         var runsAt = Set(CompressPreset.allCases)
+        /// The size of a finished file, which it keeps at a quality that would not run it again.
+        var currentBytes: Int? = nil
     }
 
     /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
@@ -87,7 +107,11 @@ struct QualityPopover: View {
     /// estimate: a sum without it would read as the whole batch.
     static func batchTotal(rows: [RowInput], candidate: CompressPreset) -> Int? {
         var total = 0
-        for row in rows where row.runsAt.contains(candidate) {
+        for row in rows {
+            guard row.runsAt.contains(candidate) else {
+                total += row.currentBytes ?? 0
+                continue
+            }
             guard let estimate = row.estimates?[row.overridePreset ?? candidate] else { return nil }
             total += estimate.predictedBytes
         }
@@ -98,21 +122,22 @@ struct QualityPopover: View {
     /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, a
     /// size cannot be read, or a file is priced at another quality and not yet at this one.
     static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
-        let rows = rows.filter { $0.runsAt.contains(candidate) }
+        let rows = rows.filter { $0.runsAt.contains(candidate) || $0.currentBytes != nil }
         guard !rows.isEmpty else { return "—" }
         if let predicted = batchTotal(rows: rows, candidate: candidate) {
             return QueueByteFormat.string(predicted)
         }
-        if rows.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
+        let running = rows.filter { $0.runsAt.contains(candidate) }
+        if running.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
             return "Estimating…"
         }
         // The files' own size would read as "this quality shrinks nothing".
-        if rows.contains(where: {
+        if running.contains(where: {
             $0.estimates?.isEmpty == false && $0.estimates?[$0.overridePreset ?? candidate] == nil
         }) {
             return "—"
         }
-        let sizes = rows.compactMap(\.inputBytes)
+        let sizes = rows.compactMap { $0.runsAt.contains(candidate) ? $0.inputBytes : $0.currentBytes }
         guard sizes.count == rows.count else { return "—" }
         return "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
     }

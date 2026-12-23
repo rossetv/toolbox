@@ -153,11 +153,26 @@ final class QualityChangeTests: XCTestCase {
 
     func testAFileWithNoSizeIsLeftOutOfTheTotalAndNamed() {
         let change = change([file("a", smallest: 2_000), file("b", 1_000)])
-        XCTAssertEqual(change.rows[1].newSize, "Not known yet")
+        XCTAssertEqual(change.rows[1].newSize, "Not known")
         XCTAssertEqual(card(change).total, "≈2 MB")
         XCTAssertEqual(card(change).difference, "plus 1 file of unknown size")
-        XCTAssertEqual(change.footer.title, "5 MB → about 2 MB, plus 1 file of unknown size")
+        XCTAssertEqual(change.footer.title, "4 MB → about 2 MB, plus 1 file of unknown size")
         XCTAssertNil(change.disabledReason)
+    }
+
+    func testAFileThatWouldComeOutNoSmallerIsCountedOnBothSidesAtTheSizeItKeeps() {
+        var stays = file("stays", 1_000)
+        stays.notSmaller = [.maximumQuality]
+        stays.ownQuality = .smallestSize
+
+        let change = change([file("grows", high: 6_000), stays], .maximumQuality)
+
+        XCTAssertEqual(change.rows[1].newSize, "≈1 MB")
+        XCTAssertEqual(change.rows[1].line, "24 pages · likely stays as it is, no smaller than the original")
+        XCTAssertEqual(card(change, .maximumQuality).total, "≈7 MB")
+        XCTAssertEqual(card(change, .maximumQuality).difference, "2 MB larger")
+        XCTAssertEqual(change.footer.title, "5 MB → about 7 MB")
+        XCTAssertTrue(change.footer.detail.hasSuffix("1 may stay as it is."), change.footer.detail)
     }
 
     func testAFilesOwnSettingThatTheChangeReplacesIsSaidOnItsRow() {

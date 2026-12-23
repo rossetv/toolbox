@@ -1293,6 +1293,24 @@ final class QueueViewModelTests: XCTestCase {
                           "quoting the rebuild's own ratio here is the defect this pins")
     }
 
+    /// Scaling a sample that gained nothing by what the delivered file did would promise a size
+    /// the run cannot give.
+    func testAQualityWhoseSampleGainedNothingIsNotScaledIntoAPromise() async throws {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: NoGainAtHighQuality())
+        let model = env.model
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
+        }
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
+        try await env.waitForEveryEstimate()
+
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertEqual(model.forecast(for: job, at: .maximumQuality), .notSmaller)
+    }
+
     /// The shipped quality's own figure is what turns an estimate into a prediction.
     func testNoPredictionUntilTheShippedQualityHasBeenMeasuredToo() async throws {
         let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
@@ -1546,6 +1564,23 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.recompressErrors[swapped], note)
     }
 
+    func testAFailedChangeOfAFileWhoseResultHasGoneSpeaksOfTheOriginal() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        model.preset = .balanced
+        try await env.runToDone()
+        let id = try XCTUnwrap(model.jobs.first).id
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: model.jobs[0])?.shipped?.url))
+
+        env.stub.throwOnCall = env.stub.callCount + 1
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+
+        XCTAssertEqual(model.recompressErrors[id],
+                       "Couldn’t compress this PDF safely. Your original is unchanged.")
+    }
+
     /// R12: an engine failure keeps the version the user had, on disk and on screen, and says so.
     func testRecompressFailureKeepsThePreviousVersionAndReportsIt() async throws {
         let env = try HeavyEnv()
@@ -1563,7 +1598,8 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(try fileSize(shippedURL), HeavyEnv.heavyBytes,
                        "the user's file must be exactly as it was")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Recompress failed — kept your Balanced version")
+                       "Couldn’t compress this PDF safely. Your file is unchanged. "
+                       + "You still have your Balanced version.")
         XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
         XCTAssertNil(model.versions(for: job)?.previous, "a failed commit parks nothing")
         // The failure message and the armed state COEXIST: a failed recompress leaves the row's
@@ -2455,6 +2491,16 @@ private struct FailingOn: Compressing {
 }
 
 /// Halves what it is asked to measure, and never finishes anything else.
+private struct NoGainAtHighQuality: Compressing {
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        guard preset == .maximumQuality else { return .compressed(before: 1000, after: 500) }
+        return RowOutcome(originalBytes: 1000, finalBytes: 1000, compress: .noGain(bytes: 1000))
+    }
+}
+
 private struct PartialEngine: Compressing {
     let measures: @Sendable (CompressPreset, _ rebuildScan: Bool?) -> Bool
 

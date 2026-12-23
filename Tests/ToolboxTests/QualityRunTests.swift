@@ -309,6 +309,30 @@ final class QualityRunTests: XCTestCase {
                        "another batch quality leaves the file its own")
     }
 
+    /// A file with its own High quality, whose change to Smallest failed.
+    private func failedChangeOfAFileWithItsOwnQuality(_ env: Env) async throws -> ToolJob.ID {
+        let files = try await finished(1, env), model = env.model
+        let file = id(0, model)
+        model.setOverride(RowOverride(preset: .maximumQuality), for: file)
+        env.engine.failing = [files[0]]
+        await model.changeQuality(to: .smallestSize, ids: [file])
+        try await finish(model)
+        return file
+    }
+
+    func testAFailedChangeTriedAgainClearsTheFilesOwnQualityOnceItSucceeds() async throws {
+        let env = try env(), model = env.model
+        let file = try await failedChangeOfAFileWithItsOwnQuality(env)
+        model.preset = .smallestSize
+        env.engine.failing = []
+
+        await model.tryChangeAgain(file)
+        try await finish(model)
+
+        XCTAssertEqual(try delivered(0, model), smallest)
+        XCTAssertNil(model.overrides[file]?.preset)
+    }
+
     func testAFilesOwnQualityIsClearedWhenItsKeptVersionIsPutBack() async throws {
         let env = try env(), model = env.model
         _ = try await changedOnce(1, env)
@@ -321,25 +345,51 @@ final class QualityRunTests: XCTestCase {
         XCTAssertNil(model.overrides[id(0, model)]?.preset)
     }
 
-    func testAFinishedScansSwitchPricesNothingUntilPricesAreOnScreen() async throws {
-        let env = try env(), model = env.model
-        _ = try await finished(1, env)
-        let file = id(0, model)
+    func testAFileThatWouldComeOutNoSmallerIsToldApartFromOneNotPricedYet() async throws {
+        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
 
-        model.setOverride(RowOverride(rebuildScan: false), for: file)
-        XCTAssertFalse(model.isPricing(file))
+        let file = try XCTUnwrap(env.model.qualityFiles().first)
 
-        model.priceFinishedRows()
-        try await waitUntil(timeout: 10) { !model.isPricing(file) }
-        model.setOverride(nil, for: file)
-        XCTAssertTrue(model.isPricing(file), "a price on screen is worked out again")
-
-        model.stopPricingFinished()
-        model.setOverride(RowOverride(rebuildScan: false), for: file)
-        XCTAssertFalse(model.isPricing(file))
+        XCTAssertTrue(file.notSmaller.contains(.maximumQuality))
+        XCTAssertNil(file.estimates[.maximumQuality])
     }
 
     // MARK: stopping
+
+    /// Three files, those at `own` with a quality of their own, whose change to Smallest is stopped
+    /// while the file at `stop` is being made.
+    private func assertAStopKeepsEveryFileNotDone(own: Set<Int>, stop: Int) async throws {
+        let env = try env(), model = env.model
+        let files = try await finished(3, env)
+        for index in own { model.setOverride(RowOverride(preset: .maximumQuality), for: id(index, model)) }
+        env.engine.held = [files[stop]]
+        await model.changeQuality(to: .smallestSize, ids: Set(model.jobs.map(\.id)))
+        try await waitUntil(timeout: 10) { env.engine.inputs.count == stop + 1 }
+        model.cancel()
+        await env.engine.gate.open()
+        try await finish(model)
+
+        let left = (stop..<3).map { id($0, model) }
+        let what = "own \(own.sorted()), stopped at \(stop)"
+        XCTAssertEqual(left.map { model.qualityStanding(of: $0) },
+                       left.map { _ in .notReached }, what)
+        XCTAssertEqual(model.armedJobs.map(\.id), left, what)
+        XCTAssertTrue(model.continuesQualityChange, what)
+
+        env.engine.held = []
+        model.compress()
+        try await finish(model)
+        XCTAssertEqual(try (0..<3).map { try delivered($0, model) }, [smallest, smallest, smallest], what)
+        XCTAssertEqual((0..<3).map { model.overrides[id($0, model)]?.preset }, [nil, nil, nil], what)
+    }
+
+    func testAStoppedChangeKeepsFilesWithTheirOwnQuality() async throws {
+        for own in [Set([0, 1, 2]), Set([0, 2])] {
+            for stop in [0, 1] { try await assertAStopKeepsEveryFileNotDone(own: own, stop: stop) }
+        }
+    }
 
     func testAStoppedChangeOffersOnlyTheTickedFilesItDidNotReach() async throws {
         let env = try env(), model = env.model

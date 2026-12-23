@@ -36,6 +36,11 @@ final class ChangeQualityViewTests: XCTestCase {
         }
         XCTAssertEqual(spoken("2 MB"), "12.3 megabytes, 2 megabytes after")
         XCTAssertEqual(spoken(nil), "12.3 megabytes")
+        var unknown = QualityChange.Row(id: UUID(), name: "Lease.pdf", line: "", currentBytes: 0,
+                                        currentSize: "12.3 MB", outcome: .redo, isTicked: true)
+        unknown.newSize = "Not known"
+        XCTAssertEqual(ChangeQualityRow.spokenValue(unknown, isTickable: false),
+                       "12.3 megabytes, new size not known")
     }
 
     private func ticked(_ list: ChangeQualityList) -> [Int] {
