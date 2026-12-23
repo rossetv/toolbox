@@ -17,6 +17,8 @@ struct EmptyStateView: View {
     /// subtitle in the middle of this same area — the centred stack below hides rather than
     /// showing through it. The history strip stays: nothing overlaps it.
     var isDropTargeted: Bool = false
+    /// Shown at the foot of the centred area, clear of the history strip.
+    var notice: String? = nil
     let onChooseFiles: () -> Void
 
     /// Pointer position normalised to ±1 from the centre of the whole centred content area (the
@@ -69,6 +71,7 @@ struct EmptyStateView: View {
                    : .easeOut(duration: Theme.Motion.hover).delay(Theme.Motion.hover),
                    value: isDropTargeted)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .noticeLine(notice)
         // The stage is the whole centred area, not the icon: the icon leans towards the pointer
         // wherever it is in this half of the window (DESIGN.md §8).
         .parallaxStage($pointer)

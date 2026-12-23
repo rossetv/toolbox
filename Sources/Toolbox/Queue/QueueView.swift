@@ -70,7 +70,7 @@ struct QueueView: View {
                 // The empty state's own centred stack sits exactly where the drag-over screen puts
                 // its fan and headline, so both were legible through each other while a drag was
                 // over the window. It steps aside for the duration (DESIGN.md §9 02).
-                EmptyStateView(history: history, isDropTargeted: isTargeted) {
+                EmptyStateView(history: history, isDropTargeted: isTargeted, notice: model.notPDFNotice) {
                     model.add(FilePicker.choosePDFs())
                 }
                 // The window becoming (or ceasing to be) a queue is the biggest change it makes:
@@ -118,6 +118,12 @@ struct QueueView: View {
             sheetPresented: { activeSheet != nil },
             onDrop: { acceptDrop($0) }
         ))
+        // A drop adds its files one at a time, so the line is read out once its count has settled.
+        .task(id: model.notPDFNotice) {
+            guard let line = model.notPDFNotice,
+                  (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+            AccessibilityNotification.Announcement(line).post()
+        }
         // The modality a system sheet gave for free, restored by hand: presenting in-window put
         // every control behind the dim back within reach of the keyboard (a `QueueRow` is
         // focusable and answers Return by opening the file) and of VoiceOver, while
@@ -224,6 +230,7 @@ struct QueueView: View {
                           onCompare: { activeSheet = .compare($0) }, onAtTop: { isListAtTop = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .opacity(Self.rowsDimOpacity(qualityOpen: qualityPresented, ocrOpen: ocrPresented))
+                .noticeLine(model.notPDFNotice)
             Divider()
             QueueFooterView(
                 model: model, state: screenState,
@@ -327,6 +334,30 @@ struct QueueView: View {
     /// alike — the handoff's own rows dim carries no transition either.
     static func rowsDimOpacity(qualityOpen: Bool, ocrOpen: Bool) -> Double {
         (qualityOpen || ocrOpen) ? 0.4 : 1.0
+    }
+}
+
+extension View {
+    /// A passing line over the foot of this view. An overlay, so nothing moves as it comes and
+    /// goes; a fade only, so it is the same under Reduce Motion.
+    func noticeLine(_ line: String?) -> some View {
+        overlay(alignment: .bottom) {
+            ZStack {
+                if let line {
+                    Text(line)
+                        .themeFont(.meta)
+                        .foregroundStyle(Theme.Colors.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Theme.Colors.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Theme.Colors.stroke, lineWidth: 1))
+                        .padding(Theme.Spacing.medium)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.linear(duration: 0.2), value: line != nil)
+            .allowsHitTesting(false)
+        }
     }
 }
 
