@@ -52,8 +52,16 @@ final class DamagedPDFTests: XCTestCase {
         let file = try Fixtures.miscountedGroupPDF()
         let output = file.deletingLastPathComponent().appendingPathComponent("searchable.pdf")
 
-        XCTAssertThrowsError(try addText(to: file, output: output, .init(name: "", data: Data(), pages: [3], pageCount: 5)))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        let fourth = MadeUpPDFs.Kind(name: "", data: Data(), pages: [3], pageCount: 5)
+        if #available(macOS 26, *) {
+            XCTAssertThrowsError(try addText(to: file, output: output, fourth))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        } else {
+            // Here PDFKit follows the tree's order, so its page 3 is the one the text was read from.
+            let other = file.deletingLastPathComponent().appendingPathComponent("fourth.pdf")
+            try addText(to: file, output: other, fourth)
+            XCTAssertEqual(PDFDocument(url: other)?.page(at: 3)?.string?.contains("Invoice3"), true)
+        }
 
         try addText(to: file, output: output, .init(name: "", data: Data(), pages: [0], pageCount: 5))
         XCTAssertEqual(PDFDocument(url: output)?.page(at: 0)?.string?.contains("Invoice"), true)

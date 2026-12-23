@@ -114,6 +114,47 @@ final class AddedTextGuardTests: XCTestCase {
         XCTAssertFalse(try isWhole(pdf.data, addedTo: pdf.data))
     }
 
+    // MARK: the limit on reading arrays
+
+    /// One array of 100 costs 10,000 to read from one file.
+    func testArraysAreLimitedInAllAndInBothFiles() throws {
+        let list = "[\(String(repeating: "null ", count: 100))]"
+        func file(_ entries: String) throws -> Data {
+            var pdf = RevisedPDF()
+            try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R \(entries) >>"),
+                         (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                         (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>")], root: 1)
+            return pdf.data
+        }
+        let one = try file("/X \(list)"), two = try file("/X \(list) /Y \(list)")
+
+        XCTAssertTrue(try isWhole(one, addedTo: one, maxArrayWork: 25_000))
+        XCTAssertFalse(try isWhole(one, addedTo: one, maxArrayWork: 15_000), "it is read from both files")
+        XCTAssertFalse(try isWhole(two, addedTo: two, maxArrayWork: 25_000), "each alone is within the limit")
+    }
+
+    func testALongPageTreeCountsTowardsTheLimit() throws {
+        var pdf = RevisedPDF()
+        let kids = (3..<103).map { "\($0) 0 R" }.joined(separator: " ")
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"), (2, "<< /Type /Pages /Kids [\(kids)] /Count 100 >>")]
+                    + (3..<103).map { ($0, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>") }, root: 1)
+
+        XCTAssertTrue(try isWhole(pdf.data, addedTo: pdf.data, maxArrayWork: 50_000))
+        // Listing the pages and comparing the list each read it from both files.
+        XCTAssertFalse(try isWhole(pdf.data, addedTo: pdf.data, maxArrayWork: 30_000))
+    }
+
+    func testALongListOfContentsCountsTowardsTheLimit() throws {
+        let body = try XCTUnwrap(MadeUpPDFs.document().first { $0.0 == 20 }).1
+        XCTAssertTrue(body.contains("/Contents 21 0 R"))
+        let long = body.replacingOccurrences(of: "/Contents 21 0 R",
+                                             with: "/Contents [\(String(repeating: "21 0 R ", count: 100))]")
+        let (source, result, pages, font) = try givenText(MadeUpPDFs.write(MadeUpPDFs.document(replacing: [20: long])).data)
+
+        XCTAssertTrue(try isWhole(result, addedTo: source, pages, font, maxArrayWork: 50_000))
+        XCTAssertFalse(try isWhole(result, addedTo: source, pages, font, maxArrayWork: 15_000))
+    }
+
     // MARK: our own table
 
     func testAnUpdateWhoseTableIsOffIsNotSound() throws {
@@ -166,12 +207,12 @@ final class AddedTextGuardTests: XCTestCase {
     }
 
     private func isWhole(_ result: Data, addedTo source: Data, _ pages: [Int: SHA256.Digest] = [:],
-                         _ font: String = "") throws -> Bool {
+                         _ font: String = "", maxArrayWork: Int = AddedTextGuard.maxArrayWork) throws -> Bool {
         let before = try XCTUnwrap(PDFDocument(data: source)), after = try XCTUnwrap(PDFDocument(data: result))
         return try AddedTextGuard.isWhole(
             XCTUnwrap(after.documentRef), addedTo: XCTUnwrap(before.documentRef),
             pages: Dictionary(uniqueKeysWithValues: pages.map { index, text in
                 (index, AddedTextGuard.Page(source: try XCTUnwrap(before.page(at: index)?.pageRef?.dictionary), text: text))
-            }), font: font)
+            }), font: font, maxArrayWork: maxArrayWork)
     }
 }
