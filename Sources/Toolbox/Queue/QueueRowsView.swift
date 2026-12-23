@@ -402,7 +402,11 @@ struct QueueRowsView: View {
                             .zIndex(Self.depth(of: item, risen: risen))
                     }
                     if state == .ready || (state != .working && model.jobs.count <= 5) {
+                        // The not-a-PDF line lies over it.
                         dropHint
+                            .opacity(model.notPDFNotice == nil ? 1 : 0)
+                            .animation(.linear(duration: 0.2), value: model.notPDFNotice == nil)
+                            .accessibilityHidden(model.notPDFNotice != nil)
                             .transition(.swapping(reduceMotion: reduceMotion))
                     }
                 }
