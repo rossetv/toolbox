@@ -485,6 +485,12 @@ final class QueueViewModel: ObservableObject {
     /// The queue's own jobs, unmodified — `jobs` above is derived from this plus the local
     /// estimate/analysing state below.
     private var rawJobs: [ToolJob] = []
+    /// The passwords typed, for as long as their rows are listed. Never published or saved.
+    private var unlockedFiles: [ToolJob.ID: UnlockedFile] = [:]
+    /// The rows whose password is being tried now.
+    @Published private(set) var passwordChecks: [ToolJob.ID: UUID] = [:]
+    /// Why the last password typed for a row was not taken, in words for the row.
+    @Published private(set) var passwordRefusals: [ToolJob.ID: String] = [:]
     /// Rows are leaving the queue one by one: their state is swept once, after the last.
     private var isClearing = false
     /// Per-job analysis — every preset's prediction plus the classification behind them, computed
@@ -1558,7 +1564,7 @@ final class QueueViewModel: ObservableObject {
     /// `SelfUpdater`) refuses an update while a batch runs, but nothing previously refused a batch
     /// started AFTER the update began — the aside-swap + terminate would then land mid-batch.
     var canStart: Bool {
-        canChangeQuality && (compressOn || ocrOn)
+        canChangeQuality && (compressOn || ocrOn) && passwordChecks.isEmpty
             && (healthyQueuedCount > 0 || armedCount > 0 || !unreadJobs.isEmpty)
     }
 
@@ -1597,7 +1603,8 @@ final class QueueViewModel: ObservableObject {
     /// count the same rows `canStart`/`compress()` actually run, never `pendingCount` — which
     /// includes an unresolved problem row (locked/missing/unreadable) that never joins the run.
     var healthyQueuedCount: Int {
-        jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skippedRows) == .cleanPending }.count
+        jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skippedRows) == .cleanPending
+            && !isHeldFromRuns($0.id) }.count
     }
 
     /// Whether the list may be emptied: nothing may be at work on its files.
@@ -1685,10 +1692,11 @@ final class QueueViewModel: ObservableObject {
     /// A waiting file with a problem, or a skipped one, dropped again: it may have been repaired or
     /// unlocked, and it is wanted after all. What was found before stands until the new answer.
     private func lookAgain(at job: ToolJob) {
+        if forgetPasswordIfChanged(job) { analyses[job.id] = nil }
         guard isStillQueued(job),
               skippedRows.contains(job.id) || inspections[job.id]?.problem != nil else { return }
         skippedRows.remove(job.id)
-        if runSkipped.remove(job.id) != nil {
+        if !isHeldFromRuns(job.id), runSkipped.remove(job.id) != nil {
             joinRun(job)
             queue.include(job.id)
         }
@@ -1714,6 +1722,10 @@ final class QueueViewModel: ObservableObject {
         guard !isRunning, url.isFileURL,
               queue.jobs.contains(where: { $0.id == id }) else { return }
         queue.rebind(id, to: url)
+        // The same file, tried again, does not ask for its password again.
+        if unlockedFiles[id]?.stamp != FileStamp(url) { unlockedFiles[id] = nil }
+        passwordChecks[id] = nil
+        passwordRefusals[id] = nil
         inspections[id] = nil
         skippedRows.remove(id)
         stoppedRows.remove(id)
@@ -1753,6 +1765,7 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
+        for job in queue.jobs where forgetPasswordIfChanged(job) { startAfresh(job.id) }
         // Start and the list's words are worked out from the disk only when something changes.
         publishJobs()
     }
@@ -1805,42 +1818,153 @@ final class QueueViewModel: ObservableObject {
     private func inspect(_ job: ToolJob) {
         let url = job.url
         let id = job.id
+        let unlocked = unlockedFiles[id]
+        let password = currentPassword(for: job)
         Task.detached(priority: .utility) {
-            var pageCount: Int?
-            var hasTextLayer: Bool?
-            var problem: RowProblem?
-            var rebuildable: Set<PDFContentType>?
-            do {
-                switch try OpenGuard.inspect(url) {
-                case .ok(let count):
-                    pageCount = count
-                    // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
-                    // without re-parsing the document once per page.
-                    hasTextLayer = try? PDFService().pageHasText(url, index: 0)
-                    rebuildable = RowInspection.rebuildableKinds(of: url)
-                case .encrypted:
-                    problem = .locked
-                case .corrupt:
-                    problem = .unreadable
-                }
-            } catch {
-                // `OpenGuard` throws for a file that is not there and for one with no pages at
-                // all; only the first is a "moved or renamed" story.
-                problem = FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing
-            }
-            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem,
-                            rebuildable: rebuildable)
+            let found = RowInspection.of(url, password: password)
             await MainActor.run { [weak self] in
-                guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url })
+                guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url }),
+                      // Unlocked since, or its password was forgotten: that was looked at apart.
+                      self.unlockedFiles[id] == unlocked
                 else { return }   // the row was removed, or rebound onto a different file
-                self.inspections[id] = RowInspection(pageCount: resolved.pageCount,
-                                                     hasTextLayer: resolved.hasTextLayer,
-                                                     contentType: self.analyses[id]?.contentType,
-                                                     problem: resolved.problem,
-                                                     rebuildable: resolved.rebuildable)
+                if found.problem == .locked {
+                    self.unlockedFiles[id] = nil
+                } else {
+                    self.passwordRefusals[id] = nil
+                }
+                self.inspections[id] = found
+                self.inspections[id]?.contentType = self.analyses[id]?.contentType
                 self.publishJobsSoon()
             }
         }
+    }
+
+    // MARK: locked files
+
+    private struct UnlockedFile: Equatable {
+        let password: FilePassword
+        /// The file that the password opened.
+        let stamp: FileStamp
+    }
+
+    /// Whether the row waits for a password. One can be typed when no run is on.
+    func needsPassword(_ id: ToolJob.ID) -> Bool {
+        guard let job = queue.jobs.first(where: { $0.id == id }), !skippedRows.contains(id) else { return false }
+        switch job.state {
+        case .queued: return inspections[id]?.problem == .locked
+        case .failed(let message): return RowProblem.fromRunTimeFailure(message) == .locked
+        default: return false
+        }
+    }
+
+    /// What opens the row's finished files, which are locked as the original was.
+    func password(for id: ToolJob.ID) -> FilePassword? { unlockedFiles[id]?.password }
+
+    /// What opens the row's original, or nil once that is not the file the password was typed for.
+    func currentPassword(for job: ToolJob) -> FilePassword? {
+        guard let unlocked = unlockedFiles[job.id], unlocked.stamp == FileStamp(job.url) else { return nil }
+        return unlocked.password
+    }
+
+    /// The ordinary run cannot open a locked file, so an unlocked one is left out of it.
+    private func isHeldFromRuns(_ id: ToolJob.ID) -> Bool { unlockedFiles[id] != nil }
+
+    /// Tries a password on a row that needs one and, when it is right, on the others that do. A
+    /// refusal is in `passwordRefusals`.
+    ///
+    /// - Returns: the rows it opened.
+    @discardableResult
+    func unlock(_ id: ToolJob.ID, with typed: String) async -> Set<ToolJob.ID> {
+        guard !isRunning, needsPassword(id), passwordChecks[id] == nil,
+              let job = queue.jobs.first(where: { $0.id == id }) else { return [] }
+        let password = FilePassword(text: typed)
+        let check = UUID()
+        passwordChecks[id] = check
+        passwordRefusals[id] = nil
+        let answer = await Self.open(job.url, with: password)
+        // Another file by now, or no row at all.
+        guard passwordChecks[id] == check else { return [] }
+        passwordChecks[id] = nil
+        guard !isRunning, needsPassword(id) else { return [] }
+        switch answer {
+        case .success(let opened):
+            accept(opened, for: id)
+        case .failure(let failure):
+            switch failure {
+            // It is not the file it was when it was found to be locked.
+            case .needsNoPassword, .needsPassword:
+                startAfresh(id)
+            case .unreadable:
+                startAfresh(id)
+                passwordRefusals[id] = failure.errorDescription
+            default:
+                passwordRefusals[id] = failure.errorDescription
+            }
+            return []
+        }
+
+        var unlocked: Set = [id]
+        for other in queue.jobs where needsPassword(other.id) {
+            guard case .success(let opened) = await Self.open(other.url, with: password) else { continue }
+            guard !isRunning else { break }
+            guard needsPassword(other.id), passwordChecks[other.id] == nil,
+                  queue.jobs.contains(where: { $0.id == other.id && $0.url == other.url }) else { continue }
+            accept(opened, for: other.id)
+            unlocked.insert(other.id)
+        }
+        return unlocked
+    }
+
+    private typealias OpenedFile = (file: UnlockedFile, inspection: RowInspection)
+
+    private static func open(_ url: URL, with password: FilePassword) async -> Result<OpenedFile, LockedPDF.Failure> {
+        do {
+            return .success(try await offloadBlocking { () throws -> OpenedFile in
+                guard let stamp = FileStamp(url) else { throw LockedPDF.Failure.unreadable }
+                let file = try LockedPDF(opening: url, password: password.text)
+                // Fails when the lock cannot be kept, which is better said now than in the run.
+                _ = try file.script()
+                guard file.document.pageCount > 0 else { throw LockedPDF.Failure.unreadable }
+                let inspection = RowInspection(of: file)
+                guard FileStamp(url) == stamp else { throw LockedPDF.Failure.needsPassword }
+                return (UnlockedFile(password: password, stamp: stamp), inspection)
+            })
+        } catch {
+            return .failure(error as? LockedPDF.Failure ?? .unreadable)
+        }
+    }
+
+    private func accept(_ opened: OpenedFile, for id: ToolJob.ID) {
+        if let job = queue.jobs.first(where: { $0.id == id }), case .failed = job.state { startAfresh(id) }
+        guard let job = queue.jobs.first(where: { $0.id == id }) else { return }
+        unlockedFiles[id] = opened.file
+        passwordRefusals[id] = nil
+        analyses[id] = nil
+        inspections[id] = opened.inspection
+        scheduleEstimate(for: job)
+        publishJobs()
+    }
+
+    /// Looks at the row's file as if it had just been added.
+    private func startAfresh(_ id: ToolJob.ID) {
+        guard let job = queue.jobs.first(where: { $0.id == id }) else { return }
+        QueueByteFormat.forgetSize(of: id)
+        if case .failed = job.state { return rebind(id, to: job.url) }
+        analyses[id] = nil
+        scheduleEstimate(for: job)
+        inspect(job)
+        publishJobs()
+    }
+
+    /// Forgets the password of a waiting file that has changed on disk since it was typed. The
+    /// caller looks at the file again.
+    private func forgetPasswordIfChanged(_ job: ToolJob) -> Bool {
+        guard isStillQueued(job), let unlocked = unlockedFiles[job.id],
+              let now = FileStamp(job.url), now != unlocked.stamp else { return false }
+        unlockedFiles[job.id] = nil
+        // Until it has been looked at, so that no run takes it.
+        inspections[job.id] = RowInspection(problem: .locked)
+        return true
     }
 
     /// Takes a row off the list. Its delivered file stays where it is.
@@ -1936,7 +2060,7 @@ final class QueueViewModel: ObservableObject {
         // row records what it actually ran at, or `recompressState` reads it against the wrong one.
         // Every other waiting row is kept out of the queue's own pass too.
         runSkipped = Set(queue.jobs.filter {
-            isStillQueued($0) && (isQualityChange || skippedRows.contains($0.id))
+            isStillQueued($0) && (isQualityChange || skippedRows.contains($0.id) || isHeldFromRuns($0.id))
         }.map(\.id))
         let runnableIDs = queue.jobs
             .filter { isStillQueued($0) && !runSkipped.contains($0.id) }
@@ -3394,6 +3518,7 @@ final class QueueViewModel: ObservableObject {
         // is its own; what only this side knows is the row's opt-out (spec §6.7 honesty — a row
         // that will not be rebuilt must not be priced from the rebuild's reduction).
         let mrcEligible = overrides[job.id]?.rebuildScan ?? true
+        let password = currentPassword(for: job)
 
         estimationTasks[job.id] = Task { [weak self] in
             guard let self else { return }
@@ -3401,7 +3526,7 @@ final class QueueViewModel: ObservableObject {
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
                                                          keeps: self.scanPreference.variant,
                                                          first: self.effectivePreset(for: job.id),
-                                                         onlyFirst: alone) {
+                                                         onlyFirst: alone, password: password) {
                 // What was on its way at the cancel describes a file or settings the row has left.
                 guard !Task.isCancelled else { return }
                 latest = analysis
@@ -3555,6 +3680,9 @@ final class QueueViewModel: ObservableObject {
         reservations = reservations.filter { liveIDs.contains($0.key) }
         overrides = overrides.filter { liveIDs.contains($0.key) }
         inspections = inspections.filter { liveIDs.contains($0.key) }
+        unlockedFiles = unlockedFiles.filter { liveIDs.contains($0.key) }
+        passwordChecks = passwordChecks.filter { liveIDs.contains($0.key) }
+        passwordRefusals = passwordRefusals.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
         stoppedRedos = stoppedRedos.filter { liveIDs.contains($0.key) }
