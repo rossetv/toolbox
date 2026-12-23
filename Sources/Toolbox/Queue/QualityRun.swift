@@ -59,8 +59,8 @@ extension QueueViewModel {
         jobs.compactMap { job -> QualityChange.File? in
             guard ids?.contains(job.id) != false, hasQualityToChange(job),
                   let row = versions(for: job) else { return nil }
-            // A copy of the original carries the row's quality but was never compressed at it.
-            let quality = row.shipped?.variant == .original ? nil : row.rowPreset
+            // The original, delivered or left, carries the row's quality but was never made at it.
+            let quality = row.madeAt
             let own = overrides[job.id]?.preset
             var file = QualityChange.File(id: job.id, name: job.url.lastPathComponent,
                                           currentBytes: row.shipped?.bytes ?? row.originalBytes,

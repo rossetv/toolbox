@@ -100,6 +100,11 @@ struct RowVersions: Equatable {
     /// The row's preset (R1): the shipped version's where one exists, else the last attempt's.
     var rowPreset: CompressPreset { shipped?.preset ?? lastAttemptPreset }
 
+    /// The quality the file in use was made at; nil when it is the original.
+    var madeAt: CompressPreset? {
+        shipped.flatMap { $0.variant == .original ? nil : $0.preset }
+    }
+
     /// The popover's radio list in screen order: the file in use, this run's alternative, the
     /// previous version, and the untouched original last.
     ///

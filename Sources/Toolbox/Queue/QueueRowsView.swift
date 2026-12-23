@@ -1082,7 +1082,7 @@ struct QueueRowsView: View {
     private static func changeWords(_ job: ToolJob, model: QueueViewModel,
                                     standing: QualityRun.Standing) -> String? {
         guard let run = model.qualityRun, let row = model.versions(for: job) else { return nil }
-        let now = row.shipped?.variant == .original ? "Original" : row.rowPreset.title
+        let now = row.madeAt?.title ?? "Original"
         switch standing {
         case .changed:
             return run.before[job.id].map { "Now \(now), was \($0.quality?.title ?? "Original")" }

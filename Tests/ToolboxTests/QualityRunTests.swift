@@ -356,6 +356,26 @@ final class QualityRunTests: XCTestCase {
         XCTAssertNil(file.estimates[.maximumQuality])
     }
 
+    func testAFileNeverMadeSmallerIsNamedAsTheOriginalItStillIs() async throws {
+        let env = try env(), model = env.model
+        env.engine.useless = [.balanced, .maximumQuality]
+        model.preset = .balanced
+        model.add(try files(1))
+        model.compress()
+        try await finish(model)
+        func change(to quality: CompressPreset) async throws {
+            await model.changeQuality(to: quality, ids: [id(0, model)])
+            try await finish(model)
+        }
+
+        try await change(to: .maximumQuality)
+        XCTAssertNil(model.qualityFiles().first?.quality)
+
+        try await change(to: .smallestSize)
+        XCTAssertEqual(QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished).meta,
+                       "Now Smallest, was Original")
+    }
+
     // MARK: stopping
 
     /// Three files, those at `own` with a quality of their own, whose change to Smallest is stopped
