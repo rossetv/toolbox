@@ -20,7 +20,7 @@ enum GhostscriptError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .binaryNotFound: return "The bundled Ghostscript binary could not be found."
+        case .binaryNotFound: return "Toolbox was moved or changed. Quit and reopen it."
         case .launchFailed(let msg): return "Ghostscript failed to launch: \(msg)"
         case .timedOut(let seconds):
             return "Ghostscript timed out after \(Int(seconds)) seconds and was terminated."
@@ -335,6 +335,9 @@ struct GhostscriptRunner {
                              control: RunControl) throws -> ProcessResult {
         let fm = FileManager.default
 
+        // The path was found at launch, and the app can be moved or trashed while it is open.
+        guard fm.isExecutableFile(atPath: gsURL.path) else { throw GhostscriptError.binaryNotFound }
+
         // gs's pdfwrite device writes scratch temp files to $TMPDIR; under (deny default) the
         // system temp dir is out of scope, so give gs a private, in-scope scratch directory.
         let scratch = fm.temporaryDirectory
@@ -371,7 +374,7 @@ struct GhostscriptRunner {
         do {
             try process.run()
         } catch {
-            // Foundation closes the write ends itself only for a child that launched.
+            // How far the launch got decides whether Foundation has closed these; closing again is harmless.
             try? outPipe.fileHandleForWriting.close()
             try? errPipe.fileHandleForWriting.close()
             throw GhostscriptError.launchFailed(error.localizedDescription)
