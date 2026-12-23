@@ -267,13 +267,21 @@ struct CompareView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 10) { heading(side); figures(side) }
                     VStack(alignment: .leading, spacing: 1) { heading(side); figures(side) }
                 }
+                // The bar takes the words' place: a taller column would move the page above it.
                 Text(side.detail).themeFont(.meta).foregroundStyle(Theme.Colors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                if let progress = side.progress {
-                    CapsuleProgressBar(fraction: progress).padding(.top, 4)
-                    // A run has its own Cancel, and this one would end both.
-                    if !model.isRunning { LinkButton(title: "Cancel") { model.cancel() } }
-                }
+                    .opacity(side.progress == nil ? 1 : 0)
+                    .overlay(alignment: .leading) {
+                        if let progress = side.progress {
+                            HStack(spacing: Theme.Spacing.small) {
+                                CapsuleProgressBar(fraction: progress)
+                                // A run has its own Cancel, and this one would end both.
+                                if !model.isRunning {
+                                    LinkButton(title: "Cancel", compact: true) { model.cancel() }
+                                }
+                            }
+                        }
+                    }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if let title = side.buttonTitle {
