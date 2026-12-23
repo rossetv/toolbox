@@ -94,17 +94,10 @@ extension QueueViewModel {
     private func priced(_ file: QualityChange.File, _ job: ToolJob) -> QualityChange.File {
         var file = file
         file.isPricing = isPricing(job.id)
-        file.estimates = [:]
-        file.notSmaller = []
-        file.unclear = []
+        file.claims = [:]
         guard !file.isOriginalMissing else { return file }
         for quality in CompressPreset.allCases {
-            switch forecast(for: job, at: quality) {
-            case .bytes(let bytes): file.estimates[quality] = bytes
-            case .notSmaller: file.notSmaller.insert(quality)
-            case .unclear: file.unclear.insert(quality)
-            case nil: break
-            }
+            file.claims[quality] = forecast(for: job, at: quality)
         }
         return file
     }

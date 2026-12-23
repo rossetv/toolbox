@@ -13,7 +13,20 @@ import XCTest
 @MainActor
 final class ForecastAccuracyTests: XCTestCase {
 
-    func testHighQualityForNoisyScansWithASmallestVersionPromisesOnlyWhatARunGives() async throws {
+    func testNoRunGivesMoreThanItsCeilingAndPlainFilesComeOutNearTheirFigures() async throws {
+        let plain = [
+            try scan([noise(0, quality: 0.6)]),
+            try scan((0..<4).map { try noise($0, quality: 0.75) }),
+            try scan((0..<3).map { try letter($0) }),
+            try scan([letter(0)]),
+            try Fixtures.bornDigitalPDF(pages: 40, lines: 40),
+            try Fixtures.bornDigitalPDF(pages: 2, lines: 40),
+        ]
+        let page = try letter(0)
+        // A scan is priced from one page, and Ghostscript stores a picture that repeats only once.
+        // So the figure for these can be far out either way, and only their ceilings are checked.
+        let repeating = [try scan([page, page]), try copies(of: page, count: 2)]
+
         let root = try Fixtures.uniqueURL("cache").deletingLastPathComponent()
         let model = QueueViewModel(
             engine: CompressEngine(runner: try GhostscriptRunner()),
@@ -23,54 +36,119 @@ final class ForecastAccuracyTests: XCTestCase {
             defaults: try XCTUnwrap(UserDefaults(suiteName: "forecast-\(UUID().uuidString)")))
         model.outputFolder = root
         model.preset = .smallestSize
-        model.add([try scan([0.6]), try scan([0.75, 0.75, 0.75, 0.75])])
-        func finish() async throws { try await waitUntil(timeout: 60) { !model.isRunning } }
+        model.add(plain + repeating)
+        let ids = Set(model.jobs.map(\.id))
+        func finish() async throws { try await waitUntil(timeout: 120) { !model.isRunning } }
+        func sizes() throws -> [Int] {
+            try model.jobs.map { job in
+                let row = try XCTUnwrap(model.versions(for: job))
+                return row.shipped?.bytes ?? row.originalBytes
+            }
+        }
+        func price() async throws {
+            model.priceFinishedRows()
+            try await waitUntil(timeout: 120) { model.jobs.allSatisfy { !model.isPricing($0.id) } }
+        }
+        /// Each file's claim at a quality, and the words for all of them.
+        func promises(_ quality: CompressPreset) throws -> [SizeClaim] {
+            let change = model.qualityChange(of: model.qualityFiles(), to: quality, ticked: ids)
+            for row in change.rows where row.outcome == .redo { XCTAssertFalse(row.line.contains("stays"), row.line) }
+            return try model.jobs.map { try XCTUnwrap(model.forecast(for: $0, at: quality), "\(quality)") }
+        }
+
         model.compress()
         try await finish()
-        model.priceFinishedRows()
-        try await waitUntil(timeout: 60) { model.jobs.allSatisfy { !model.isPricing($0.id) } }
-        let promised = model.jobs.map { model.forecast(for: $0, at: .maximumQuality) }
+        let smallest = try sizes()
+        try await price()
+        let balancedFromSmallest = try promises(.balanced), highFromSmallest = try promises(.maximumQuality)
 
-        await model.changeQuality(to: .maximumQuality, ids: Set(model.jobs.map(\.id)))
+        await model.changeQuality(to: .balanced, ids: ids)
         try await finish()
+        let balanced = try sizes()
+        try await price()
+        let smallestFromBalanced = try model.jobs.map { try XCTUnwrap(model.forecast(for: $0, at: .smallestSize)) }
+        let highFromBalanced = try promises(.maximumQuality)
 
-        for (job, forecast) in zip(model.jobs, promised) {
-            let now = try XCTUnwrap(model.versions(for: job)?.shipped).bytes
-            switch try XCTUnwrap(forecast) {
-            case .bytes(let bytes):
-                XCTAssertEqual(Double(bytes), Double(now), accuracy: Double(now) * 0.15)
-            case .unclear:
-                break
-            case .notSmaller:
-                XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .smallestSize, "it stayed")
+        await model.changeQuality(to: .maximumQuality, ids: ids)
+        try await finish()
+        let high = try sizes()
+
+        for (what, claims, actual) in [("Smallest to Balanced", balancedFromSmallest, balanced),
+                                       ("Smallest to High", highFromSmallest, high),
+                                       ("Balanced to Smallest", smallestFromBalanced, smallest),
+                                       ("Balanced to High", highFromBalanced, high)] {
+            var ceilings = SizeTotal(), ceilingFilesGave = 0
+            for (index, (claim, bytes)) in zip(claims, actual).enumerated() {
+                switch claim {
+                case .about(let figure) where index < plain.count:
+                    XCTAssertEqual(Double(figure), Double(bytes), accuracy: Double(bytes) * 0.15, "\(what), file \(index)")
+                case .atMost(let most):
+                    XCTAssertLessThanOrEqual(bytes, most, "\(what), file \(index)")
+                    ceilings.add(claim)
+                    ceilingFilesGave += bytes
+                case .about, .exact: break
+                }
             }
+            // With rough figures in it a total is rough too, and says so.
+            XCTAssertLessThanOrEqual(ceilingFilesGave, ceilings.bytes, what)
+        }
+        XCTAssertGreaterThan(highFromSmallest.filter { if case .atMost = $0 { return true }; return false }.count, 0)
+        XCTAssertGreaterThan(balancedFromSmallest.filter { if case .about = $0 { return true }; return false }.count, 0)
+    }
+
+    // MARK: made-up pages
+
+    private typealias Page = (jpeg: Data, width: Int, height: Int)
+
+    private func noise(_ page: Int, quality: Double) throws -> Page {
+        let side = 1200
+        var rng = Fixtures.RNG(seed: UInt64(page) + 7)
+        return try jpeg(width: side, height: side, quality: quality) { x, y in
+            (Double(x * 190 / side) + rng.next() * 60, Double(y * 190 / side) + rng.next() * 60, 5 + rng.next() * 60)
         }
     }
 
-    private func scan(_ qualities: [Double]) throws -> URL {
-        let noise = 60.0, side = 1200
-        let url = try Fixtures.uniqueURL("noisy-scan.pdf")
+    /// Lines of dark words on pale paper under a blue letterhead, at 100 dpi.
+    private func letter(_ page: Int) throws -> Page {
+        var rng = Fixtures.RNG(seed: UInt64(page) + 7)
+        let ink = (0..<34).map { _ in (0..<110).map { _ in rng.next() < 0.6 } }
+        return try jpeg(width: 850, height: 1100, quality: 0.6) { x, y in
+            let grain = rng.next() * 10
+            if (600..<750).contains(x), (40..<95).contains(y) { return (13 + grain, 76 + grain, 191 + grain) }
+            let line = (y - 130) / 27, letter = (x - 70) / 6
+            let isInk = (0..<34).contains(line) && y >= 130 && (y - 130) % 27 < 11
+                && (0..<110).contains(letter) && x >= 70 && (x - 70) % 6 < 4 && ink[line][letter]
+            let tone = (isInk ? 15 : 240) + grain
+            return (tone, tone, tone)
+        }
+    }
+
+    private func jpeg(width: Int, height: Int, quality: Double,
+                      _ colour: (_ x: Int, _ y: Int) -> (Double, Double, Double)) throws -> Page {
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let (red, green, blue) = colour(x, y), i = (y * width + x) * 4
+                pixels[i] = UInt8(min(255, red))
+                pixels[i + 1] = UInt8(min(255, green))
+                pixels[i + 2] = UInt8(min(255, blue))
+            }
+        }
+        let bitmap = try XCTUnwrap(pixels.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+        })
+        return (try XCTUnwrap(MRCPageEncoder.encodeJPEG(bitmap, quality: quality)).data, width, height)
+    }
+
+    /// Pages that hold the same picture share one copy of it.
+    private func scan(_ pages: [Page]) throws -> URL {
+        let url = try Fixtures.uniqueURL("scan.pdf")
         var media = Fixtures.letter
         let context = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &media, nil))
-        for (page, jpegQuality) in qualities.enumerated() {
-            var rng = Fixtures.RNG(seed: UInt64(page) + 7)
-            var pixels = [UInt8](repeating: 255, count: side * side * 4)
-            for y in 0..<side {
-                for x in 0..<side {
-                    let grain = rng.next() * noise
-                    let i = (y * side + x) * 4
-                    pixels[i] = UInt8(min(255, Double(x * 190 / side) * (noise > 100 ? 0 : 1) + grain))
-                    pixels[i + 1] = UInt8(min(255, Double(y * 190 / side) * (noise > 100 ? 0 : 1) + rng.next() * noise))
-                    pixels[i + 2] = UInt8(min(255, 5 + rng.next() * noise))
-                }
-            }
-            let bitmap = try XCTUnwrap(pixels.withUnsafeMutableBytes {
-                CGContext(data: $0.baseAddress, width: side, height: side, bitsPerComponent: 8,
-                          bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
-                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
-            })
-            let jpeg = try XCTUnwrap(MRCPageEncoder.encodeJPEG(bitmap, quality: jpegQuality))
-            let provider = try XCTUnwrap(CGDataProvider(data: jpeg.data as CFData))
+        for page in pages {
+            let provider = try XCTUnwrap(CGDataProvider(data: page.jpeg as CFData))
             let image = try XCTUnwrap(CGImage(jpegDataProviderSource: provider, decode: nil,
                                               shouldInterpolate: false, intent: .defaultIntent))
             context.beginPDFPage(nil)
@@ -79,5 +157,22 @@ final class ForecastAccuracyTests: XCTestCase {
         }
         context.closePDF()
         return url
+    }
+
+    /// The same picture on every page, stored again for each.
+    private func copies(of page: Page, count: Int) throws -> URL {
+        let numbers = (0..<count).map { 3 + $0 * 3 }
+        let kids = numbers.map { "\($0) 0 R" }.joined(separator: " ")
+        let image = "/Type /XObject /Subtype /Image /Width \(page.width) /Height \(page.height) "
+            + "/BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode"
+        return try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Count \(count) /Kids [ \(kids) ] >>"),
+        ] + numbers.flatMap { number in [
+            Fixtures.rawObject(number, "<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 612 792 ] "
+                + "/Contents \(number + 1) 0 R /Resources << /XObject << /I \(number + 2) 0 R >> >> >>"),
+            Fixtures.rawStream(number + 1, body: Data("q 612 0 0 792 0 0 cm /I Do Q".utf8)),
+            Fixtures.rawStream(number + 2, body: page.jpeg, extraKeys: image),
+        ] }, root: 1, name: "copies.pdf")
     }
 }

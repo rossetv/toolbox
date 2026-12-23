@@ -346,14 +346,15 @@ final class QualityRunTests: XCTestCase {
     }
 
     func testAFileThatWouldComeOutNoSmallerIsToldApartFromOneNotPricedYet() async throws {
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+        let gainsNothing = StubCompressEngine(outcome: .noGain(bytes: 1_000), shippedBytes: 0, runnerUpBytes: 0)
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: gainsNothing)
         try await env.runToDone()
+        XCTAssertEqual(try XCTUnwrap(env.model.qualityFiles().first).claims, [:])
+
         try await env.waitForEveryEstimate()
 
-        let file = try XCTUnwrap(env.model.qualityFiles().first)
-
-        XCTAssertTrue(file.notSmaller.contains(.maximumQuality))
-        XCTAssertNil(file.estimates[.maximumQuality])
+        XCTAssertEqual(try XCTUnwrap(env.model.qualityFiles().first).claims[.maximumQuality],
+                       .atMost(TestSupport.fileSize(env.input)))
     }
 
     func testAFileNeverMadeSmallerIsNamedAsTheOriginalItStillIs() async throws {
@@ -866,8 +867,8 @@ final class QualityRunTests: XCTestCase {
         try await finish(model)
 
         // Estimated at 30 to 50 against Balanced, which came out at `balanced` bytes.
-        let attached = try XCTUnwrap(model.qualityFiles().last?.estimates[.smallestSize])
-        XCTAssertEqual(Double(attached), Double(balanced) * 0.6, accuracy: 2)
+        let attached = try XCTUnwrap(model.qualityFiles().last?.claims[.smallestSize])
+        XCTAssertEqual(Double(attached.bytes), Double(balanced) * 0.6, accuracy: 2)
     }
 
     // MARK: what the history says

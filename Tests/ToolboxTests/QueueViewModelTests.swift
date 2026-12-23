@@ -1223,23 +1223,24 @@ final class QueueViewModelTests: XCTestCase {
                        "an MRC-shipped row crossing to Maximum quality gets the raw gs estimate")
     }
 
-    /// Any prediction at or above the original renders as "may not shrink", never a confident
-    /// number (R16) — the model says so by returning nil.
-    func testPredictionIsWithheldWhenItWouldNotBeatTheOriginal() async throws {
-        // This row takes the RAW-estimate branch, not the scaled one: the shipped version is MRC
-        // (`HeavyEnv` produces `.compressedHeavy`) while `.bornDigital` + `.maximumQuality` gives
-        // `targetWantsMRC == false`, so the paths differ and no calibration is applied. The guard
-        // then fires deterministically because the raw estimate is derived from the REAL fixture,
-        // which is far larger than the 1 kB original the stub reports — so `predicted` cannot be
-        // below `row.originalBytes` whatever the estimator predicts.
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+    /// The sample alone would do for a figure. What the delivered file did against its own takes it
+    /// to nearly the original's size.
+    func testAFigureScaledToNearlyTheOriginalsSizeIsACeiling() async throws {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: ShareAtHighQuality(percent: 70))
         let model = env.model
+        let size = TestSupport.fileSize(env.input)
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: size, after: size * 65 / 100), shippedBytes: size * 65 / 100,
+                  runnerUpBytes: nil)
+        }
         model.preset = .balanced
-        try await env.runToDone()
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
         try await env.waitForEveryEstimate()
 
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNil(model.prediction(for: job, at: .maximumQuality))
+        XCTAssertEqual(model.forecast(for: model.jobs[0], at: .maximumQuality), .atMost(size))
+        XCTAssertNil(model.prediction(for: model.jobs[0], at: .maximumQuality))
     }
 
     /// The third term of R16's path test. The calibration gate is the engine's own `wantsMRC`
@@ -1308,11 +1309,12 @@ final class QueueViewModelTests: XCTestCase {
         try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.forecast(for: job, at: .maximumQuality), .notSmaller)
+        XCTAssertEqual(model.forecast(for: job, at: .maximumQuality),
+                       .atMost(TestSupport.fileSize(env.input)))
     }
 
     /// A 1,200 byte version of a file whose High estimate is `percent` of the original's size.
-    private func forecastAtHighQuality(percent: Int) async throws -> (QueueViewModel.SizeForecast?, Int) {
+    private func forecastAtHighQuality(percent: Int) async throws -> (claim: SizeClaim?, scaled: Int, original: Int) {
         let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: ShareAtHighQuality(percent: percent))
         let model = env.model
         env.stub.script = { _, _ in
@@ -1326,18 +1328,18 @@ final class QueueViewModelTests: XCTestCase {
         // Scaled by what the delivered file did against its own estimate, half the original.
         let size = TestSupport.fileSize(env.input)
         return (model.forecast(for: model.jobs[0], at: .maximumQuality),
-                Int(Double(1_200) / Double(size / 2) * Double(size * percent / 100)))
+                Int(Double(1_200) / Double(size / 2) * Double(size * percent / 100)), size)
     }
 
     /// Anything under the original ships, so a run may well change the file, or may keep it.
-    func testGrowthToNearlyTheOriginalsSizeIsClaimedNeitherWay() async throws {
-        let (forecast, _) = try await forecastAtHighQuality(percent: 95)
-        XCTAssertEqual(forecast, .unclear)
+    func testAnEstimateOfNearlyTheOriginalsSizeIsACeiling() async throws {
+        let forecast = try await forecastAtHighQuality(percent: 95)
+        XCTAssertEqual(forecast.claim, .atMost(forecast.original))
     }
 
     func testGrowthWellShortOfTheOriginalsSizeKeepsItsFigure() async throws {
-        let (forecast, expected) = try await forecastAtHighQuality(percent: 70)
-        guard case .bytes(let bytes)? = forecast else { return XCTFail("\(String(describing: forecast))") }
+        let (forecast, expected, _) = try await forecastAtHighQuality(percent: 70)
+        guard case .about(let bytes)? = forecast else { return XCTFail("\(String(describing: forecast))") }
         XCTAssertEqual(Double(bytes), Double(expected), accuracy: 2)
     }
 

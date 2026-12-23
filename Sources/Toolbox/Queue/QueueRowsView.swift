@@ -849,18 +849,19 @@ struct QueueRowsView: View {
         return parts
     }
 
-    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes".
+    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes", "≤2.2 MB"
+    /// "at most 2.2 megabytes".
     static func spokenSize(_ text: String) -> String {
         var spoken = text
         var prefix = ""
-        if spoken.first == "\u{2248}" {
+        for (sign, words) in [("\u{2248}", "about "), ("\u{2264}", "at most ")] where spoken.hasPrefix(sign) {
             spoken.removeFirst()
-            prefix = "about "
+            prefix = words
         }
         for (short, word) in [(" KB", "kilobyte"), (" MB", "megabyte"), (" GB", "gigabyte")]
         where spoken.hasSuffix(short) {
             let number = String(spoken.dropLast(short.count))
-            spoken = "\(number) \(word)\(number == "1" ? "" : "s")"
+            spoken = "\(number) \(word)\(number.split(separator: " ").last == "1" ? "" : "s")"
         }
         return prefix + spoken
     }

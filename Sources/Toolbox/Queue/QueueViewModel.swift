@@ -3779,17 +3779,9 @@ final class QueueViewModel: ObservableObject {
         !FileManager.default.fileExists(atPath: job.url.path)
     }
 
-    enum SizeForecast: Equatable {
-        case bytes(Int)
-        /// It would not beat the original, which leaves the file as it is.
-        case notSmaller
-        /// Too close to the original to say whether the run would keep the file.
-        case unclear
-    }
-
     /// The row's predicted size at `target`, or nil when no confident number can be given.
     func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
-        if case .bytes(let bytes) = forecast(for: job, at: target) { return bytes }
+        if case .about(let bytes) = forecast(for: job, at: target) { return bytes }
         return nil
     }
 
@@ -3799,16 +3791,16 @@ final class QueueViewModel: ObservableObject {
     /// same path is expected to run again: the row's `rebuildScan` opt-out, `.scanColour` and a
     /// preset other than `.maximumQuality`. A ratio learned on one path does not transfer to the
     /// other.
-    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeForecast? {
+    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeClaim? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
               let row = versions(for: job) else { return nil }
-        // A sample that gained nothing gives the original's own size, which no scaling may turn
-        // into a gain.
-        let original = row.shipped?.source?.size ?? row.originalBytes
-        guard raw < original else { return .notSmaller }
+        // The original may have grown since it was last compressed, and an estimate is never above it.
+        let original = max(row.shipped?.source?.size ?? row.originalBytes, raw)
+        let unscaled = SizeClaim(estimate: raw, scaled: raw, original: original)
+        // No scaling makes a figure of it.
+        if case .atMost = unscaled { return unscaled }
 
-        var predicted = raw
         if let shipped = row.shipped,
            // A shipped `.original` is the untouched input, not an engine result — there is no
            // observed ratio in it to calibrate with.
@@ -3829,16 +3821,11 @@ final class QueueViewModel: ObservableObject {
                 // Qualities are measured one at a time: the shipped one's figure may still be coming.
                 guard let baseline = analysis.estimates[shipped.preset]?.predictedBytes,
                       baseline > 0 else { return nil }
-                predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
+                let scaled = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
+                return SizeClaim(estimate: raw, scaled: scaled, original: original)
             }
         }
-        // A prediction that does not beat the original is never shown as a confident number.
-        guard predicted < row.originalBytes else { return .notSmaller }
-        // Anything under the original ships, so growth to within an estimate's error of it,
-        // 15 per cent, may or may not happen.
-        let isGrowth = predicted > row.shipped?.bytes ?? row.originalBytes
-        let isNearlyOriginal = max(raw, predicted) >= original - original * 15 / 100
-        return isGrowth && isNearlyOriginal ? .unclear : .bytes(predicted)
+        return unscaled
     }
 
     // MARK: heavy-version switch (R8–R11)
