@@ -257,9 +257,10 @@ extension PDFDocument {
 
     /// Whether `dictionary` is a tag: its parents, one after another, end at `root`.
     private static func isTag(_ dictionary: CGPDFDictionaryRef, under root: CGPDFDictionaryRef) -> Bool {
-        // A page is none, wherever its /P leads.
+        // A page, or a group of pages, is none, wherever its /P leads.
         var type: UnsafePointer<CChar>?
-        if CGPDFDictionaryGetName(dictionary, "Type", &type), let type, strcmp(type, "Page") == 0 { return false }
+        if CGPDFDictionaryGetName(dictionary, "Type", &type), let type,
+           strcmp(type, "Page") == 0 || strcmp(type, "Pages") == 0 { return false }
         var node = dictionary
         for _ in 0..<1000 {   // damaged ones may be their own parents
             var parent: CGPDFDictionaryRef?

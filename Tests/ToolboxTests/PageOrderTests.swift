@@ -124,6 +124,17 @@ final class PageOrderTests: XCTestCase {
         let none = try XCTUnwrap(PDFDocument(url: Self.associating()))
         let source = try XCTUnwrap(PDFDocument(url: Self.associating(Self.tagged, page: "/P 15 0 R \(Self.note)")))
         XCTAssertFalse(none.keepsAttachedFiles(of: source))
+
+        // Nor is the node above it, which alone leads to the page.
+        let above = try Fixtures.rawPDF([
+            Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R \(Self.tagged.replacingOccurrences(of: "13 0", with: "5 0")) >>"),
+            Fixtures.rawObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /P 5 0 R >>"),
+            Fixtures.rawObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \(Self.note) >>"),
+            Fixtures.rawObject(5, "<< /Type /StructTreeRoot >>"),
+            Fixtures.rawObject(6, "<< /Type /Filespec /F (a.txt) /EF << /F 7 0 R >> >>"),
+            Fixtures.rawStream(7, body: Data("kept".utf8)),
+        ], root: 1, name: "above.pdf")
+        XCTAssertFalse(none.keepsAttachedFiles(of: try XCTUnwrap(PDFDocument(url: above))), "the node above")
     }
 
     // MARK: a search given up, as one through very long arrays is before macOS 26
