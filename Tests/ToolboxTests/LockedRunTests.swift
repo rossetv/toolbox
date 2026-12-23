@@ -176,6 +176,13 @@ final class LockedRunTests: XCTestCase {
             await assertFails(source, engine: try engine(writing: result), reason)
             try assertNothingLeft(reason)
         }
+        let associated = try LockedFixtures.adding([
+            (1, "<< /Type /Catalog /Pages 2 0 R /AF [50 0 R] >>"),
+            (50, "<< /Type /Filespec /F (a.txt) /EF << /F 51 0 R >> >>"),
+            (51, "<< /Type /EmbeddedFile /Length 4 >>\nstream\nkept\nendstream"),
+        ], to: padded(locked))
+        await assertFails(associated, engine: try engine(writing: locked), "files attached")
+        try assertNothingLeft("only associated")
     }
 
     func testACancelLeavesNothing() async throws {
