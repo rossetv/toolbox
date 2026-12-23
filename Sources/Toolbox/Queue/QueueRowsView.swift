@@ -1090,7 +1090,7 @@ struct QueueRowsView: View {
         case .notReached: return "Not reached, still \(now)"
         case .stayed:
             return model.isOriginalMissing(for: job)
-                ? "The original was moved or deleted, so it's still \(now)" : "Stayed \(now)"
+                ? "The original was moved or deleted. It's still \(now)" : "Stayed \(now)"
         case .waiting: return "Waiting. Still \(now)"
         case .remaking, .failed: return nil
         }

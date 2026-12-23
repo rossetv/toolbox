@@ -67,7 +67,7 @@ final class QualityRowTests: XCTestCase {
 
         try await change(env, [0, 1])
 
-        XCTAssertEqual(row(1, env).meta, "The original was moved or deleted, so it's still Balanced")
+        XCTAssertEqual(row(1, env).meta, "The original was moved or deleted. It's still Balanced")
     }
 
     func testAChangeAtWorkListsItsOwnFilesAndSaysWhereEachStands() async throws {

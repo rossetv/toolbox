@@ -78,7 +78,8 @@ struct QualityPopover: View {
                             estimates: estimates,
                             inputBytes: fileSize(of: job.url),
                             isEstimating: analysis?.isFinal != true,
-                            runsAt: Set(runsAt),
+                            // A finished file without its original cannot be made again.
+                            runsAt: current != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
                             currentBytes: current)
         }
     }

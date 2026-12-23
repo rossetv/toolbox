@@ -3253,7 +3253,10 @@ final class QueueViewModel: ObservableObject {
                     noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
                         ?? "Recompress failed — kept your \(title) version")
                 } else {
-                    noteKept(plan.id, why ?? "Recompress failed.")
+                    // With the saved file gone, "your file" can only be read as that one.
+                    noteKept(plan.id, why?.replacingOccurrences(of: "Your file is unchanged.",
+                                                                with: "Your original is unchanged.")
+                        ?? "Recompress failed.")
                 }
             } else {
                 recompressErrors[plan.id] = why.map {
@@ -3796,6 +3799,9 @@ final class QueueViewModel: ObservableObject {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
               let row = versions(for: job) else { return nil }
+        // A sample that gained nothing gives the original's own size, which no scaling may turn
+        // into a gain.
+        guard raw < row.shipped?.source?.size ?? row.originalBytes else { return .notSmaller }
 
         var predicted = raw
         if let shipped = row.shipped,

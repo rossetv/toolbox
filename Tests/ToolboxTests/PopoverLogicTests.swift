@@ -98,6 +98,18 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(running(), 1)
     }
 
+    func testAFinishedFileWhoseOriginalHasGoneIsCountedAtTheSizeItHas() async throws {
+        let env = try HeavyEnv(before: 50_000_000)
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
+        try FileManager.default.removeItem(at: env.input)
+
+        let rows = QualityPopover.rows(for: env.model)
+
+        XCTAssertEqual(CompressPreset.allCases.map { QualityPopover.batchTotal(rows: rows, candidate: $0) },
+                       Array(repeating: HeavyEnv.heavyBytes, count: 3))
+    }
+
     /// Such a file never gets an estimate, so counting it would hide every total for good.
     func testQualityPopoverLeavesOutFilesThatWillNotRun() async throws {
         let env = try HeavyEnv()

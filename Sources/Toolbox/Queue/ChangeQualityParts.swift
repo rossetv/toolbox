@@ -165,7 +165,8 @@ struct ChangeQualityRow: View {
         var parts = isTickable ? [row.isTicked ? "Ticked" : "Not ticked"] : []
         parts.append(QueueRowsView.spokenSize(row.currentSize))
         if let newSize = row.newSize {
-            parts.append(row.hasNewFigure ? "\(QueueRowsView.spokenSize(newSize)) after" : newSize)
+            parts.append(row.hasNewFigure ? "\(QueueRowsView.spokenSize(newSize)) after"
+                         : newSize == "Not known" ? "new size not known" : newSize)
         }
         return parts.joined(separator: ", ")
     }
