@@ -176,13 +176,22 @@ final class LockedRunTests: XCTestCase {
             await assertFails(source, engine: try engine(writing: result), reason)
             try assertNothingLeft(reason)
         }
-        let associated = try LockedFixtures.adding([
+        let holders: [(Int, String)] = [
             (1, "<< /Type /Catalog /Pages 2 0 R /AF [50 0 R] >>"),
-            (50, "<< /Type /Filespec /F (a.txt) /EF << /F 51 0 R >> >>"),
-            (51, "<< /Type /EmbeddedFile /Length 4 >>\nstream\nkept\nendstream"),
-        ], to: padded(locked))
-        await assertFails(associated, engine: try engine(writing: locked), "files attached")
-        try assertNothingLeft("only associated")
+            (5, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 6 0 R /AF [50 0 R] "
+                + "/Resources << /Font << /F 3 0 R >> /XObject << /I 4 0 R >> >> >>"),
+            (4, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+                + "/AF [50 0 R] /Length 1 >>\nstream\n-\nendstream"),
+        ]
+        for holder in holders {
+            let associated = try LockedFixtures.adding([
+                holder,
+                (50, "<< /Type /Filespec /F (a.txt) /EF << /F 51 0 R >> >>"),
+                (51, "<< /Type /EmbeddedFile /Length 4 >>\nstream\nkept\nendstream"),
+            ], to: padded(locked))
+            await assertFails(associated, engine: try engine(writing: locked), "files attached")
+            try assertNothingLeft("only associated, by object \(holder.0)")
+        }
     }
 
     func testACancelLeavesNothing() async throws {

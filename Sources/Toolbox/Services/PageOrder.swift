@@ -73,7 +73,7 @@ extension PDFDocument {
         return CGPDFDictionaryGetDictionary(catalog, "Collection", &collection)
     }
 
-    /// How many files are attached to the document as a whole (not through an annotation on a page).
+    /// How many files are attached to the document as a whole (not through a page or anything on it).
     var attachedFileCount: Int {
         Self.holdingFiles(fileSpecifications)
     }
@@ -84,31 +84,49 @@ extension PDFDocument {
 
     /// False when an attached file is larger than `keepsAttachedFiles` will compare.
     func canCompareAttachedFiles(largest: Int = largestComparedFile) -> Bool {
-        attachedFileDigests(largest: largest) != nil
+        (try? attachedFileDigests(largest: largest, maxSearchWork: Self.maxSearchWork)) != nil
     }
 
     static var largestComparedFile: Int { 200_000_000 }
 
-    /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
-    /// document byte for byte. Ghostscript can cut one short and still report success.
+    /// The most one search for attached files may spend reading arrays, counted as
+    /// `AddedTextGuard.maxArrayWork` is. Half of that, as source and result are each searched.
+    static var maxSearchWork: Int { AddedTextGuard.maxArrayWork / 2 }
+
+    /// Whether every file attached to `source`, as a whole, as a note on a page or by association with
+    /// any object but a tag, is in this document byte for byte. Ghostscript can cut one short, or drop it, and
+    /// still report success.
+    ///
+    /// Throws `CompressError.validationFailed` when a document holds too much to search, as nothing is
+    /// then known about its files.
     ///
     /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
     ///   bytes than this counts as not kept.
-    func keepsAttachedFiles(of source: PDFDocument, largest: Int = largestComparedFile) -> Bool {
+    func hasEveryAttachedFile(of source: PDFDocument, largest: Int = largestComparedFile,
+                              maxSearchWork: Int = maxSearchWork) throws -> Bool {
+        // The source is searched before its lists are read, as the search gives up on a long one.
         // Only the listed ones are counted: a file can be associated as well, by an entry of its own, and
         // is whole when its contents are here.
-        guard Self.holdingFiles(listedSpecifications) >= Self.holdingFiles(source.listedSpecifications),
-              let expected = source.attachedFileDigests(largest: largest) else { return false }
-        return expected.isEmpty
-            || attachedFileDigests(largest: largest).map(expected.isSubset) == true
+        guard let expected = try source.attachedFileDigests(largest: largest, maxSearchWork: maxSearchWork),
+              Self.holdingFiles(listedSpecifications) >= Self.holdingFiles(source.listedSpecifications)
+        else { return false }
+        return try expected.isEmpty
+            || attachedFileDigests(largest: largest, maxSearchWork: maxSearchWork).map(expected.isSubset) == true
+    }
+
+    /// `hasEveryAttachedFile`, to say why a result was refused: a search given up names no lost file.
+    func keepsAttachedFiles(of source: PDFDocument, largest: Int = largestComparedFile,
+                            maxSearchWork: Int = maxSearchWork) -> Bool {
+        (try? hasEveryAttachedFile(of: source, largest: largest, maxSearchWork: maxSearchWork)) ?? true
     }
 
     /// One digest for each different attached file, read one at a time as they can be large. Nil
     /// when one is larger than `largest`.
-    private func attachedFileDigests(largest: Int) -> Set<Data>? {
+    private func attachedFileDigests(largest: Int, maxSearchWork: Int) throws -> Set<Data>? {
         var digests: Set<Data> = []
         var seen: Set<CGPDFStreamRef> = []
-        for stream in (fileSpecifications + noteSpecifications).flatMap(Self.fileStreams)
+        let reached = try reachedSpecifications(maxSearchWork: maxSearchWork)
+        for stream in (reached + listedSpecifications).flatMap(Self.fileStreams)
         where seen.insert(stream).inserted {
             let small = autoreleasepool { () -> Bool in
                 // The size the file states, where it does, saves unpacking one that is too large.
@@ -143,16 +161,122 @@ extension PDFDocument {
     private var fileSpecifications: [CGPDFDictionaryRef] {
         let listed = listedSpecifications
         var seen = Set(listed)
-        return listed + associatedSpecifications.filter { seen.insert($0).inserted }
+        // Those the catalogue associates with the document need not be listed among its attached files.
+        let associated = documentRef?.catalog.map { Self.specifications(in: $0, key: "AF") } ?? []
+        return listed + associated.filter { seen.insert($0).inserted }
     }
 
-    /// Those the catalogue associates with the document. They need not be listed among its attached files.
-    private var associatedSpecifications: [CGPDFDictionaryRef] {
+    /// Those of the attachment notes on the pages, and those associated with any object: the
+    /// catalogue, a page, an image and so on. Not with a tag, as compressing drops the tags as a whole,
+    /// and reading those of a long document takes much memory. One search finds both, as reading a long
+    /// array is slow before macOS 26.
+    private func reachedSpecifications(maxSearchWork: Int) throws -> [CGPDFDictionaryRef] {
         guard let catalog = documentRef?.catalog else { return [] }
+        var specifications: [CGPDFDictionaryRef] = []
+        // Objects refer back to each other, so each is read once. A list of what is left to read, as
+        // recursion could run out of stack.
+        var seenDictionaries: Set<CGPDFDictionaryRef> = [catalog]
+        var seenArrays: Set<CGPDFArrayRef> = []
+        var dictionaries = [catalog]
+        var arrays: [CGPDFArrayRef] = []
+        // The dictionaries in each array, by their place, so that the pages and their notes are found
+        // without reading an array a second time.
+        var held: [CGPDFArrayRef: [Int: CGPDFDictionaryRef]] = [:]
+        var workLeft = maxSearchWork
+        var tooMuch = false
+        var tags: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(catalog, "StructTreeRoot", &tags), let tags { seenDictionaries.insert(tags) }
+
+        func add(_ value: CGPDFObjectRef) {
+            switch CGPDFObjectGetType(value) {
+            case .dictionary:
+                var dictionary: CGPDFDictionaryRef?
+                if CGPDFObjectGetValue(value, .dictionary, &dictionary), let dictionary,
+                   seenDictionaries.insert(dictionary).inserted { dictionaries.append(dictionary) }
+            case .stream:
+                var stream: CGPDFStreamRef?
+                if CGPDFObjectGetValue(value, .stream, &stream), let stream,
+                   let dictionary = CGPDFStreamGetDictionary(stream),
+                   seenDictionaries.insert(dictionary).inserted { dictionaries.append(dictionary) }
+            case .array:
+                var array: CGPDFArrayRef?
+                if CGPDFObjectGetValue(value, .array, &array), let array,
+                   seenArrays.insert(array).inserted { arrays.append(array) }
+            default:
+                break
+            }
+        }
+        while !tooMuch {
+            if let dictionary = dictionaries.popLast() {
+                // A bookmark or a link can lead to a tag past the root.
+                if let tags, Self.isTag(dictionary, under: tags) { continue }
+                CGPDFDictionaryApplyBlock(dictionary, { key, value, _ -> Bool in
+                    var list: CGPDFArrayRef?
+                    CGPDFObjectGetValue(value, .array, &list)
+                    // The second is for a stretch of a page's content.
+                    if strcmp(key, "AF") == 0 || strcmp(key, "MCAF") == 0 {
+                        // Read here as well as in its turn.
+                        if let list, !AddedTextGuard.canRead(CGPDFArrayGetCount(list), within: &workLeft) {
+                            tooMuch = true
+                            return false
+                        }
+                        specifications += Self.specifications(in: dictionary, key: String(cString: key))
+                    }
+                    add(value)
+                    return true
+                }, nil)
+            } else if let array = arrays.popLast() {
+                guard AddedTextGuard.canRead(CGPDFArrayGetCount(array), within: &workLeft) else { break }
+                CGPDFArrayApplyBlock(array, { index, value, _ -> Bool in
+                    var entry: CGPDFDictionaryRef?
+                    if CGPDFObjectGetValue(value, .dictionary, &entry), let entry {
+                        held[array, default: [:]][index] = entry
+                    }
+                    add(value)
+                    return true
+                }, nil)
+            } else {
+                // A tree that disagrees with the page count is left to the lookup by number.
+                let leaves = pageTreeLeaves { held[$0]?[$1] }
+                let pages = leaves?.count == pageCount ? leaves ?? [] : (0..<pageCount).compactMap {
+                    documentRef?.page(at: $0 + 1)?.dictionary
+                }
+                for page in pages {
+                    var notes: CGPDFArrayRef?
+                    guard CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
+                    for note in (held[notes] ?? [:]).values {
+                        var file: CGPDFDictionaryRef?
+                        if CGPDFDictionaryGetDictionary(note, "FS", &file), let file { specifications.append(file) }
+                    }
+                }
+                return specifications
+            }
+        }
+        throw CompressError.validationFailed
+    }
+
+    /// Whether `dictionary` is a tag: its parents, one after another, end at `root`.
+    private static func isTag(_ dictionary: CGPDFDictionaryRef, under root: CGPDFDictionaryRef) -> Bool {
+        // A page, or a group of pages, is none, wherever its /P leads.
+        var type: UnsafePointer<CChar>?
+        if CGPDFDictionaryGetName(dictionary, "Type", &type), let type,
+           strcmp(type, "Page") == 0 || strcmp(type, "Pages") == 0 { return false }
+        var node = dictionary
+        for _ in 0..<1000 {   // damaged ones may be their own parents
+            var parent: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(node, "P", &parent), let parent else { return false }
+            if parent == root { return true }
+            node = parent
+        }
+        return false
+    }
+
+    /// The file specifications `dictionary` has under `key`: one, or a list.
+    private static func specifications(in dictionary: CGPDFDictionaryRef, key: String) -> [CGPDFDictionaryRef] {
         var single: CGPDFDictionaryRef?
-        if CGPDFDictionaryGetDictionary(catalog, "AF", &single), let single { return [single] }
+        if CGPDFDictionaryGetDictionary(dictionary, key, &single), let single { return [single] }
         var several: CGPDFArrayRef?
-        guard CGPDFDictionaryGetArray(catalog, "AF", &several), let several else { return [] }
+        guard CGPDFDictionaryGetArray(dictionary, key, &several), let several else { return [] }
         return (0..<CGPDFArrayGetCount(several)).compactMap { index in
             var specification: CGPDFDictionaryRef?
             return CGPDFArrayGetDictionary(several, index, &specification) ? specification : nil
@@ -192,30 +316,6 @@ extension PDFDocument {
         return specifications
     }
 
-    /// The file specifications of the attachment notes on the pages.
-    private var noteSpecifications: [CGPDFDictionaryRef] {
-        // Looking each page up by its number is slow in a long flat tree, so the tree is walked once.
-        // The lookup is left for a tree that disagrees with the page count.
-        let leaves = pageTreeLeaves()
-        let pages = leaves?.count == pageCount ? leaves ?? [] : (0..<pageCount).compactMap {
-            documentRef?.page(at: $0 + 1)?.dictionary
-        }
-        var specifications: [CGPDFDictionaryRef] = []
-        for page in pages {
-            var notes: CGPDFArrayRef?
-            guard CGPDFDictionaryGetArray(page, "Annots", &notes), let notes else { continue }
-            for index in 0..<CGPDFArrayGetCount(notes) {
-                var note: CGPDFDictionaryRef?
-                var specification: CGPDFDictionaryRef?
-                if CGPDFArrayGetDictionary(notes, index, &note), let note,
-                   CGPDFDictionaryGetDictionary(note, "FS", &specification), let specification {
-                    specifications.append(specification)
-                }
-            }
-        }
-        return specifications
-    }
-
     /// The files a specification holds. An entry pointing at nothing holds none.
     private static func fileStreams(of specification: CGPDFDictionaryRef) -> [CGPDFStreamRef] {
         var contents: CGPDFDictionaryRef?
@@ -229,7 +329,14 @@ extension PDFDocument {
     /// The page dictionaries in page-tree order, or nil when the tree cannot be read. It stops at the
     /// first page beyond `pageCount`, so a longer result means the tree holds more. The same node
     /// may legally appear twice, so cycles are stopped by the limits, not by remembering nodes.
-    private func pageTreeLeaves() -> [CGPDFDictionaryRef]? {
+    ///
+    /// - Parameter kid: reads one entry of a `/Kids` array, for a caller that has read them already.
+    private func pageTreeLeaves(
+        kid: (CGPDFArrayRef, Int) -> CGPDFDictionaryRef? = { kids, index in
+            var kid: CGPDFDictionaryRef?
+            return CGPDFArrayGetDictionary(kids, index, &kid) ? kid : nil
+        }
+    ) -> [CGPDFDictionaryRef]? {
         let count = pageCount
         var root: CGPDFDictionaryRef?
         guard let catalog = documentRef?.catalog,
@@ -253,9 +360,7 @@ extension PDFDocument {
                 return leaves.count <= count
             }
             for index in 0..<CGPDFArrayGetCount(kids) {
-                var kid: CGPDFDictionaryRef?
-                guard CGPDFArrayGetDictionary(kids, index, &kid), let kid,
-                      collect(kid, depth: depth + 1) else { return false }
+                guard let child = kid(kids, index), collect(child, depth: depth + 1) else { return false }
             }
             return true
         }

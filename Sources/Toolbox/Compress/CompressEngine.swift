@@ -729,7 +729,7 @@ struct CompressEngine {
 
             // `binarise` applies the near-bilevel gate itself and returns nil when the page fails
             // it, so calling `isNearBilevel` first would only repeat the same full-bitmap scan.
-            guard let bitmap = BilevelScan.binarise(rendered),
+            guard let bitmap = BilevelScan.binarise(rendered, dpi: maxDimension / longestSide * 72),
                   let binarised = bitmap.cgImage,
                   let encoded = CCITTEncoder.encode(binarised) else { return nil }
 

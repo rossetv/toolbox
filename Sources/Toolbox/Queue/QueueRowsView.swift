@@ -1245,7 +1245,8 @@ struct QueueRowsView: View {
             else if case .start(let title) = model.settled.nextStep { start = title }
             return (degradedWords(outcome, hasNewFile: hasNewFile,
                                   canStillBeRead: model.standing(of: job) == .notRead,
-                                  readQueued: model.queuedReads.contains(job.id), start: start), true)
+                                  readQueued: model.queuedReads.contains(job.id), start: start,
+                                  refusal: model.attachmentRefusals[job.id]), true)
         }
         guard hasNewFile else {
             let isReadable = outcome.compress == nil && outcome.ocr == .alreadySearchable
@@ -1288,7 +1289,7 @@ struct QueueRowsView: View {
 
     /// Finished rows where one of the two legs did not do its part (spec §6.5/§7).
     private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool,
-                                      readQueued: Bool, start: String?) -> String {
+                                      readQueued: Bool, start: String?, refusal: String?) -> String {
         if outcome.compress == .skipped(problem: .compressTimedOut) {
             switch outcome.ocr {
             case .added: return tookTooLongButRead
@@ -1300,6 +1301,8 @@ struct QueueRowsView: View {
             }
         }
         if case .skipped = outcome.compress {
+            // With no new file, why there is none matters more than what the read found.
+            if !hasNewFile, let refusal { return refusal }
             switch outcome.ocr {
             case .added: return "Now searchable, but couldn't be made smaller"
             case .alreadySearchable: return "Already searchable, but couldn't be made smaller"
@@ -1356,8 +1359,13 @@ struct QueueRowsView: View {
         // A switch that lost its file: the message says where the file is, so it is never cut, and
         // starting again would discard what it points to.
         let isLost = model.switchFailures[job.id] != nil
-        // With text alone asked for, another try could only be refused again.
-        let isFutile = TextOnLockedFileError.isMessage(message) && !model.effectiveVerbs(for: job.id).compress
+        // Another try on the same settings could only be refused again.
+        let verbs = model.effectiveVerbs(for: job.id)
+        // Only a file that isn't protected gets its text when compressing is refused.
+        let isProtected = model.password(for: job.id) != nil || model.inspections[job.id]?.keepsLimits == true
+        let isFutile = TextOnLockedFileError.isMessage(message) && !verbs.compress
+            || [AttachedFilesError().errorDescription, AttachmentTooLargeError().errorDescription].contains(message)
+                && verbs.compress && (!verbs.ocr || isProtected)
         var retry: RowDescriptor.RowAction?
         if isLost || isFutile {
             retry = nil

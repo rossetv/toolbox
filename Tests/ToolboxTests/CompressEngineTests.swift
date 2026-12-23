@@ -266,7 +266,8 @@ final class CompressEngineTests: XCTestCase {
     /// An engine whose gs run yields a smaller, valid result, so delivery is what gets exercised.
     private func deliveringEngine() throws -> (CompressEngine, URL) {
         let input = try Fixtures.bornDigitalPDF(pages: 1)
-        let smaller = try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1, lines: 6))
+        let smaller = try Data(contentsOf: input)
+        try (smaller + Data("\n%\(String(repeating: "x", count: 500))\n".utf8)).write(to: input)
         return (CompressEngine(runner: RecordingRunner(bytes: smaller)), input)
     }
 
@@ -742,11 +743,19 @@ extension CompressEngineTests {
     /// An empty group holds no page, and a page need not say that it is one.
     func testEmptyPageGroupsAreNotCountedAsPages() async throws {
         let input = try Fixtures.emptyPageGroupsPDF()
-        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
         let output = input.deletingLastPathComponent().appendingPathComponent("groups-out.pdf")
 
         // Not through Ghostscript, which cannot read a page without a `/Type`.
         let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)))
+        guard #available(macOS 26, *) else {
+            // Here Core Graphics cannot open a tree with a group that has no `/Kids`.
+            do {
+                _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                XCTFail("a file that cannot be opened was delivered")
+            } catch CompressError.corrupt {}
+            return
+        }
+        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
         _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
     }
 
@@ -773,9 +782,31 @@ extension CompressEngineTests {
         try await assertLeftForItsAttachedFiles(PageOrderTests.associating("/AF [6 0 R]"), engine: makeEngine())
     }
 
+    func testAFileAttachedOnlyToAPageOrAnImageIsNeverLost() async throws {
+        for input in [try PageOrderTests.associating(page: "/AF [6 0 R]"), try PageOrderTests.associating(image: "/AF [6 0 R]")] {
+            try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+        }
+    }
+
+    /// As with the MathML of a formula. Ghostscript drops the whole tag tree: were it kept, its files would
+    /// have to be too.
+    func testAFileOnlyTheTagsHoldDoesNotStopADelivery() async throws {
+        for preset in CompressPreset.allCases {
+            let input = try PageOrderTests.associating(PageOrderTests.tagged)
+            let output = input.deletingLastPathComponent().appendingPathComponent("tagged-out.pdf")
+
+            let outcome = try await makeEngine().compress(input, preset: preset, to: output) { _ in }
+
+            guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+            let catalog = try XCTUnwrap(PDFDocument(url: output)?.documentRef?.catalog)
+            var tags: CGPDFObjectRef?
+            XCTAssertFalse(CGPDFDictionaryGetObject(catalog, "StructTreeRoot", &tags), "\(preset)")
+        }
+    }
+
     /// As in an electronic invoice, whose one file is listed both ways.
     func testAnAssociatedFileThatIsAlsoListedIsDelivered() async throws {
-        let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)")
+        let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)", page: "/AF [6 0 R]")
         let output = input.deletingLastPathComponent().appendingPathComponent("invoice-out.pdf")
 
         let outcome = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
@@ -906,11 +937,9 @@ extension CompressEngineTests {
         XCTAssertNotNil(rebuild.range(of: ccitt),
                         "Rung 2 must win the race against a large gs candidate and ship CCITT")
 
-        // (b) gs stubbed to a valid, ink-compatible, non-CCITT PDF SMALLER than that CCITT rebuild
-        //     but still smaller than the input. `OutputValidator` checks page count + per-page ink
-        //     ratio (not visual identity), so a small born-digital page with comparable ink passes
-        //     as the gs delivery. The rebuild (larger) must lose the race; gs must ship.
-        let gsCandidate = try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1))
+        // (b) gs stubbed to a valid non-CCITT PDF of the same page, SMALLER than that CCITT rebuild
+        //     and than the input. The rebuild (larger) must lose the race; gs must ship.
+        let gsCandidate = try TestSupport.tinyValidPDF(matching: scan)
         XCTAssertLessThan(gsCandidate.count, rebuild.count,
                           "precondition: the gs candidate is smaller than the CCITT rebuild")
         XCTAssertLessThan(gsCandidate.count, TestSupport.fileSize(scan),

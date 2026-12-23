@@ -1141,6 +1141,35 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(titles(row(RowProblem.unreadableMessage)), [nil, "Skip"], "it will be as damaged next time")
     }
 
+    func testAFileRefusedForItsAttachedFilesIsTriedAgainOnlyWhenTextWouldNowBeAdded() {
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+        var job = ToolJob(url: URL(fileURLWithPath: "/tmp/a.pdf"))
+        model.compressOn = true
+
+        for message in [AttachedFilesError().localizedDescription, AttachmentTooLargeError().localizedDescription] {
+            job.state = .failed(message)
+            for (ocr, offered) in [(false, [nil, "Skip"]), (true, ["Try Again", "Skip"])] {
+                model.ocrOn = ocr
+                XCTAssertEqual(titles(QueueRowsView.describe(job: job, model: model, state: .problems)), offered,
+                               "\(message) with text asked for: \(ocr)")
+            }
+        }
+    }
+
+    func testAProtectedFileRefusedForItsAttachedFilesGetsNoTextSoIsNotTriedAgain() async throws {
+        let model = try lockedModel()
+        model.compressOn = true
+        model.ocrOn = true
+        let limited = try await add(LockedFixtures.pdf(user: ""), to: model)
+        let locked = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(locked.id, with: password)
+
+        for var job in [limited, locked] {
+            job.state = .failed(AttachedFilesError().localizedDescription)
+            XCTAssertEqual(titles(QueueRowsView.describe(job: job, model: model, state: .problems)), [nil, "Skip"])
+        }
+    }
+
     func testAnyRowCanBeRemovedUnlessItIsAtWork() async throws {
         let env = try HeavyEnv()
         let done = try await env.runToDone()

@@ -617,6 +617,55 @@ final class QueuePassTests: XCTestCase {
         }
     }
 
+    func testAFileWithAttachedFilesStillGetsItsText() async throws {
+        let (env, _) = try env(added)
+        env.stub.throwOnCall = 1
+        env.stub.errorToThrow = AttachedFilesError()
+        let model = env.model
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let delivered = try XCTUnwrap(try job(model, id).resultURL)
+        XCTAssertTrue(delivered.lastPathComponent.hasSuffix("-ocr.pdf"), delivered.lastPathComponent)
+        let row = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished)
+        XCTAssertEqual(row.meta, "Now searchable, but couldn't be made smaller")
+    }
+
+    func testAFileWithAnAttachmentTooLargeToCheckStillGetsItsText() async throws {
+        let (env, _) = try env(added)
+        env.stub.throwOnCall = 1
+        env.stub.errorToThrow = AttachmentTooLargeError()
+        let id = try await env.addRow()
+
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let delivered = try XCTUnwrap(try job(env.model, id).resultURL)
+        XCTAssertTrue(delivered.lastPathComponent.hasSuffix("-ocr.pdf"), delivered.lastPathComponent)
+    }
+
+    func testARowRefusedForItsAttachmentsKeepsTheReasonWhenNoTextCanBeAdded() async throws {
+        let refusals: [any LocalizedError] = [AttachedFilesError(), AttachmentTooLargeError()]
+        for refusal in refusals {
+            for document in [alreadySearchable, tooFaint, allLossy] {
+                let (env, _) = try env(document)
+                env.stub.throwOnCall = 1
+                env.stub.errorToThrow = refusal
+                let id = try await env.addRow()
+
+                env.model.compress()
+                try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+                let row = QueueRowsView.describe(job: try job(env.model, id), model: env.model, state: .finished)
+                XCTAssertEqual(row.meta, refusal.errorDescription)
+                XCTAssertNil(row.retry)
+                XCTAssertNil(row.trailing.actions.button)
+            }
+        }
+    }
+
     /// `.alreadySearchable` on the rescue leg delivers nothing: the `-ocr` reservation goes back and
     /// the row keeps the compress failure's own warn disposition.
     func testRescueAlreadySearchableShipsNothing() async throws {

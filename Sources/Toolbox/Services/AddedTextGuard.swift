@@ -25,6 +25,12 @@ struct AddedTextGuard {
     static let maxContainers = 1_000_000
     /// Most entries compared. A crafted file can have one large array compared many times over.
     static let maxValues = 20_000_000
+    /// Most spent reading arrays in both files, each read costing its length squared: before macOS 26
+    /// an entry takes longer to read the further in it is, and this stops at about a minute.
+    static var maxArrayWork: Int {
+        if #available(macOS 26, *) { return .max }
+        return 40_000_000_000
+    }
 
     /// A page that was given text.
     struct Page {
@@ -48,6 +54,7 @@ struct AddedTextGuard {
     private var seen: Set<Pair<CGPDFDictionaryRef>> = []
     private var seenArrays: Set<Pair<CGPDFArrayRef>> = []
     private var valuesLeft = maxValues
+    private var arrayWorkLeft: Int
     private let containerLimit: Int
     /// The name our font has.
     private let font: String
@@ -55,19 +62,21 @@ struct AddedTextGuard {
     private var grownResources: Set<Pair<CGPDFDictionaryRef>> = []
     private var grownFonts: Set<Pair<CGPDFDictionaryRef>> = []
 
-    private init(font: String, containerLimit: Int) {
+    private init(font: String, containerLimit: Int, maxArrayWork: Int) {
         self.font = font
         self.containerLimit = containerLimit
+        arrayWorkLeft = maxArrayWork
     }
 
     /// - Parameters:
     ///   - pages: the pages that were given text, by their place in the document.
     ///   - font: the name of the font in their resources.
     static func isWhole(_ result: CGPDFDocument, addedTo source: CGPDFDocument, pages: [Int: Page],
-                        font: String, maxContainers: Int = maxContainers) -> Bool {
-        var walk = AddedTextGuard(font: font, containerLimit: maxContainers)
+                        font: String, maxContainers: Int = maxContainers,
+                        maxArrayWork: Int = maxArrayWork) -> Bool {
+        var walk = AddedTextGuard(font: font, containerLimit: maxContainers, maxArrayWork: maxArrayWork)
         guard let before = source.catalog, let after = result.catalog,
-              let leavesBefore = leaves(under: before), let leavesAfter = leaves(under: after),
+              let leavesBefore = walk.leaves(under: before), let leavesAfter = walk.leaves(under: after),
               leavesBefore.count == leavesAfter.count else { return false }
 
         // The pages with text come first: what they share must be known before anything reaches it.
@@ -87,6 +96,15 @@ struct AddedTextGuard {
 
     private var hasRoom: Bool { seen.count + seenArrays.count <= containerLimit }
 
+    /// Takes what reading an array of `count` entries from one file costs from `left`. Call it
+    /// before the read: false, with nothing taken, when there is not that much left.
+    static func canRead(_ count: Int, within left: inout Int) -> Bool {
+        let (work, overflow) = count.multipliedReportingOverflow(by: count)
+        guard !overflow, work <= left else { return false }
+        left -= work
+        return true
+    }
+
     /// Leaves a pair for `run`, once however many times it is reached. False past the limit.
     private mutating func queue(_ before: CGPDFDictionaryRef, _ after: CGPDFDictionaryRef) -> Bool {
         if seen.insert(Pair(source: before, result: after)).inserted { pending.append(.dictionary(before, after)) }
@@ -105,7 +123,9 @@ struct AddedTextGuard {
                 guard compare(before, after) else { return false }
             case let .array(before, after):
                 let count = CGPDFArrayGetCount(before)
-                guard CGPDFArrayGetCount(after) == count,
+                // Both files' arrays are read.
+                guard CGPDFArrayGetCount(after) == count, Self.canRead(count, within: &arrayWorkLeft),
+                      Self.canRead(count, within: &arrayWorkLeft),
                       compare(before, after, count: count) else { return false }
             }
         }
@@ -145,7 +165,9 @@ struct AddedTextGuard {
         if CGPDFDictionaryGetObject(before, "Contents", &object), let object {
             var array: CGPDFArrayRef?
             if CGPDFObjectGetValue(object, .array, &array), let array {
-                for index in 0..<CGPDFArrayGetCount(array) {
+                let count = CGPDFArrayGetCount(array)
+                guard Self.canRead(count, within: &arrayWorkLeft) else { return false }
+                for index in 0..<count {
                     var stream: CGPDFObjectRef?
                     guard CGPDFArrayGetObject(array, index, &stream), let stream else { return false }
                     streams.append(stream)
@@ -156,7 +178,8 @@ struct AddedTextGuard {
         }
         var array: CGPDFArrayRef?
         guard CGPDFDictionaryGetArray(after, "Contents", &array), let array,
-              CGPDFArrayGetCount(array) == streams.count + 1 else { return false }
+              CGPDFArrayGetCount(array) == streams.count + 1,
+              Self.canRead(streams.count + 1, within: &arrayWorkLeft) else { return false }
         for (index, stream) in streams.enumerated() {
             var kept: CGPDFObjectRef?
             guard CGPDFArrayGetObject(array, index, &kept), let kept,
@@ -295,8 +318,8 @@ struct AddedTextGuard {
 
     /// The pages in page-tree order, or nil when the tree cannot be read. The same node may legally
     /// stand in it twice, so a tree that holds itself is stopped by the limit.
-    private static func leaves(under catalog: CGPDFDictionaryRef) -> [CGPDFDictionaryRef]? {
-        guard let root = dictionary("Pages", in: catalog) else { return nil }
+    private mutating func leaves(under catalog: CGPDFDictionaryRef) -> [CGPDFDictionaryRef]? {
+        guard let root = Self.dictionary("Pages", in: catalog) else { return nil }
         var leaves: [CGPDFDictionaryRef] = []
         var pending = [root]
         var nodes = 1
@@ -311,7 +334,7 @@ struct AddedTextGuard {
             }
             let count = CGPDFArrayGetCount(kids)
             nodes += count
-            guard nodes <= maxContainers else { return nil }
+            guard nodes <= Self.maxContainers, Self.canRead(count, within: &arrayWorkLeft) else { return nil }
             for index in (0..<count).reversed() {
                 var kid: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(kids, index, &kid), let kid else { return nil }
