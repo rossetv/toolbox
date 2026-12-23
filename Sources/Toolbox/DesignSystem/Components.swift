@@ -281,13 +281,16 @@ struct PDFThumbnail: View {
     var width: CGFloat = 30
     /// Opens a locked file; without it the file has no preview.
     var password: FilePassword? = nil
+    /// What the file is like now; a change draws the preview again after it was written over.
+    var stamp: FileStamp? = nil
     @State private var preview: NSImage?
     @State private var loaded: Request?
 
-    /// What a preview is drawn from: a password typed later draws it afresh.
+    /// What a preview is drawn from: a change to any of it draws it afresh.
     private struct Request: Equatable {
         let url: URL?
         let password: FilePassword?
+        let stamp: FileStamp?
     }
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
@@ -319,7 +322,7 @@ struct PDFThumbnail: View {
         // size and is most of why the first attempt looked cheap.
         .shadow(color: .black.opacity(0.28), radius: 0.8, x: 0, y: 0.5)
         .shadow(color: .black.opacity(0.14), radius: 3, x: 0, y: 1.5)
-        .task(id: Request(url: url, password: password)) { await loadPreview() }
+        .task(id: Request(url: url, password: password, stamp: stamp)) { await loadPreview() }
     }
 
     /// The page itself, filling the card above the label band.
@@ -344,7 +347,7 @@ struct PDFThumbnail: View {
 
     private func loadPreview() async {
         // The task runs again when a lazy row scrolls back: what it already drew stays.
-        let request = Request(url: url, password: password)
+        let request = Request(url: url, password: password, stamp: stamp)
         if preview != nil, loaded == request { return }
         preview = nil
         guard let url else { return }
