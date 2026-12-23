@@ -160,13 +160,15 @@ final class SizeClaimOnScreenTests: XCTestCase {
         // Added up, not read again: a URL holds on to the size it first gave until the run loop turns.
         let original = TestSupport.fileSize(env.input)
         let before = QueueByteFormat.string(original), now = QueueByteFormat.string(original + 3_000_000)
+        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: before, target: "≤\(before)"))
         try grow(env.input)
-        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "≤\(before)"))
+        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: before, target: "≤\(before)"))
 
         model.lookForReturnedFiles()
         XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "—"))
         try await waitUntil(timeout: 5) { model.analysis(for: model.jobs[0])?.isFinal == true }
         XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "≤\(now)"))
+        XCTAssertEqual(model.settled.place, "\(now) total")
     }
 
     func testAFinishedFilesEditIsFoundWhenTheAppComesForward() async throws {

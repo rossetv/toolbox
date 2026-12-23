@@ -3503,6 +3503,8 @@ final class QueueViewModel: ObservableObject {
     @discardableResult
     func lookAtOriginal(of job: ToolJob) -> FileStamp? {
         let stamp = FileStamp(job.url)
+        // The rows and the footer hold the size they first read. A file now missing keeps it.
+        if let stamp, stamp != originalsSeen[job.id] { QueueByteFormat.forgetSize(of: job.id) }
         originalsSeen[job.id] = stamp
         return stamp
     }

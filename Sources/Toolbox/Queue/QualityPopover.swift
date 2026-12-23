@@ -117,9 +117,7 @@ struct QualityPopover: View {
         if unknown.contains(where: { $0.currentBytes == nil && $0.isPricedAlone && !$0.claims.isEmpty }) {
             return ("—", nil)
         }
-        guard unknown.isEmpty || unknown.count < rows.filter({ $0.runsAt.contains(candidate) }).count else {
-            return ("Not known", nil)
-        }
+        guard unknown.count < rows.count else { return ("Not known", nil) }
         var total = SizeTotal()
         rows.compactMap { $0.claim(at: candidate) }.forEach { total.add($0) }
         return (total.text, unknown.isEmpty ? nil : SizeTotal.leftOut(unknown.count))
