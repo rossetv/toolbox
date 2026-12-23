@@ -77,17 +77,18 @@ enum Theme {
 
         /// Semantic success/complete state — a status colour, not the interactive accent; used
         /// for saved badges and completion ticks. The light value is darker than system green so
-        /// it can be read as text.
-        static let success = Color(light: NSColor(hex: 0x22813A), dark: NSColor(hex: 0x32D74B))
+        /// it can be read as text on every row tint.
+        static let success = Color(light: NSColor(hex: 0x207836), dark: NSColor(hex: 0x32D74B))
 
         /// Partial-result / needs-attention tint (handoff `warn`, system orange). Identical in
         /// both appearances per the handoff's own token table — a single constant, not a
         /// `light:dark:` pair, is the correct reproduction; don't "helpfully" split it.
         static let warn = Color(hex: 0xFF9F0A)
 
-        /// Password/error row tint and words (handoff `danger`, system red; the dark value is a
-        /// touch paler so it can be read on its own row tint).
-        static let danger = Color(light: NSColor(hex: 0xD70015), dark: NSColor(hex: 0xFF544A))
+        /// Password/error row tint and words (handoff `danger`, system red; moved just far
+        /// enough to be read on every row tint). In dark, words in it do not belong on `fill`:
+        /// passing there would take a salmon pink.
+        static let danger = Color(light: NSColor(hex: 0xD40015), dark: NSColor(hex: 0xFF584E))
 
         /// Control border / inset ring (handoff `stroke`: black 16.8% light / white 16.8% dark).
         static let stroke = ink(0.168, increasedContrast: 0.45)

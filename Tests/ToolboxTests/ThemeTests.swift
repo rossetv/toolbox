@@ -72,7 +72,7 @@ final class ThemeTests: XCTestCase {
     }
 
     func testSuccessMatchesHandoffSuccessIncludingTheNewDarkVariant() {
-        assertColor(Theme.Colors.success, light: (0x22813A, 1), dark: (0x32D74B, 1))
+        assertColor(Theme.Colors.success, light: (0x207836, 1), dark: (0x32D74B, 1))
     }
 
     func testTextSecondaryMatchesHandoffText2() {
@@ -94,7 +94,7 @@ final class ThemeTests: XCTestCase {
     }
 
     func testDangerMatchesHandoffDanger() {
-        assertColor(Theme.Colors.danger, light: (0xD70015, 1), dark: (0xFF544A, 1))
+        assertColor(Theme.Colors.danger, light: (0xD40015, 1), dark: (0xFF584E, 1))
     }
 
     func testStrokeMatchesHandoffStroke() {
@@ -177,26 +177,27 @@ final class ThemeTests: XCTestCase {
             let shade = isDark ? 50.0 / 255 : 236.0 / 255
             let window: Colour = (shade, shade, shade, 1)
 
-            let plain = [("surface", surface), ("background", background)]
-            let problemRow = ("problem row", over(danger, surface, opacity: 0.07))
-            let every = plain + [
-                problemRow,
-                ("hover fill on surface", over(colour(Theme.Colors.fill), surface)),
-                ("hover fill on background", over(colour(Theme.Colors.fill), background)),
+            let rows = [
+                ("surface", surface),
+                ("background", background),
+                ("problem row", over(danger, surface, opacity: 0.07)),
                 ("active row", over(accent, surface, opacity: 0.07)),
                 ("scan banner", over(accent, surface, opacity: 0.08)),
                 ("picked row", over(accent, surface, opacity: 0.09)),
-                ("update banner", over(accent, window, opacity: 0.09)),
             ]
-            // Green words appear only on plain surfaces and red ones also on their own row
-            // tint: elsewhere those two colours are glyphs.
+            let filled = [
+                ("hover fill on surface", over(colour(Theme.Colors.fill), surface)),
+                ("hover fill on background", over(colour(Theme.Colors.fill), background)),
+            ]
+            let every = rows + filled + [("update banner", over(accent, window, opacity: 0.09))]
+            // No green or red word is drawn on the update banner, and no red one on a dark fill.
             let words: [(name: String, colour: Color, surfaces: [(String, Colour)])] = [
                 ("text", Theme.Colors.text, every),
                 ("textSecondary", Theme.Colors.textSecondary, every),
                 ("textTertiary", Theme.Colors.textTertiary, every),
                 ("link", Theme.Colors.link, every),
-                ("success", Theme.Colors.success, plain),
-                ("danger", Theme.Colors.danger, plain + [problemRow]),
+                ("success", Theme.Colors.success, rows + filled),
+                ("danger", Theme.Colors.danger, isDark ? rows : rows + filled),
             ]
             for word in words {
                 for (name, under) in word.surfaces {
