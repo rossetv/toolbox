@@ -186,6 +186,43 @@ final class LaunchSweepTests: XCTestCase {
         XCTAssertTrue(exists(update.folder))
     }
 
+    /// An update folder old enough for the start of the next update to take it.
+    private func makeOldUpdate() throws -> (folder: String, image: String) {
+        let update = try makeUpdate()
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -7200)],
+            ofItemAtPath: temporary.appendingPathComponent(update.folder).path)
+        return update
+    }
+
+    func testStartingAnUpdateDetachesAnImageBeforeRemovingItsFolder() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, ["/dev/disk4"])
+        XCTAssertFalse(exists(update.folder))
+    }
+
+    func testStartingAnUpdateKeepsAFolderWhoseImageWillNotDetach() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+        images.detachSucceeds = false
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, hdiutil: images.run)
+
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testAnUpdateFolderIsKeptWhenTheMountedImagesCannotBeListed() throws {
+        let update = try makeOldUpdate()
+
+        LaunchSweep.removeUpdateFolder(temporary.appendingPathComponent(update.folder), hdiutil: { _ in nil })
+
+        XCTAssertTrue(exists(update.folder))
+    }
+
     func testUpdateFoldersAreKeptWhenTheMountedImagesCannotBeListed() throws {
         let update = try makeUpdate()
         let other = "toolbox-gs-\(UUID().uuidString)"

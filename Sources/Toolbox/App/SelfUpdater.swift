@@ -205,7 +205,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         case .downloading, .verifying:
             run?.cancel()   // the run tidies up, then returns to `.idle`
         case .readyToRestart:
-            if let prepared { try? FileManager.default.removeItem(at: prepared.workdir) }
+            if let prepared { LaunchSweep.removeUpdateFolder(prepared.workdir) }
             prepared = nil
             phase = .idle
         case .idle, .blockedByRun, .installing, .relaunching, .degradedToReleasePage, .failed,
@@ -248,7 +248,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         do {
             let installed = try await Task.detached(priority: .userInitiated) {
                 defer {
-                    try? FileManager.default.removeItem(at: prepared.workdir)
+                    LaunchSweep.removeUpdateFolder(prepared.workdir)
                     gate.work.leave()
                 }
                 // Checked again: the file has sat on disk since, for as long as the person liked.
@@ -310,7 +310,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             return
         }
         defer {
-            if prepared?.workdir != workdir { try? FileManager.default.removeItem(at: workdir) }
+            if prepared?.workdir != workdir { LaunchSweep.removeUpdateFolder(workdir) }
         }
 
         let dmg = workdir.appendingPathComponent("Toolbox.dmg")
@@ -844,9 +844,12 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 
     /// Remove work directories abandoned by earlier runs — a force-quit mid-download skips
     /// the owning run's `defer`, and each leak is a partial DMG. Best-effort by design: a
-    /// sweep that cannot remove something must never fail the update it precedes.
-    private nonisolated static func sweepStaleWorkDirectories() {
-        let tmp = FileManager.default.temporaryDirectory
+    /// sweep that cannot remove something must never fail the update it precedes. One whose disk
+    /// image is still mounted is detached first.
+    nonisolated static func sweepStaleWorkDirectories(
+        in tmp: URL = FileManager.default.temporaryDirectory,
+        hdiutil: ([String]) -> Data? = LaunchSweep.hdiutil
+    ) {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: tmp, includingPropertiesForKeys: [.contentModificationDateKey], options: []) else { return }
         for entry in entries where entry.lastPathComponent.hasPrefix(workDirectoryPrefix) {
@@ -855,7 +858,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey])
                 .contentModificationDate) ?? Date()
             guard Date().timeIntervalSince(modified) > sweepMinimumAge else { continue }
-            try? FileManager.default.removeItem(at: entry)
+            LaunchSweep.removeUpdateFolder(entry, hdiutil: hdiutil)
         }
     }
 

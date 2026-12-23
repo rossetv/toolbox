@@ -340,10 +340,10 @@ struct GhostscriptRunner {
         let scratch = fm.temporaryDirectory
             .appendingPathComponent("toolbox-gs-\(UUID().uuidString)", isDirectory: true)
         try CompressEngine.namingAFullStartupDisk {
-            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            try WorkFiles.shared.makeFolder(scratch)
         }
         let scratchDir = scratch.canonical
-        defer { try? fm.removeItem(at: scratchDir) }
+        defer { WorkFiles.shared.removeFolder(scratch) }
 
         let profile = SeatbeltProfile.profile(
             gsPath: gsURL,
@@ -379,6 +379,8 @@ struct GhostscriptRunner {
         // Hand the child to the cancellation handler only now: `terminate()` raises on a process
         // that was never launched, and a cancel that arrived during launch is honoured here.
         control.adopt(process)
+        WorkFiles.shared.started(process)
+        defer { WorkFiles.shared.ended(process) }
 
         // Wall-clock cap without a busy-wait: a watchdog terminates a runaway/hung gs; otherwise
         // this (global-queue) thread blocks until gs exits. When the watchdog fires it records the

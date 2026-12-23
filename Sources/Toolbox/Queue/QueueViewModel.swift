@@ -502,6 +502,8 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var passwordRefusals: [ToolJob.ID: String] = [:]
     /// Rows are leaving the queue one by one: their state is swept once, after the last.
     private var isClearing = false
+    /// The app is quitting: nothing more is started, and no password is taken.
+    private var isShutDown = false
     /// Per-job analysis — every preset's prediction plus the classification behind them, computed
     /// once, so changing preset is a lookup and the recompress prediction (R16) can tell whether
     /// the engine path repeats.
@@ -1878,7 +1880,8 @@ final class QueueViewModel: ObservableObject {
 
     /// Whether the row waits for a password. One can be typed when no run is on.
     func needsPassword(_ id: ToolJob.ID) -> Bool {
-        guard let job = queue.jobs.first(where: { $0.id == id }), !skippedRows.contains(id) else { return false }
+        guard !isShutDown, let job = queue.jobs.first(where: { $0.id == id }),
+              !skippedRows.contains(id) else { return false }
         switch job.state {
         case .queued: return inspections[id]?.problem == .locked
         case .failed(let message): return RowProblem.fromRunTimeFailure(message) == .locked
@@ -2176,8 +2179,7 @@ final class QueueViewModel: ObservableObject {
                                      folder: activeSettings.folder, reserving: &reserved)
             return RecompressPlan(
                 id: job.id, url: job.url, target: target, output: output,
-                temp: output.deletingLastPathComponent()
-                    .appendingPathComponent(".toolbox-recompress-\(UUID().uuidString).pdf"),
+                temp: WorkFiles.hiddenFile(.recompress, beside: output),
                 parked: versionStore.reservePreviousURL(for: job.url, reserving: &reserved),
                 runnerUp: store.reserveURL(for: job.url, reserving: &reserved))
         }
@@ -2489,6 +2491,17 @@ final class QueueViewModel: ObservableObject {
         for task in rebuildTasks.values { task.cancel() }
     }
 
+    /// For a quit that is going ahead: stops all work, the estimates too, and forgets every password.
+    func shutDown() {
+        isShutDown = true
+        cancel()
+        for task in estimationTasks.values { task.cancel() }
+        estimationTasks = [:]
+        unlockedFiles = [:]
+        // A password being tried is not kept when its answer comes.
+        passwordChecks = [:]
+    }
+
     /// Which of a run's two files have lost the form fields the original had.
     private struct LostFields {
         var shipped = false
@@ -2651,7 +2664,9 @@ final class QueueViewModel: ObservableObject {
                 throw MissingOutputReservationError()
             }
             // Hidden until it is whole and has a name: the reserved one may be taken meanwhile.
-            let temp = Self.hidden("pass", beside: output)
+            let temp = WorkFiles.hiddenFile(.pass, beside: output)
+            try WorkFiles.shared.claim(temp)
+            defer { WorkFiles.shared.release(temp) }
             defer { try? FileManager.default.removeItem(at: temp) }
             let alternate = reservedAlternate(for: job.id)
             // Before the first await, per the concurrency-retrofit lesson: a row launched into a
@@ -2963,7 +2978,9 @@ final class QueueViewModel: ObservableObject {
                              of original: URL, for id: ToolJob.ID,
                              unless sourceHasChanged: () -> Bool = { false }) async throws -> Int? {
         let fm = FileManager.default
-        let temp = Self.hidden("ocr", beside: destination)
+        let temp = WorkFiles.hiddenFile(.ocr, beside: destination)
+        try WorkFiles.shared.claim(temp)
+        defer { WorkFiles.shared.release(temp) }
         // Unlocked first: a copy of a locked file is locked too, and would stay behind.
         defer {
             fm.unlockCopy(at: temp)
@@ -3000,11 +3017,6 @@ final class QueueViewModel: ObservableObject {
             _ = try fm.replaceItemAt(destination, withItemAt: temp)
         }
         return bytes
-    }
-
-    private static func hidden(_ purpose: String, beside url: URL) -> URL {
-        url.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-\(purpose)-\(UUID().uuidString).pdf")
     }
 
     /// Gives a finished hidden file `name`, or the next free one when another file has taken it.
@@ -3340,6 +3352,7 @@ final class QueueViewModel: ObservableObject {
 
     private func recompress(_ plan: RecompressPlan, engine: any Compressing) async {
         let fm = FileManager.default
+        defer { WorkFiles.shared.release(plan.temp) }
         runRedoStarted.insert(plan.id)
         // A recompress always reads the ORIGINAL input (D2 — never the compressed output), so a
         // missing original stops this row before it starts; its shipped result and versions stay
@@ -3368,6 +3381,7 @@ final class QueueViewModel: ObservableObject {
         legSpans[plan.id] = LegSpan(leg: .compress, start: 0, width: wantsText ? Self.compressLegWeight : 1,
                                     began: Date())
         do {
+            try WorkFiles.shared.claim(plan.temp)
             let protection = try await self.protection(of: plan.url, for: plan.id)
             // No text goes into a locked file.
             let compressWeight = wantsText && protection == nil ? Self.compressLegWeight : 1.0
@@ -3634,7 +3648,7 @@ final class QueueViewModel: ObservableObject {
     private func scheduleEstimate(for job: ToolJob, inFull: Bool = false) {
         estimationTasks[job.id]?.cancel()
         // Nothing is sampled while a run is on: it is asked again once the run ends.
-        guard !isRunning else {
+        guard !isRunning, !isShutDown else {
             estimationTasks[job.id] = nil
             analysingIDs.remove(job.id)
             analyses[job.id]?.isFinal = false
@@ -4110,7 +4124,10 @@ final class QueueViewModel: ObservableObject {
             reportKeptVersion(job.id, RunnerUpStore.ReplaceError.changed)
             return
         }
-        let temp = Self.hidden("original", beside: shipped.url)
+        let temp = WorkFiles.hiddenFile(.original, beside: shipped.url)
+        // Refused only once a quit has begun.
+        guard (try? WorkFiles.shared.claim(temp)) != nil else { return }
+        defer { WorkFiles.shared.release(temp) }
         defer { try? fm.removeItem(at: temp) }
         // Before the copy: an original saved during it then counts as changed, never as this one.
         let source = FileStamp(originalURL)
@@ -4423,7 +4440,9 @@ final class QueueViewModel: ObservableObject {
             }
         }
         if !isSwitched {
-            let temp = Self.hidden("switch", beside: shipped.url)
+            let temp = WorkFiles.hiddenFile(.switching, beside: shipped.url)
+            try WorkFiles.shared.claim(temp)
+            defer { WorkFiles.shared.release(temp) }
             defer { try? fm.removeItem(at: temp) }
             do {
                 try await offloadBlocking {

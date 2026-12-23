@@ -146,10 +146,9 @@ struct CompressEstimator {
         let fm = FileManager.default
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: work) }
+        defer { WorkFiles.shared.removeFolder(work) }
         do {
-            try fm.createDirectory(at: work, withIntermediateDirectories: true,
-                                   attributes: [.posixPermissions: 0o700])
+            try WorkFiles.shared.makeFolder(work, attributes: [.posixPermissions: 0o700])
             let compress: (CompressPreset) async throws -> Double
             if isProtected {
                 guard let engine = engine as? CompressEngine, let sample = await Self.offPool({

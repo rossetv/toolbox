@@ -68,14 +68,13 @@ struct LockedRun {
         try Task.checkCancellation()
         let fm = FileManager.default
         let work = temporary.appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
-        defer { try? fm.removeItem(at: work) }
+        defer { WorkFiles.shared.removeFolder(work) }
 
         let copy = work.appendingPathComponent(LockedPDF.copyName)
         let file = try await offloadBlocking { () throws -> LockedPDF in
             if try OpenGuard.inspect(source) == .corrupt { throw CompressError.corrupt }
             try CompressEngine.namingAFullStartupDisk {
-                try fm.createDirectory(at: work, withIntermediateDirectories: true,
-                                       attributes: [.posixPermissions: 0o700])
+                try WorkFiles.shared.makeFolder(work, attributes: [.posixPermissions: 0o700])
                 try fm.copyItem(at: source, to: copy)
             }
             // A lock set in Finder comes with the copy, and would keep the folder from removal.

@@ -16,6 +16,7 @@ final class QuitGuard {
     /// Set by `watch`; replaceable so the rules can be tested without a queue or an alert.
     var filesInProgress: () -> Int = { 0 }
     var stopWork: () -> Void = {}
+    var shutDownWork: () -> Void = {}
     var isSwapping: () -> Bool = { false }
     var updatePhase: () -> SelfUpdater.Phase = { .idle }
     var keptWorking: () -> Void = {}
@@ -49,6 +50,14 @@ final class QuitGuard {
                                    : model.switchesInFlight.union(model.waitingToBeRemade).count
         }
         stopWork = { [weak model] in model?.cancel() }
+        shutDownWork = { [weak model] in model?.shutDown() }
+    }
+
+    /// The quit is going ahead, busy or not: whatever is still on its way is stopped, and what it
+    /// had on disk is removed.
+    func leaveNothing() {
+        shutDownWork()
+        WorkFiles.shared.removeAll()
     }
 
     static func question(files: Int) -> String {
@@ -222,9 +231,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         QuitGuard.shared.shouldTerminate()
     }
 
-    /// Closes R15's lifecycle at the other end from `RunnerUpStore.sweepStale()` (launch): empties
-    /// the runner-up cache on quit, without depending on which view-models are still alive.
+    /// Closes R15's lifecycle at the other end from `RunnerUpStore.sweepStale()` (launch): removes
+    /// this copy's runner-up cache on quit, without depending on which view-models are still alive.
     func applicationWillTerminate(_ notification: Notification) {
-        RunnerUpStore.removeAllOnDisk()
+        QuitGuard.shared.leaveNothing()
+        WorkFiles.delete(RunnerUpStore.ownRoot)
     }
 }

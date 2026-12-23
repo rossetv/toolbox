@@ -200,12 +200,12 @@ struct CompressEngine {
         //    grant) copies the input in and, on success, the result back out. Always removed.
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
-        defer { try? fm.removeItem(at: work) }
+        defer { WorkFiles.shared.removeFolder(work) }
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
         try Self.namingAFullStartupDisk {
-            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try WorkFiles.shared.makeFolder(work)
             // The rebuilds read the staged copy page by page, and it can be parked as the "original".
             if PDFDocument.isLinearised(input), PDFDocument(url: input)?.hasMisplacedPages() == true {
                 try PDFDocument.dataWithoutHints(input).write(to: workIn)
@@ -510,8 +510,11 @@ struct CompressEngine {
     /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
     static func deliver(_ staged: URL, to output: URL) throws {
         let fm = FileManager.default
-        let destTemp = output.deletingLastPathComponent().canonical
-            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
+        let destTemp = WorkFiles.hiddenFile(
+            .delivery, beside: output.deletingLastPathComponent().canonical
+                .appendingPathComponent(output.lastPathComponent))
+        try WorkFiles.shared.claim(destTemp)
+        defer { WorkFiles.shared.release(destTemp) }
         var placed = false
         defer { if !placed { try? fm.removeItem(at: destTemp) } }
         // Checked on both sides of the copy, the slow part: a cancel during it must ship nothing.

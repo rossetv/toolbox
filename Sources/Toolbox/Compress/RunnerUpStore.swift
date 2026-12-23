@@ -14,41 +14,49 @@ import Foundation
 final class RunnerUpStore {
     private let root: URL
 
-    /// The production cache directory (caches/Toolbox/runner-ups), shared by the instance's
-    /// default root and the static quit-time cleanup below.
-    nonisolated static var productionRoot: URL {
+    /// The cache every copy of Toolbox shares (caches/Toolbox/runner-ups).
+    nonisolated static var sharedRoot: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         return caches.appendingPathComponent("Toolbox/runner-ups", isDirectory: true)
     }
+
+    /// This copy's own folder in it, so that no other copy's versions are taken for its leftovers.
+    nonisolated static let ownRoot = sharedRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+
+    private let shared: URL
 
     /// The moments in `replace` a test can act at.
     enum ReplaceStep { case copied, flushed, renamed }
 
     private nonisolated let afterStep: (@Sendable (ReplaceStep) -> Void)?
 
-    /// rootOverride and afterStep are for tests; production uses caches/Toolbox/runner-ups.
-    init(rootOverride: URL? = nil, afterStep: (@Sendable (ReplaceStep) -> Void)? = nil) {
-        root = rootOverride ?? Self.productionRoot
+    /// The arguments are for tests; production uses `ownRoot` in `sharedRoot`.
+    init(rootOverride: URL? = nil, sharedOverride: URL? = nil,
+         afterStep: (@Sendable (ReplaceStep) -> Void)? = nil) {
+        root = rootOverride ?? Self.ownRoot
+        shared = sharedOverride ?? rootOverride ?? Self.sharedRoot
         self.afterStep = afterStep
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
 
     /// Empty the cache directory without needing an instance — quit must not depend on which
-    /// view-models exist. `root` defaults to the production directory; tests pass a temp root.
-    nonisolated static func removeAllOnDisk(root: URL = RunnerUpStore.productionRoot) {
+    /// view-models exist. `root` defaults to this copy's folder; tests pass a temp root.
+    nonisolated static func removeAllOnDisk(root: URL = RunnerUpStore.ownRoot, keeping kept: URL? = nil) {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
             return
         }
-        for url in contents {
+        for url in contents where url.lastPathComponent != kept?.lastPathComponent {
             fm.unlockCopy(at: url)
-            try? fm.removeItem(at: url)
+            WorkFiles.delete(url)
         }
     }
 
-    /// Sweep everything left by a previous run (crash leftovers). Call once at start-up.
-    func sweepStale() {
-        Self.removeAllOnDisk(root: root)
+    /// Sweep everything left by a previous run (crash leftovers). Call once at start-up. Nothing is
+    /// touched while another copy runs: the versions may be its own.
+    func sweepStale(isOnlyCopy: Bool = LaunchSweep.isOnlyCopy) {
+        guard isOnlyCopy else { return }
+        Self.removeAllOnDisk(root: shared, keeping: root == shared ? nil : root)
     }
 
     /// Reserve a cache URL for one of a job's parked versions, via the same serial allocator as
@@ -202,8 +210,9 @@ final class RunnerUpStore {
     /// delivered file is still as `stamp` recorded it. Refused rather than lose either version.
     func switchVersions(shipped: URL, runnerUp: URL, expecting stamp: FileStamp)
         async throws -> (stamp: FileStamp?, parked: Bool) {
-        let temp = shipped.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
+        let temp = WorkFiles.hiddenFile(.delivery, beside: shipped)
+        try WorkFiles.shared.claim(temp)
+        defer { WorkFiles.shared.release(temp) }
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
             try await offloadBlocking { try FileManager.default.copyItem(at: runnerUp, to: temp) }

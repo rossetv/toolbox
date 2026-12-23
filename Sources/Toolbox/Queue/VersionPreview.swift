@@ -33,7 +33,7 @@ enum VersionPreview {
         let folder = fm.temporaryDirectory
             .appendingPathComponent("Toolbox", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try WorkFiles.shared.makeFolder(folder)
         var stem = original.deletingPathExtension().lastPathComponent
         // A file name holds 255 bytes, and the label and extension need their share.
         while stem.utf8.count > 200 { stem.removeLast() }
