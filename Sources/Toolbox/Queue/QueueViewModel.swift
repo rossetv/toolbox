@@ -4093,7 +4093,7 @@ final class QueueViewModel: ObservableObject {
               let original, original == estimatedFrom[job.id] else { return nil }
         let row = versions(for: job)
         if row == nil, isDone(job) { return nil }
-        let addsText = effectiveVerbs(for: job.id).ocr
+        let addsText = effectiveVerbs(for: job.id).ocr && !analysis.isProtected
         let unscaled = SizeClaim(estimate: raw, scaled: raw, original: original.size, addsText: addsText)
         // No scaling makes a figure of it.
         guard case .about = unscaled else { return unscaled }

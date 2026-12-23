@@ -557,7 +557,8 @@ Each new size is one of three claims. "≈{size}" is a rough figure, given only 
 is under 85% of the original. Anything nearer is "≤{original's size}", with "may stay as it is":
 compressing never delivers more than the original, and may gain nothing. Where the run also adds
 text, which goes on top, that is no limit: "≈{original's size}", "may stay as it is, or grow with
-its text". A size already made is given as it is. A total with a figure in it reads "about {size}", with a ceiling in it "up to {size}",
+its text"; a locked or limited file gets no text, so its limit holds. A size already made is given
+as it is. A total with a figure in it reads "about {size}", with a ceiling in it "up to {size}",
 with both "up to about {size}". Against a ceiling the card says "may be larger" or "no larger
 than now" instead of a difference, or "may be smaller" with a rough figure in the total. A file with no estimate reads "Not known" and is left out of
 both sides: "plus {n} not known". So does one edited since it was estimated, until it has been

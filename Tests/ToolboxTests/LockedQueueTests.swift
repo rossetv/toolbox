@@ -62,6 +62,30 @@ final class LockedQueueTests: XCTestCase {
         }
     }
 
+    func testNoGrowthWithTextIsClaimedForAProtectedFile() async throws {
+        for kind in Kind.allCases {
+            let env = try Env(estimatingProtected: true), model = env.model
+            model.ocrOn = true
+            let id = try await env.add(kind)
+            try await waitUntil(timeout: 10) { (try? env.job(id)).flatMap(model.analysis)?.isFinal == true }
+            let original = try QueueByteFormat.string(XCTUnwrap(QueueByteFormat.size(of: env.job(id))))
+
+            let row = try QueueRowsView.describe(job: env.job(id), model: model, state: .ready)
+            XCTAssertEqual(row.trailing, .sizeColumn(current: original, target: "≤\(original)"), kind.rawValue)
+            XCTAssertEqual(try PerFileSettingsPopover.estimateText(for: env.job(id), model: model), "≤\(original)",
+                           kind.rawValue)
+            XCTAssertEqual(QualityPopover.total(rows: QualityPopover.rows(for: model), candidate: model.preset).text,
+                           "up to \(original)", kind.rawValue)
+
+            try await env.run()
+            model.priceFinishedRows()
+            try await waitUntil(timeout: 10) { !model.isPricing(id) }
+            let change = model.qualityChange(of: model.qualityFiles(), to: .maximumQuality, ticked: [id])
+            XCTAssertEqual(change.rows.first?.newSize, "≤\(original)", kind.rawValue)
+            XCTAssertTrue(change.footer.title.hasSuffix("up to \(original)"), "\(kind): \(change.footer.title)")
+        }
+    }
+
     func testAFailedCompressionIsNotMadeUpForWithText() async throws {
         for kind in Kind.allCases {
             let env = try Env()
@@ -411,7 +435,8 @@ private struct Env {
     let output: URL
     let cache: URL
 
-    init(runner real: GhostscriptRunner? = nil, lanes: Int = 2) throws {
+    /// - Parameter estimatingProtected: has protected files estimated, each at no saving.
+    init(runner real: GhostscriptRunner? = nil, lanes: Int = 2, estimatingProtected: Bool = false) throws {
         folder = try Fixtures.uniqueURL("queue")
         output = folder.appendingPathComponent("out", isDirectory: true)
         cache = folder.appendingPathComponent("cache", isDirectory: true)
@@ -430,7 +455,10 @@ private struct Env {
             try FileManager.default.copyItem(at: $0, to: $1)
             watch.look()
         })
-        model = QueueViewModel(engine: engine, ocrEngine: ocr, estimator: CompressEstimator(engine: RatioEngine()),
+        let sampler = LockingRunner(watch: watch)
+        sampler.isLarge = true
+        let sampling: any Compressing = estimatingProtected ? CompressEngine(runner: sampler) : RatioEngine()
+        model = QueueViewModel(engine: engine, ocrEngine: ocr, estimator: CompressEstimator(engine: sampling),
                                store: RunnerUpStore(rootOverride: cache, afterStep: { _ in watch.look() }),
                                history: history, defaults: defaults, lanes: lanes)
         model.outputFolder = output

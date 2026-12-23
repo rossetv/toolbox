@@ -69,6 +69,8 @@ struct CompressEstimator {
     /// classification and no estimates.
     struct Analysis {
         var contentType: PDFContentType?
+        /// Locked, or limited in its use: a run adds no text to such a file.
+        var isProtected = false
         var estimates: [CompressPreset: SizeEstimate] = [:]
         /// Nothing more is coming: a preset without an estimate will not get one.
         var isFinal = false
@@ -99,7 +101,7 @@ struct CompressEstimator {
                     return await within(timeBudget, of: continuation) { await inspect(input, password: password) }
                 }
                 if let (pages, type, isProtected) = inspected ?? nil {
-                    continuation.yield(Analysis(contentType: type))
+                    continuation.yield(Analysis(contentType: type, isProtected: isProtected))
                     _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
@@ -177,7 +179,7 @@ struct CompressEstimator {
                     return Double(delivered) / Double(outcome.originalBytes)
                 }
             }
-            var analysis = Analysis(contentType: type)
+            var analysis = Analysis(contentType: type, isProtected: isProtected)
             let others = onlyFirst ? [] : CompressPreset.allCases.filter { $0 != first }
             for preset in [first] + others {
                 try Task.checkCancellation()
