@@ -201,7 +201,8 @@ struct CompressEstimator {
     /// itself where that is as cheap. Nil when no sample would tell its size.
     private static func sample(of input: URL, size: Int, type: PDFContentType, mrcEligible: Bool,
                                in folder: URL) -> URL? {
-        guard let document = PDFDocument(url: input), !document.isLocked else { return nil }
+        // It can have been replaced since it was looked at, and a sample written here has no lock.
+        guard let document = PDFDocument(url: input), !document.isEncrypted else { return nil }
         let isRebuilt = mayRebuild(document, type: type, mrcEligible: mrcEligible)
         switch sample(of: document, size: size, isRebuilt: isRebuilt) {
         case nil: return nil

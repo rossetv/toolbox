@@ -52,6 +52,16 @@ private struct FixedAnalyser: PDFAnalysing {
     func classify(_ url: URL) throws -> PDFContentType { type }
 }
 
+/// Puts another file in the place of the one it has just looked at.
+private struct ReplacingAnalyser: PDFAnalysing {
+    let replacement: URL
+    func pageCount(_ url: URL) throws -> Int { 3 }
+    func classify(_ url: URL) throws -> PDFContentType {
+        try Data(contentsOf: replacement).write(to: url)
+        return .bornDigital
+    }
+}
+
 /// An analyser whose `classify` always throws.
 private struct FailingAnalyser: PDFAnalysing {
     struct Boom: Error {}
@@ -980,6 +990,26 @@ final class EstimatorTests: XCTestCase {
             XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
             XCTAssertTrue(temporaryFolders().subtracting(before).isEmpty, what)
         }
+    }
+
+    /// Three pages, too large to run whole, that only limit what may be done with them.
+    func testAFileThatGetsLimitsBeforeItIsSampledIsNotMeasured() async throws {
+        let filler = String(repeating: "x", count: 600_000)
+        let limited = try LockedFixtures.adding(
+            [(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
+            to: LockedFixtures.pdf(user: "", pages: 3))
+        let input = try Fixtures.bornDigitalPDF(pages: 3)
+        let engine = ScriptedEngine { sample, _ in
+            XCTFail("written without its limits: \(sample.lastPathComponent)")
+            throw CompressError.encrypted
+        }
+
+        var last: CompressEstimator.Analysis?
+        for await analysis in CompressEstimator(analyser: ReplacingAnalyser(replacement: limited), engine: engine)
+            .analyse(input, mrcEligible: true, keeps: nil, first: .balanced) { last = analysis }
+
+        XCTAssertEqual(last?.contentType, .bornDigital, "it was looked at first")
+        XCTAssertEqual(last?.estimates.isEmpty, true)
     }
 
     /// Runs the real Ghostscript, noting what it is given.
