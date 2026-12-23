@@ -156,7 +156,7 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertEqual(change.rows[1].newSize, "Not known")
         XCTAssertEqual(card(change).total, "about 2 MB")
         XCTAssertEqual(card(change).difference, "plus 1 not known")
-        XCTAssertEqual(change.footer.title, "4 MB → about 2 MB, plus 1 file of unknown size")
+        XCTAssertEqual(change.footer.title, "4 MB → about 2 MB, plus 1 not known")
         XCTAssertNil(change.disabledReason)
     }
 
@@ -183,6 +183,16 @@ final class QualityChangeTests: XCTestCase {
         var ceiling = file("a", 4_000, quality: nil)
         ceiling.claims = [.maximumQuality: .atMost(4_000_000)]
         XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "no larger than now")
+    }
+
+    func testOnlyAHardLimitUnderTheSizeNowSaysNoLargerThanNow() {
+        var ceiling = file("a", 4_000)
+        ceiling.claims = [.maximumQuality: .atMost(4_000_000)]
+        let rough = change([ceiling, file("b", 4_000, high: 1_000)], .maximumQuality)
+        XCTAssertEqual(card(rough, .maximumQuality).difference, "may be smaller")
+
+        ceiling.claims = [.maximumQuality: .atMost(4_010_000)]
+        XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "may be larger")
     }
 
     /// Every kind of file at once, 40 of each.
@@ -212,7 +222,7 @@ final class QualityChangeTests: XCTestCase {
 
         // 80 + 120 + 60 + 40 + 40 MB, against 200 now without the 40 left out.
         let all = change(files, .maximumQuality)
-        XCTAssertEqual(all.footer.title, "200 MB → up to about 340 MB, plus 40 files of unknown size")
+        XCTAssertEqual(all.footer.title, "200 MB → up to about 340 MB, plus 40 not known")
         XCTAssertEqual(card(all, .maximumQuality).total, "up to about 340 MB")
         XCTAssertEqual(card(all, .maximumQuality).difference, "plus 40 not known")
 

@@ -29,7 +29,7 @@ struct QualityPopover: View {
         PopoverChrome(width: width) {
             VStack(spacing: 1) {
                 ForEach(CompressPreset.allCases) { preset in
-                    let total = total(rows: rows, candidate: preset)
+                    let total = Self.total(rows: rows, candidate: preset)
                     RadioRow(
                         title: preset.title,
                         subtitle: subtitle(for: preset),
@@ -61,26 +61,26 @@ struct QualityPopover: View {
             let finished = !isWaiting && model.hasQualityToChange(job) ? model.versions(for: job) : nil
             guard finished != nil || !runsAt.isEmpty else { return nil }
             let analysis = model.analysis(for: job)
+            let own = model.overrides[job.id]?.preset
+            let original = FileStamp(job.url)
             var claims: [CompressPreset: SizeClaim] = [:]
-            if finished != nil {
-                for quality in CompressPreset.allCases { claims[quality] = model.forecast(for: job, at: quality) }
-            } else if let estimates = analysis?.estimates, !estimates.isEmpty, let original = fileSize(of: job.url) {
-                claims = estimates.mapValues {
-                    SizeClaim(estimate: $0.predictedBytes, scaled: $0.predictedBytes, original: original)
+            for quality in CompressPreset.allCases {
+                claims[quality] = model.forecast(for: job, at: quality, original: original)
+            }
+            var kept: [CompressPreset: Int] = [:]
+            if let finished, let held = model.held(finished, original: job.url), held.quality != finished.madeAt {
+                for quality in CompressPreset.allCases where (own ?? quality) == held.quality {
+                    kept[quality] = held.bytes
                 }
             }
-            return RowInput(overridePreset: model.overrides[job.id]?.preset,
+            return RowInput(overridePreset: own,
                             claims: claims,
                             isEstimating: analysis?.isFinal != true,
                             // A finished file without its original cannot be made again.
                             runsAt: finished != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
-                            currentBytes: finished.map { $0.shipped?.bytes ?? $0.originalBytes })
+                            currentBytes: finished.map { model.bytesInUse(job, $0) },
+                            keptBytes: kept)
         }
-    }
-
-    private static func fileSize(of url: URL) -> Int? {
-        // A link reports its own size, not that of the file it points to.
-        (try? url.canonical.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
     struct RowInput {
@@ -93,9 +93,12 @@ struct QualityPopover: View {
         var runsAt = Set(CompressPreset.allCases)
         /// The size of a finished file, which it keeps at a quality that would not run it again.
         var currentBytes: Int? = nil
+        /// The size of a version kept from earlier, at the batch qualities it would be put back for.
+        var keptBytes: [CompressPreset: Int] = [:]
 
         /// Its own quality wins over `candidate`. Nil when it would run and has no estimate.
         fileprivate func claim(at candidate: CompressPreset) -> SizeClaim? {
+            if let kept = keptBytes[candidate] { return .exact(kept) }
             guard runsAt.contains(candidate) else { return currentBytes.map { .exact($0) } }
             return claims[overridePreset ?? candidate]
         }

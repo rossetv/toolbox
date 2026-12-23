@@ -941,21 +941,21 @@ final class QueueViewStateTests: XCTestCase {
 
     // MARK: words on a row
 
-    func testAWaitingRowSaysItWaitsAndShowsItsOwnSize() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
-        try Data(count: 2_000_000).write(to: file)
-        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
-        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
-        var job = ToolJob(url: file)
-        job.estimate = SizeEstimate(predictedBytes: 500_000, isFallback: true)
+    func testAWaitingRowSaysItWaitsAndShowsItsOwnSize() async throws {
+        let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "waiting-\(UUID().uuidString)")))
+        let model = env.model
+        try await env.addRow()
+        try await env.waitForEveryEstimate(asking: false)
+        let job = try XCTUnwrap(model.jobs.first)
+        let size = TestSupport.fileSize(env.input)
 
         let waiting = QueueRowsView.describe(job: job, model: model, state: .working)
         XCTAssertEqual(waiting.meta, "Waiting its turn")
-        XCTAssertEqual(waiting.trailing, .status(text: QueueByteFormat.string(2_000_000), kind: .queued),
+        XCTAssertEqual(waiting.trailing, .status(text: QueueByteFormat.string(size), kind: .queued),
                        "an estimate is not the file's size")
         XCTAssertEqual(QueueRowsView.describe(job: job, model: model, state: .ready).trailing,
-                       .sizeColumn(current: QueueByteFormat.string(2_000_000),
-                                   target: "\u{2248}\(QueueByteFormat.string(500_000))"),
+                       .sizeColumn(current: QueueByteFormat.string(size),
+                                   target: "\u{2248}\(QueueByteFormat.string(size / 2))"),
                        "every estimate wears the same mark")
     }
 

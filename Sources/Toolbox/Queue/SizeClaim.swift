@@ -15,18 +15,25 @@ enum SizeClaim: Equatable, Sendable {
     case about(Int)
     /// The original's size. A run delivers only what is smaller, so nothing it gives is above this.
     case atMost(Int)
+    /// The original's size, where the run also adds text: that goes on top, so this is no limit.
+    case atMostBeforeText(Int)
 
     /// - Parameters:
     ///   - estimate: what the sample gave.
     ///   - scaled: the same, corrected by what the file's last run did against its own estimate.
-    init(estimate: Int, scaled: Int, original: Int) {
+    ///   - original: the size of the file the estimate was made from.
+    init(estimate: Int, scaled: Int, original: Int, addsText: Bool) {
         // Nearer the original than an estimate's error, whether a run gains anything is anyone's guess.
-        self = max(estimate, scaled) * 100 < original * 85 ? .about(scaled) : .atMost(original)
+        if max(estimate, scaled) * 100 < original * 85 {
+            self = .about(scaled)
+        } else {
+            self = addsText ? .atMostBeforeText(original) : .atMost(original)
+        }
     }
 
     var bytes: Int {
         switch self {
-        case .exact(let bytes), .about(let bytes), .atMost(let bytes): return bytes
+        case .exact(let bytes), .about(let bytes), .atMost(let bytes), .atMostBeforeText(let bytes): return bytes
         }
     }
 
@@ -34,7 +41,7 @@ enum SizeClaim: Equatable, Sendable {
         let size = QueueByteFormat.string(bytes)
         switch self {
         case .exact: return size
-        case .about: return "\u{2248}\(size)"
+        case .about, .atMostBeforeText: return "\u{2248}\(size)"
         case .atMost: return "\u{2264}\(size)"
         }
     }
@@ -53,6 +60,9 @@ struct SizeTotal: Equatable, Sendable {
         case .exact: break
         case .about: isRough = true
         case .atMost: ceilings += 1
+        case .atMostBeforeText:
+            ceilings += 1
+            isRough = true
         }
     }
 

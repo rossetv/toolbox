@@ -187,7 +187,7 @@ final class HeaderFooterTests: XCTestCase {
     private func readyList() -> SettledList {
         SettledList(files: [SettledList.File(id: UUID(), standing: .ready,
                                              source: URL(fileURLWithPath: "/files/a.pdf"),
-                                             originalBytes: 2_000_000, estimatedBytes: 1_000_000)])
+                                             originalBytes: 2_000_000, claim: .about(1_000_000))])
     }
 
     private func folder(_ path: String, files: Int) -> SettledList.DeliveredFolder {

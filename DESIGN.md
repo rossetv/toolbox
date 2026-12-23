@@ -550,11 +550,13 @@ popover line, predicted total and difference, and "Now" or "{n} now". None is pi
 
 Each new size is one of three claims. "≈{size}" is a rough figure, given only while the estimate
 is under 85% of the original. Anything nearer is "≤{original's size}", with "may stay as it is":
-a run never delivers more than the original, and may gain nothing. A size already made is given
-as it is. A total with a figure in it reads "about {size}", with a ceiling in it "up to {size}",
+compressing never delivers more than the original, and may gain nothing. Where the run also adds
+text, which goes on top, that is no limit: "≈{original's size}", "may stay as it is, or grow with
+its text". A size already made is given as it is. A total with a figure in it reads "about {size}", with a ceiling in it "up to {size}",
 with both "up to about {size}". Against a ceiling the card says "may be larger" or "no larger
-than now" instead of a difference. A file with no estimate reads "Not known" and is left out of
-both sides: "plus {n} not known".
+than now" instead of a difference, or "may be smaller" with a rough figure in the total. A file with no estimate reads "Not known" and is left out of
+both sides: "plus {n} not known". So does one edited since it was estimated, until it has been
+estimated again. The ready list, its footer and the per-file settings make the same claims.
 
 Below, one row per file: tick, thumbnail, name, what would happen and size now → after. Every
 file starts ticked (shift-click ticks a run; ⌘A all); one file has no tick. More than eight
@@ -681,7 +683,7 @@ stands for.
 | Finished — form fields lost | "This copy’s form fields can’t be filled in any more." |
 | Finished — some pages in letters the text cannot hold | "Some pages aren't searchable. Toolbox can't add this alphabet yet." |
 | Change quality — title and buttons | "Change quality" / "Cancel" / "Change {n} files" |
-| Change quality — row lines | "Ready at once, kept from earlier" / "Already {quality}" / "Tried before, can't get any smaller" / "Not ticked, stays {quality}" / "The original was moved or deleted, so this stays as it is" / "… · may stay as it is" |
+| Change quality — row lines | "Ready at once, kept from earlier" / "Already {quality}" / "Tried before, can't get any smaller" / "Not ticked, stays {quality}" / "The original was moved or deleted, so this stays as it is" / "… · may stay as it is" / "… · may stay as it is, or grow with its text" |
 | Change quality — sizes | "≈{size}" / "≤{size}" / "Not known" / "Estimating…"; totals "about {size}" / "up to {size}" / "up to about {size}" / "plus {n} not known" |
 | Compare — titles | "Which one do you want to keep?" / "Change version" |
 | Compare — what each version is | "Letters stay crisp. The paper turns plain: no grain, stains or shadows." / "A picture of the sheet itself. Best for stamps and signatures." / "The scan as you gave it to Toolbox." ("file" where it is no scan) |

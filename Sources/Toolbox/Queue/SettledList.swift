@@ -25,7 +25,7 @@ struct SettledList: Equatable {
         var delivered: URL?
         var deliveredBytes: Int?
         /// Nil when the row will not be compressed, or has no estimate.
-        var estimatedBytes: Int?
+        var claim: SizeClaim?
         var compressed = false
         var madeSearchable = false
         var alreadySearchable = false
@@ -461,12 +461,13 @@ struct SettledList: Equatable {
     private static func estimate(_ ready: [File]) -> String {
         let before = ready.compactMap(\.originalBytes).reduce(0, +)
         guard before > 0 else { return "Ready to start" }
-        let estimates = ready.compactMap(\.estimatedBytes)
-        let after = estimates.reduce(0, +)
-        guard estimates.count == ready.count, saving(before: before, after: after) != nil else {
+        let claims = ready.compactMap(\.claim)
+        var after = SizeTotal()
+        for claim in claims { after.add(claim) }
+        guard claims.count == ready.count, saving(before: before, after: after.bytes) != nil else {
             return "\(QueueByteFormat.string(before)) total"
         }
-        return "\(QueueByteFormat.string(before)) \u{2192} about \(QueueByteFormat.string(after))"
+        return "\(QueueByteFormat.string(before)) \u{2192} \(after.text)"
     }
 
     // MARK: the next step

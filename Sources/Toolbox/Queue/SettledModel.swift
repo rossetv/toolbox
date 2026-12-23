@@ -102,7 +102,9 @@ extension QueueViewModel {
             file.problem = inspections[job.id]?.problem
             if file.standing == .ready || file.standing == .notStarted {
                 file.originalBytes = QueueByteFormat.size(of: job)
-                file.estimatedBytes = effectiveVerbs(for: job.id).compress ? job.estimate?.predictedBytes : nil
+                if effectiveVerbs(for: job.id).compress {
+                    file.claim = forecast(for: job, at: effectivePreset(for: job.id))
+                }
             }
         case .running, .done:
             let row = versions(for: job)

@@ -6,6 +6,7 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import CoreGraphics
+import CoreText
 import XCTest
 @testable import Toolbox
 
@@ -86,6 +87,7 @@ final class ForecastAccuracyTests: XCTestCase {
                     XCTAssertLessThanOrEqual(bytes, most, "\(what), file \(index)")
                     ceilings.add(claim)
                     ceilingFilesGave += bytes
+                case .atMostBeforeText: XCTFail("no text is added here: \(what), file \(index)")
                 case .about, .exact: break
                 }
             }
@@ -96,14 +98,39 @@ final class ForecastAccuracyTests: XCTestCase {
         XCTAssertGreaterThan(balancedFromSmallest.filter { if case .about = $0 { return true }; return false }.count, 0)
     }
 
+    /// The text is added after the size was settled, so a file that gains nothing comes out larger.
+    func testAScanGivenTextIsNeverHeldToItsOriginalsSize() async throws {
+        let root = try Fixtures.uniqueURL("cache").deletingLastPathComponent()
+        let model = QueueViewModel(
+            engine: CompressEngine(runner: try GhostscriptRunner()),
+            estimator: CompressEstimator(samples: Slots(count: 2), inspections: Slots(count: 4)),
+            store: RunnerUpStore(rootOverride: root.appendingPathComponent("cache", isDirectory: true)),
+            history: HistoryStore(directory: root),
+            defaults: try XCTUnwrap(UserDefaults(suiteName: "forecast-\(UUID().uuidString)")))
+        model.outputFolder = root
+        model.ocrOn = true
+        model.preset = .maximumQuality
+        let input = try scan([noise(0, quality: 0.6, words: "HARBOUR LANTERN")])
+        model.add([input])
+        try await waitUntil(timeout: 60) { model.jobs.first.map { model.analysis(for: $0)?.isFinal == true } ?? false }
+        let original = TestSupport.fileSize(input)
+        XCTAssertEqual(model.forecast(for: model.jobs[0], at: .maximumQuality), .atMostBeforeText(original))
+
+        model.compress()
+        try await waitUntil(timeout: 60) { !model.isRunning }
+
+        let row = try XCTUnwrap(model.versions(for: model.jobs[0]))
+        XCTAssertGreaterThan(model.bytesInUse(model.jobs[0], row), original, "or this shows nothing about the text")
+    }
+
     // MARK: made-up pages
 
     private typealias Page = (jpeg: Data, width: Int, height: Int)
 
-    private func noise(_ page: Int, quality: Double) throws -> Page {
+    private func noise(_ page: Int, quality: Double, words: String? = nil) throws -> Page {
         let side = 1200
         var rng = Fixtures.RNG(seed: UInt64(page) + 7)
-        return try jpeg(width: side, height: side, quality: quality) { x, y in
+        return try jpeg(width: side, height: side, quality: quality, words: words) { x, y in
             (Double(x * 190 / side) + rng.next() * 60, Double(y * 190 / side) + rng.next() * 60, 5 + rng.next() * 60)
         }
     }
@@ -123,7 +150,7 @@ final class ForecastAccuracyTests: XCTestCase {
         }
     }
 
-    private func jpeg(width: Int, height: Int, quality: Double,
+    private func jpeg(width: Int, height: Int, quality: Double, words: String? = nil,
                       _ colour: (_ x: Int, _ y: Int) -> (Double, Double, Double)) throws -> Page {
         var pixels = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
@@ -134,10 +161,20 @@ final class ForecastAccuracyTests: XCTestCase {
                 pixels[i + 2] = UInt8(min(255, blue))
             }
         }
-        let bitmap = try XCTUnwrap(pixels.withUnsafeMutableBytes {
-            CGContext(data: $0.baseAddress, width: width, height: height, bitsPerComponent: 8,
-                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+        let bitmap = try XCTUnwrap(pixels.withUnsafeMutableBytes { buffer -> CGImage? in
+            let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+            if let context, let words {
+                let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 100, nil)
+                let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+                let attributes = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: white] as CFDictionary
+                if let string = CFAttributedStringCreate(nil, words as CFString, attributes) {
+                    context.textPosition = CGPoint(x: 60, y: height / 2)
+                    CTLineDraw(CTLineCreateWithAttributedString(string), context)
+                }
+            }
+            return context?.makeImage()
         })
         return (try XCTUnwrap(MRCPageEncoder.encodeJPEG(bitmap, quality: quality)).data, width, height)
     }

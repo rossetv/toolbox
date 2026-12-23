@@ -904,9 +904,8 @@ struct QueueRowsView: View {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
             trailing = .sizeColumn(current: current, target: current, sameSize: true)
-        } else if let estimate = job.estimate, inputBytes != nil {
-            trailing = .sizeColumn(current: current,
-                                   target: "\u{2248}\(QueueByteFormat.string(estimate.predictedBytes))")
+        } else if let claim = model.forecast(for: job, at: model.effectivePreset(for: job.id)), inputBytes != nil {
+            trailing = .sizeColumn(current: current, target: claim.text)
         } else {
             trailing = .sizeColumn(current: current, target: "—")
         }
