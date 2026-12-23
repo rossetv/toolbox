@@ -236,6 +236,68 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: input, output: output, samplePages: 2))
     }
 
+    /// Paper at the ink limit reads as part ink. A re-encode that darkens or lightens it by a shade
+    /// turns it to all ink or to none, with nothing lost.
+    func testPaperThatCrossesTheInkLimitIsNoDamage() throws {
+        for marks in [[], [Self.bar, CGRect(x: 100, y: 100, width: 300, height: 80)]] {
+            let input = try Self.scanPDF(grey: 245, grain: 2, marks: marks, ink: 40)
+            for (paper, grain) in [(242, 0), (245, 0), (247, 1)] {
+                let output = try Self.scanPDF(grey: paper, grain: grain, marks: marks, ink: 40)
+                XCTAssertTrue(try validator.validate(input: input, output: output),
+                              "paper \(paper), \(marks.count) marks")
+            }
+        }
+    }
+
+    func testAPaleMarkThatGoesMissingIsCaughtOnAnyLightPaper() throws {
+        let papers: [(name: String, colour: [Int], grain: Int)] = [
+            ("white", [255, 255, 255], 0), ("slightly grey", [248, 248, 248], 2),
+            ("grey at the ink limit", [245, 245, 245], 2), ("cream", [255, 247, 230], 3),
+            ("pale blue", [224, 240, 255], 3),
+        ]
+        for paper in papers {
+            func scan(_ marks: [CGRect], drift: Int) throws -> URL {
+                try Self.scanPDF(paper.colour.map { $0 - drift }, grain: paper.grain, marks: marks,
+                                 ink: paper.colour.map { $0 - 20 - drift })
+            }
+            let input = try scan([Self.bar], drift: 0)
+            XCTAssertTrue(try validator.validate(input: input, output: scan([Self.bar], drift: 2)), paper.name)
+            XCTAssertFalse(try validator.validate(input: input, output: scan([], drift: 2)), paper.name)
+        }
+    }
+
+    /// Smooth paper hides nothing, so a mark only a little darker than it counts.
+    func testAVeryFaintMarkOnSmoothPaperIsCaughtWhenLost() throws {
+        let input = try Self.scanPDF(grey: 248, marks: [Self.bar], ink: 241)
+        XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(grey: 248)))
+        XCTAssertTrue(try validator.validate(input: input, output: input))
+    }
+
+    func testATintedPageThatComesBackWhiteIsCaught() throws {
+        let white = try Self.scanPDF(grey: 255)
+        for (paper, grain) in [(230, 0), (240, 2), (245, 2)] {
+            for marks in [[], [Self.bar]] {
+                let input = try Self.scanPDF(grey: paper, grain: grain, marks: marks, ink: 40)
+                XCTAssertFalse(try validator.validate(input: input, output: white),
+                               "paper \(paper), \(marks.count) marks")
+            }
+        }
+    }
+
+    func testPaperAtTheInkLimitThatFillsWithInkIsCaught() throws {
+        let input = try Self.scanPDF(grey: 247, grain: 3)
+        let output = try Self.scanPDF(grey: 247, marks: [CGRect(x: 50, y: 50, width: 500, height: 450)], ink: 40)
+        XCTAssertFalse(try validator.validate(input: input, output: output))
+    }
+
+    /// The commonest brightness of a picture is not its paper, so it excuses nothing.
+    func testAPictureThatLosesItsPalePartsIsCaught() throws {
+        let dark = [CGRect(x: 100, y: 100, width: 400, height: 240)]
+        let input = try Self.scanPDF(grey: 236, grain: 6, marks: dark, ink: 200)
+        let output = try Self.scanPDF(grey: 250, grain: 3, marks: dark, ink: 200)
+        XCTAssertFalse(try validator.validate(input: input, output: output))
+    }
+
     private static let block = CGRect(x: 100, y: 100, width: 400, height: 500)   // ink 0.41
     private static let bar = CGRect(x: 100, y: 400, width: 400, height: 20)      // ink 0.015
     private static let folio = CGRect(x: 300, y: 40, width: 12, height: 10)      // ink 0.0003
@@ -263,6 +325,42 @@ final class OutputValidatorTests: XCTestCase {
             for rect in rects { ctx.fill(rect) }
             ctx.endPDFPage()
         }
+        ctx.closePDF()
+        return url.canonical
+    }
+
+    private static func scanPDF(grey: Int, grain: Int = 0, marks: [CGRect] = [], ink: Int = 0) throws -> URL {
+        try scanPDF([grey, grey, grey], grain: grain, marks: marks, ink: [ink, ink, ink])
+    }
+
+    /// One scanned sheet: paper of a colour (0 to 255 a channel) whose brightness varies by up to
+    /// `grain` either way, with flat marks on it. Its pixels are the ones the validator renders.
+    private static func scanPDF(_ paper: [Int], grain: Int, marks: [CGRect], ink: [Int]) throws -> URL {
+        var sheet = CGRect(x: 0, y: 0, width: 618, height: 800)
+        let url = try Fixtures.uniqueURL("scan.pdf")
+        guard let bitmap = CGContext(data: nil, width: 618, height: 800, bitsPerComponent: 8, bytesPerRow: 618 * 4,
+                                     space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let pixels = bitmap.data?.assumingMemoryBound(to: UInt8.self),
+              let ctx = CGContext(url as CFURL, mediaBox: &sheet, nil) else {
+            throw Fixtures.FixtureError.contextCreation
+        }
+        var rng = Fixtures.RNG()
+        let band = 618 * 50
+        for pixel in 0..<band {
+            let shade = grain == 0 ? 0 : Int(rng.next() * Double(2 * grain + 1)) - grain
+            for channel in 0..<3 {
+                pixels[pixel * 4 + channel] = UInt8(max(0, min(255, paper[channel] + shade)))
+            }
+        }
+        for copy in 1..<16 { memcpy(pixels + copy * band * 4, pixels, band * 4) }
+        let parts = ink.map { CGFloat($0) / 255 }
+        bitmap.setFillColor(CGColor(colorSpace: CGColorSpaceCreateDeviceRGB(), components: parts + [1])!)
+        marks.forEach { bitmap.fill($0) }
+        guard let image = bitmap.makeImage() else { throw Fixtures.FixtureError.contextCreation }
+        ctx.beginPDFPage(nil)
+        ctx.draw(image, in: sheet)
+        ctx.endPDFPage()
         ctx.closePDF()
         return url.canonical
     }

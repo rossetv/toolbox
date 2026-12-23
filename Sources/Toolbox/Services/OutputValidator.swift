@@ -72,8 +72,10 @@ struct OutputValidator {
                 // yet is valid, so a fixed floor falsely rejects it. Instead: if the input page
                 // carried real content and the output kept less than `minRetainedInk` of it, the
                 // output lost its content → corrupt.
-                let inInk = try Self.inkRatio(service.render(inPage, maxDimension: 800))
-                let outInk = try Self.inkRatio(service.render(outPage, maxDimension: 800))
+                let input = try Ink(service.render(inPage, maxDimension: 800))
+                let output = try Ink(service.render(outPage, maxDimension: 800))
+                let inInk = input.share(below: Self.inkLimit)
+                let outInk = output.share(below: Self.inkLimit)
                 // An input page with no ink to lose gets no RELATIVE test — every ratio against a
                 // near-zero denominator is noise — but it still gets the absolute one. Skipping the
                 // page outright is how an inverted page hid: the corruption the ceiling exists for
@@ -81,11 +83,12 @@ struct OutputValidator {
                 // `compared`: surviving a flood check is not evidence the page carried content, so
                 // it must not suppress the widened pass below.
                 guard inInk >= Self.contentFloor else {
-                    if outInk > Self.floodedInkCeiling { return (compared, false) }
+                    if !Self.agreesWithPaper(input, output, outInk <= Self.floodedInkCeiling) {
+                        return (compared, false)
+                    }
                     continue
                 }
                 compared += 1
-                if outInk < inInk * Self.minRetainedInk { return (compared, false) }
                 // Bounded upwards too, by whichever of the two ceilings binds first. A one-sided
                 // floor passes the worst corruption there is: an inverted or ink-flooded page
                 // measures near 1.0 and sails through, so any future polarity or bitstream
@@ -94,9 +97,9 @@ struct OutputValidator {
                 // alone is blind on a dense page — its headroom grows with the denominator, so the
                 // denser the page the bigger the flood it tolerates — which is what `maxInkGain`
                 // closes.
-                if outInk > min(inInk * Self.maxRetainedInk, inInk + Self.maxInkGain) {
-                    return (compared, false)
-                }
+                let kept = outInk >= inInk * Self.minRetainedInk
+                    && outInk <= min(inInk * Self.maxRetainedInk, inInk + Self.maxInkGain)
+                if !Self.agreesWithPaper(input, output, kept) { return (compared, false) }
             }
             return (compared, true)
         }
@@ -165,27 +168,91 @@ struct OutputValidator {
     /// this size is ample to find one comparable page in a document that has any.
     private static let maxWidenedPages = 64
 
-    /// Fraction of sampled pixels that carry ink (are not near-white).
+    /// A sample darker than this carries ink, whatever the paper.
+    private static let inkLimit = 245
+    /// Paper darker than this may be a picture, whose commonest brightness says nothing of its paper.
+    private static let darkestPaper = 216
+    /// The furthest a re-encode moves the brightness of light paper (measured: 5, at Smallest).
+    private static let maxPaperDrift = 5
+    /// Ink this far below the input's paper must still be there in the output, at `keptDepth`. The
+    /// gap leaves room for pale ink that a re-encode makes a little paler.
+    private static let clearDepth = 11
+    private static let keptDepth = 9
+    /// The least ink that counts once the paper's own grain is left out: a faint signature
+    /// covers 0.002 to 0.004 of a page.
+    private static let faintFloor = 0.001
+
+    /// `verdict`, the one reached with `inkLimit`, put right by what light paper shows.
     ///
-    /// Rows are addressed via `bytesPerRow` and sampled only across the real `width`. A CGImage
-    /// row is padded to an alignment boundary (measured here: 2496 vs 618×4 = 2472, i.e. 24 bytes
-    /// a row), and those padding bytes are zero — walking the buffer flat reads them as black and
-    /// counts them as ink. That inflated every ratio by roughly the padding fraction (~1%), which
-    /// is the same order as a blank page's true ink, blinding the blank-page check completely.
-    private static func inkRatio(_ image: CGImage) -> Double {
+    /// Paper about as bright as `inkLimit` counts as all ink or as none after a shift too small to
+    /// see, so a good page can fail there. On tinted paper, all of it ink, a lost stamp changes
+    /// nothing. Ink measured from each page's own paper sees through both.
+    private static func agreesWithPaper(_ input: Ink, _ output: Ink, _ verdict: Bool) -> Bool {
+        let drift = abs(output.paper - input.paper)
+        guard min(input.paper, output.paper) >= darkestPaper, drift <= maxPaperDrift else { return verdict }
+
+        let clearInk = input.share(below: input.paper - clearDepth - drift)
+        if clearInk >= contentFloor,
+           output.share(below: output.paper - keptDepth) < clearInk * minRetainedInk { return false }
+        if verdict { return true }
+
+        let depth = input.grainDepth
+        let inInk = input.share(below: input.paper - depth)
+        let outInk = output.share(below: output.paper - depth)
+        if inInk >= faintFloor, outInk < inInk * minRetainedInk { return false }
+        return outInk <= min(max(inInk, contentFloor) * maxRetainedInk, inInk + maxInkGain)
+    }
+}
+
+/// How many sampled pixels of a page have each brightness, by their darkest channel.
+///
+/// Rows are addressed via `bytesPerRow` and sampled only across the real `width`. A CGImage
+/// row is padded to an alignment boundary (measured here: 2496 vs 618×4 = 2472, i.e. 24 bytes
+/// a row), and those padding bytes are zero — walking the buffer flat reads them as black and
+/// counts them as ink. That inflated every ratio by roughly the padding fraction (~1%), which
+/// is the same order as a blank page's true ink, blinding the blank-page check completely.
+private struct Ink {
+    private let counts: [Int]
+    private let total: Int
+    /// The commonest brightness: on a page of text, its paper.
+    let paper: Int
+
+    init(_ image: CGImage) {
+        let counts = Self.count(image)
+        self.counts = counts
+        total = counts.reduce(0, +)
+        paper = counts.indices.max { counts[$0] < counts[$1] } ?? 0
+    }
+
+    /// Fraction of the samples darker than `limit`.
+    func share(below limit: Int) -> Double {
+        total > 0 ? Double(counts.prefix(max(0, limit)).reduce(0, +)) / Double(total) : 0
+    }
+
+    /// How far below the paper its own grain can reach. Ink is darker than paper, so the grain is
+    /// read from the bright side, where only paper is.
+    var grainDepth: Int {
+        var brighter = 0
+        let brightest = counts.indices.last { level in
+            brighter += counts[level]
+            return Double(brighter) >= Double(total) * 0.01
+        }
+        return min(10, max(3, (brightest ?? paper) - paper + 2))
+    }
+
+    private static func count(_ image: CGImage) -> [Int] {
+        var counts = [Int](repeating: 0, count: 256)
         guard let data = image.dataProvider?.data,
-              let ptr = CFDataGetBytePtr(data) else { return 0 }
+              let ptr = CFDataGetBytePtr(data) else { return counts }
         let length = CFDataGetLength(data)
         let bytesPerPixel = max(1, image.bitsPerPixel / 8)
         let width = image.width, height = image.height, rowBytes = image.bytesPerRow
         guard bytesPerPixel >= 3, length > 0, width > 0, height > 0,
-              rowBytes >= width * bytesPerPixel else { return 0 }
+              rowBytes >= width * bytesPerPixel else { return counts }
 
         // Sample on a square grid so roughly `target` pixels are inspected regardless of size.
         let target = 6000
         let step = max(1, Int((Double(width) * Double(height) / Double(target)).squareRoot()))
-        var nonWhite = 0
-        var total = 0
         var y = 0
         while y < height {
             let rowStart = y * rowBytes
@@ -193,12 +260,11 @@ struct OutputValidator {
             while x < width {
                 let o = rowStart + x * bytesPerPixel
                 guard o + 2 < length else { break }
-                if Int(ptr[o]) < 245 || Int(ptr[o + 1]) < 245 || Int(ptr[o + 2]) < 245 { nonWhite += 1 }
-                total += 1
+                counts[Int(min(ptr[o], ptr[o + 1], ptr[o + 2]))] += 1
                 x += step
             }
             y += step
         }
-        return total > 0 ? Double(nonWhite) / Double(total) : 0
+        return counts
     }
 }
