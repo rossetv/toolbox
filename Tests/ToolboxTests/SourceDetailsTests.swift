@@ -23,17 +23,19 @@ final class SourceDetailsTests: XCTestCase {
     """
 
     /// Two pages of 612 by 792 whose corner is at 30, -40. The pages are objects 3 and 4.
-    private func source(catalog: String, rotation: Int = 0, extra: [(num: Int, body: Data)] = []) throws -> URL {
+    private func source(catalog: String, rotation: Int = 0, extra: [(num: Int, body: Data)] = [],
+                        content: String = "0 g 100 150 50 50 re f") throws -> URL {
         func page(_ number: Int) -> (num: Int, body: Data) {
             Fixtures.rawObject(number, "<< /Type /Page /Parent 2 0 R /MediaBox [30 -40 642 752] /Rotate \(rotation) "
                 + "/TrimBox [70 100 400 500] /BleedBox [60 90 410 510] /ArtBox [80 110 300 400] "
-                + "/CropBox [50 80 420 520] /Contents 5 0 R /Resources << >> >>")
+                + "/CropBox [50 80 420 520] /Contents 5 0 R "
+                + "/Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>")
         }
         let url = try Fixtures.rawPDF([
             Fixtures.rawObject(1, "<< /Type /Catalog /Pages 2 0 R \(catalog) >>"),
             Fixtures.rawObject(2, "<< /Type /Pages /Kids [ 3 0 R 4 0 R ] /Count 2 >>"),
             page(3), page(4),
-            Fixtures.rawStream(5, body: Data("0 g 100 150 50 50 re f".utf8)),
+            Fixtures.rawStream(5, body: Data(content.utf8)),
             Fixtures.rawObject(6, Self.information),
         ] + extra, root: 1, name: "details-\(UUID().uuidString).pdf")
         var data = try Data(contentsOf: url)
@@ -41,6 +43,12 @@ final class SourceDetailsTests: XCTestCase {
                              with: Data("/Root 1 0 R /Info 6 0 R".utf8))
         try data.write(to: url)
         return url
+    }
+
+    private static let encoded = Result {
+        let picture = try ShiftedPages.barsPicture(colour: false, landscape: false)
+        return (bitmap: try XCTUnwrap(BilevelScan.binarise(picture)?.cgImage.flatMap(CCITTEncoder.encode)),
+                jpeg: try XCTUnwrap(MRCPageEncoder.encodeJPEG(picture, quality: 0.3)))
     }
 
     /// Both composers, each with its own object numbers for the two pages.
@@ -51,9 +59,7 @@ final class SourceDetailsTests: XCTestCase {
         let details = SourceDetails(of: document)
         let page = try XCTUnwrap(document.page(at: 0))
         let size = PDFWriter.displayedSize(mediaBox: page.bounds(for: .mediaBox), rotation: page.rotation)
-        let picture = try ShiftedPages.barsPicture(colour: false, landscape: false)
-        let bitmap = try XCTUnwrap(BilevelScan.binarise(picture)?.cgImage.flatMap(CCITTEncoder.encode))
-        let jpeg = try XCTUnwrap(MRCPageEncoder.encodeJPEG(picture, quality: 0.3))
+        let (bitmap, jpeg) = try Self.encoded.get()
         return [
             ("black and white", [3, 6], try BilevelPDFComposer.compose(
                 pages: [.init(image: bitmap, size: size), .init(image: bitmap, size: size)], details: details)),
@@ -199,6 +205,75 @@ final class SourceDetailsTests: XCTestCase {
         }
     }
 
+    // MARK: - Language and viewer preferences
+
+    private static let preferences = [
+        "HideToolbar": "true", "HideMenubar": "false", "HideWindowUI": "true", "FitWindow": "true", "CenterWindow": "true",
+        "DisplayDocTitle": "true", "NonFullScreenPageMode": "UseThumbs", "Direction": "R2L", "PrintScaling": "None",
+        "Duplex": "DuplexFlipLongEdge", "PickTrayByPDFSize": "true",
+    ]
+
+    /// What the file made from `catalog` declares, by each composer and by Ghostscript.
+    private func declared(from catalog: String, extra: [(num: Int, body: Data)] = [])
+        async throws -> [(name: String, language: String?, preferences: [String: String])] {
+        // Ghostscript leaves out what nothing points to, so its result is smaller.
+        let unused = Fixtures.rawStream(9, body: Data(repeating: 0x2D, count: 200_000))
+        // With this much text the page is not taken for a scan, which the engine would rebuild.
+        let words = String(repeating: "words ", count: 10)
+        let input = try source(catalog: catalog, extra: extra + [unused], content: "BT /F 9 Tf 60 300 Td (\(words)) Tj ET")
+        let output = input.deletingLastPathComponent().appendingPathComponent("declared-\(UUID().uuidString).pdf")
+        let outcome = try await CompressEngine(runner: GhostscriptRunner())
+            .compress(input, preset: .balanced, to: output) { _ in }
+        guard case .compressed = outcome.compress else { XCTFail("got \(outcome)"); return [] }
+        let results = try rebuilds(of: input).map { ($0.name, $0.data) } + [("Ghostscript", Data(contentsOf: output))]
+        return try results.map { name, data in
+            let document = try XCTUnwrap(PDFDocument(data: data), name)
+            XCTAssertEqual(document.pageCount, 2, name)
+            let catalog = try XCTUnwrap(document.documentRef?.catalog, name)
+            for key in ["AA", "Own"] {
+                var other: CGPDFObjectRef?
+                XCTAssertFalse(CGPDFDictionaryGetObject(catalog, key, &other), "\(name): \(key)")
+            }
+            return (name, document.declaredLanguage.map { String(decoding: $0, as: UTF8.self) }, document.declaredPreferences)
+        }
+    }
+
+    func testTheLanguageAndHowTheFileIsShownAreKept() async throws {
+        let entries = Self.preferences.map { key, value in
+            "/\(key) \(["true", "false"].contains(value) ? "" : "/")\(value)"
+        }.joined(separator: " ")
+        for (name, language, preferences) in try await declared(
+            from: "/Lang (en-GB) /ViewerPreferences << \(entries) >> /AA << >> /Own (mine)") {
+            XCTAssertEqual(language, "en-GB", name)
+            XCTAssertEqual(preferences, Self.preferences, name)
+        }
+    }
+
+    func testACraftedLanguageOrPreferenceChangesNothingElse() async throws {
+        let closing = "en> >> /PUT pdfmark quit ) >> \\ %"
+        let hex = closing.utf8.map { String(format: "%02X", $0) }.joined()
+        let good = "/ViewerPreferences << /Direction /R2L >>"
+        let cases: [(what: String, catalog: String, extra: [(num: Int, body: Data)], language: String?, preferences: [String: String])] = [
+            ("bytes that close a string", "/Lang <\(hex)> \(good)", [], closing, ["Direction": "R2L"]),
+            ("a huge language", "/Lang (\(String(repeating: "e", count: 1_500_000))) \(good)", [], nil, ["Direction": "R2L"]),
+            ("a language of another type", "/Lang [(en)] \(good)", [], nil, ["Direction": "R2L"]),
+            ("a language that is itself", "/Lang 7 0 R \(good)", [Fixtures.rawObject(7, "7 0 R")], nil, ["Direction": "R2L"]),
+            ("preferences that hold themselves", "/Lang (en) /ViewerPreferences 7 0 R",
+             [Fixtures.rawObject(7, "<< /Direction 7 0 R /Duplex [7 0 R] /FitWindow true >>")], "en", ["FitWindow": "true"]),
+            ("values that are not allowed", "/Lang (en) /ViewerPreferences << /HideToolbar (true) /FitWindow 1 "
+                + "/Direction /R2L#20quit /PrintScaling /#3E#3E /CenterWindow true /NumCopies 9999 "
+                + "/Own << /S /JavaScript /JS (bad) >> >>", [], "en", ["CenterWindow": "true"]),
+            ("very many preferences", "/Lang (en) /ViewerPreferences << \((0..<50_000).map { "/K\($0) true" }.joined(separator: " ")) "
+                + "/HideMenubar true >>", [], "en", ["HideMenubar": "true"]),
+        ]
+        for (what, catalog, extra, expected, allowed) in cases {
+            for (name, language, preferences) in try await declared(from: catalog, extra: extra) {
+                XCTAssertEqual(language, expected, "\(what), \(name)")
+                XCTAssertEqual(preferences, allowed, "\(what), \(name)")
+            }
+        }
+    }
+
     // MARK: - Through the engine
 
     /// A scan of one page, with the details added the way an editor saves a change.
@@ -244,5 +319,35 @@ final class SourceDetailsTests: XCTestCase {
             XCTAssertEqual(document.page(at: 0)?.pageRef?.getBoxRect(.trimBox), CGRect(x: 40, y: 140, width: 330, height: 400), name)
             XCTAssertNotNil(data.range(of: Data("/OpenAction [3 0 R /XYZ 10.0000 700.0000 2.0000]".utf8)), name)
         }
+    }
+}
+
+extension PDFDocument {
+    /// The bytes of the catalogue's `/Lang`.
+    var declaredLanguage: Data? {
+        var text: CGPDFStringRef?
+        guard let catalog = documentRef?.catalog, CGPDFDictionaryGetString(catalog, "Lang", &text), let text else { return nil }
+        return Data(bytes: CGPDFStringGetBytePtr(text)!, count: CGPDFStringGetLength(text))
+    }
+
+    /// The catalogue's `/ViewerPreferences`, with "?" for a value that is neither a name nor true or false.
+    var declaredPreferences: [String: String] {
+        var preferences: CGPDFDictionaryRef?
+        var found: [String: String] = [:]
+        guard let catalog = documentRef?.catalog,
+              CGPDFDictionaryGetDictionary(catalog, "ViewerPreferences", &preferences), let preferences else { return [:] }
+        CGPDFDictionaryApplyBlock(preferences, { key, value, _ in
+            var word: UnsafePointer<CChar>?
+            var flag: CGPDFBoolean = 0
+            if CGPDFObjectGetValue(value, .name, &word), let word {
+                found[String(cString: key)] = String(cString: word)
+            } else if CGPDFObjectGetValue(value, .boolean, &flag) {
+                found[String(cString: key)] = flag == 0 ? "false" : "true"
+            } else {
+                found[String(cString: key)] = "?"
+            }
+            return true
+        }, nil)
+        return found
     }
 }

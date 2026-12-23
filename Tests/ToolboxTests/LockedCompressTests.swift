@@ -119,6 +119,25 @@ final class LockedCompressTests: XCTestCase {
         }
     }
 
+    func testALockedFileKeepsItsLanguageAndHowItIsShown() async throws {
+        // Written unencrypted into a locked file, the language reads as other bytes: those must come out.
+        let file = try LockedFixtures.adding(
+            [(1, "<< /Type /Catalog /Pages 2 0 R /Lang (en-GB) /ViewerPreferences "
+                + "<< /DisplayDocTitle true /Direction /R2L /NumCopies 9 >> /Own true >>")],
+            to: LockedFixtures.pdf())
+        let source = try LockedPDF(opening: file, password: password)
+        let language = try XCTUnwrap(source.document.declaredLanguage)
+        XCTAssertEqual(language.count, 5, "precondition")
+
+        let result = try await compressed(source)
+
+        XCTAssertNoThrow(try source.check(result))
+        let document = try LockedPDF(opening: result, password: password).document
+        XCTAssertEqual(document.declaredLanguage, language)
+        XCTAssertEqual(document.declaredPreferences, ["DisplayDocTitle": "true", "Direction": "R2L"])
+        XCTAssertEqual(texts(of: document), ["Page 1", "Page 2"])
+    }
+
     /// Ghostscript would put an attached file in the portfolio's place, and count the pages anew.
     func testAFileThatWouldLoseAPartIsRefusedBeforeGhostscriptRuns() async throws {
         let undercounted = try LockedFixtures.adding([(2, "<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 1 >>")],
