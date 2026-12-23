@@ -72,6 +72,8 @@ final class LockedQueueTests: XCTestCase {
 
             let row = try QueueRowsView.describe(job: env.job(id), model: model, state: .ready)
             XCTAssertEqual(row.trailing, .sizeColumn(current: original, target: "≤\(original)"), kind.rawValue)
+            XCTAssertFalse(row.meta.contains("grow"), "\(kind): \(row.meta)")
+            XCTAssertEqual(model.settled.place, "\(original) total", kind.rawValue)
             XCTAssertEqual(try PerFileSettingsPopover.estimateText(for: env.job(id), model: model), "≤\(original)",
                            kind.rawValue)
             XCTAssertEqual(QualityPopover.total(rows: QualityPopover.rows(for: model), candidate: model.preset).text,
