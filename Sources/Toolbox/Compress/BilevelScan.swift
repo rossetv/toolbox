@@ -42,13 +42,15 @@ struct BilevelBitmap: Equatable {
 ///
 /// **Binarisation is irreversible in appearance terms, so the gate is deliberately strict and
 /// fails closed.** Two independent conditions, both of which a genuine document scan passes
-/// comfortably and a photograph does not:
+/// comfortably and a photograph does not, and a third that looks for what those two let through:
 ///
 /// 1. **Near-greyscale.** Almost no pixel may carry real colour. Luminance alone is not enough:
 ///    saturated yellow has luminance 226 and would sail through an extremes-only test, so a
 ///    yellow-on-white page would binarise to a blank sheet.
 /// 2. **Two-tone luminance.** Almost every pixel must sit near black or near white; the
 ///    anti-aliased edges of glyphs are the only material occupants of the middle.
+/// 3. **Nothing pale would vanish.** A grey stamp or a pencilled signature is too small to fail
+///    either test, yet it is lighter than the threshold and would turn white (`erasesAMark`).
 ///
 /// The page-level gate is applied per page and any failure sends the **whole document** back to
 /// Rung 1 — per-page routing inside one document is v1.1 (spec §5.1).
@@ -78,6 +80,28 @@ enum BilevelScan {
     /// fixture; the residual risk is a B/W corpus outlier declining to Rung 1, which costs
     /// bytes, never quality.
     static let chromaFraction = 0.005
+
+    /// Side of the square cells the page is averaged over to find pale marks, in inches: 8 pixels of
+    /// a 150 dpi scan. That is one JPEG block, whose average its compression keeps.
+    private static let cellSide: CGFloat = 8.0 / 150
+    /// How far a cell looks for paper, in inches. Further, and the uneven light of a scanner would
+    /// count; nearer, and the middle of a pale box would find no paper.
+    private static let paperReach: CGFloat = 1
+    /// Share of a cell that may turn black and still leave it judged, so that grain in a mark close
+    /// to the threshold does not hide it.
+    private static let speckShare = 0.02
+    /// Levels below its paper at which a cell counts as marked. A pencil line fills only part of a
+    /// cell: one a point wide and 16 levels darker than the paper reads 4. Print showing
+    /// through from the back reads less while it is under some ten levels.
+    private static let markDepth = 4.0
+    /// The same limit on a grainy page, in standard deviations of that page's own cells: with some
+    /// 35,000 cells on an A4 page, fewer would mark plain paper.
+    private static let grainDeviations = 5.0
+    /// Fewest connected cells that make a mark. A speck of dust can touch four, at a corner.
+    private static let smallestMark = 5
+    /// Cells from one part of a mark to the next across ink: 18 points, a line of 12-point text with
+    /// its spacing.
+    private static let lineOfText = 5
 
     /// What one pass over a rendered page measures.
     struct PageStatistics: Equatable {
@@ -136,7 +160,9 @@ enum BilevelScan {
 
     /// Reduce a rendered RGB page to one bit per pixel, or `nil` if the page **fails the gate** —
     /// the gate and the reduction are one call so no caller can binarise an ungated page.
-    static func binarise(_ image: CGImage) -> BilevelBitmap? {
+    ///
+    /// - Parameter dpi: the resolution `image` was rendered at.
+    static func binarise(_ image: CGImage, dpi: CGFloat = 300) -> BilevelBitmap? {
         guard let stats = analyse(image), stats.isNearBilevel,
               let data = image.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else { return nil }
         let length = CFDataGetLength(data)
@@ -153,18 +179,136 @@ enum BilevelScan {
 
         let outRow = (width + 7) / 8
         var bits = [UInt8](repeating: 0xFF, count: outRow * height)      // start all-white
+        var cells = Cells(width: width, height: height, side: max(8, Int((dpi * cellSide).rounded())))
         for y in 0..<height {
             let rowStart = y * rowBytes
             let outStart = y * outRow
-            for x in 0..<width {
-                let o = rowStart + x * bytesPerPixel
-                let luminance = (Int(ptr[o]) * 299 + Int(ptr[o + 1]) * 587 + Int(ptr[o + 2]) * 114) / 1000
-                if luminance <= threshold {
-                    bits[outStart + x / 8] &= ~(UInt8(0x80) >> UInt8(x % 8))   // 0 = black
+            for column in 0..<cells.columns {
+                var brightness = 0
+                for x in column * cells.side..<min(width, (column + 1) * cells.side) {
+                    let o = rowStart + x * bytesPerPixel
+                    let r = Int(ptr[o]), g = Int(ptr[o + 1]), b = Int(ptr[o + 2])
+                    // The darkest channel: pale blue or yellow ink is nearly white in luminance.
+                    brightness += min(r, g, b)
+                    if (r * 299 + g * 587 + b * 114) / 1000 <= threshold {
+                        bits[outStart + x / 8] &= ~(UInt8(0x80) >> UInt8(x % 8))   // 0 = black
+                        cells.addBlack(x: x, y: y)
+                    }
+                }
+                cells.brightness[y / cells.side * cells.columns + column] += brightness
+            }
+        }
+        guard !erasesAMark(cells) else { return nil }
+        return BilevelBitmap(width: width, height: height, bytesPerRow: outRow, bits: bits)
+    }
+
+    /// The page in square cells, the last row and column cut short by its edge.
+    private struct Cells {
+        let width: Int, height: Int, side: Int
+        let columns: Int, rows: Int
+        /// The sum of each cell's pixels.
+        var brightness: [Int]
+        /// Pixels turned black in each cell or within a quarter of a cell of it, where the blurred
+        /// edge of ink would pass for a pale mark.
+        private(set) var black: [Int]
+
+        init(width: Int, height: Int, side: Int) {
+            self.width = width
+            self.height = height
+            self.side = side
+            columns = (width + side - 1) / side
+            rows = (height + side - 1) / side
+            brightness = [Int](repeating: 0, count: columns * rows)
+            black = brightness
+        }
+
+        mutating func addBlack(x: Int, y: Int) {
+            let near = side / 4
+            for row in max(0, y - near) / side...min(height - 1, y + near) / side {
+                for column in max(0, x - near) / side...min(width - 1, x + near) / side {
+                    black[row * columns + column] += 1
                 }
             }
         }
-        return BilevelBitmap(width: width, height: height, bytesPerRow: outRow, bits: bits)
+
+        func pixels(row: Int, column: Int) -> Int {
+            min(side, width - column * side) * min(side, height - row * side)
+        }
+    }
+
+    /// Whether the cells that stay white hold something darker than the paper around it, which would
+    /// be gone from the page.
+    ///
+    /// A cell is compared with the paper on both sides of it, along its row or its column. The shadow
+    /// at a page's edge, or a scan placed on a white page, has paper on one side only and is no mark.
+    private static func erasesAMark(_ cells: Cells) -> Bool {
+        let columns = cells.columns, rows = cells.rows
+        let reach = Int(paperReach / cellSide)
+        /// Each cell's average, nil where it holds ink.
+        var levels = [Double?](repeating: nil, count: columns * rows)
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let cell = row * columns + column, pixels = Double(cells.pixels(row: row, column: column))
+                if Double(cells.black[cell]) <= pixels * speckShare {
+                    levels[cell] = Double(cells.brightness[cell]) / pixels
+                }
+            }
+        }
+
+        /// The brightest cell one way, up to the first with ink.
+        func paper(from column: Int, _ row: Int, _ dx: Int, _ dy: Int) -> Double {
+            var brightest = 0.0
+            for step in 1...reach {
+                let x = column + dx * step, y = row + dy * step
+                guard x >= 0, y >= 0, x < columns, y < rows, let level = levels[y * columns + x] else { break }
+                brightest = max(brightest, level)
+            }
+            return brightest
+        }
+        var depths = [Double](repeating: 0, count: columns * rows)
+        var measured: [Double] = []
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let cell = row * columns + column
+                guard let level = levels[cell] else { continue }
+                let around = max(min(paper(from: column, row, 1, 0), paper(from: column, row, -1, 0)),
+                                 min(paper(from: column, row, 0, 1), paper(from: column, row, 0, -1)))
+                guard around > 0 else { continue }
+                depths[cell] = around - level
+                measured.append(depths[cell])
+            }
+        }
+        guard !measured.isEmpty else { return false }
+
+        // Medians, so that the marks themselves do not count as grain.
+        func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+        let usual = median(measured)
+        let deviation = median(measured.map { abs($0 - usual) }) * 1.48
+        let limit = max(markDepth, usual + grainDeviations * deviation)
+
+        for start in depths.indices where depths[start] > limit {
+            var patch = [start], size = 0
+            depths[start] = 0
+            while let cell = patch.popLast() {
+                size += 1
+                if size == smallestMark { return true }
+                let row = cell / columns, column = cell % columns
+                for (dx, dy) in [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)] {
+                    for step in 1...lineOfText {
+                        let x = column + dx * step, y = row + dy * step
+                        guard x >= 0, y >= 0, x < columns, y < rows else { break }
+                        let next = y * columns + x
+                        if depths[next] > limit {
+                            depths[next] = 0
+                            patch.append(next)
+                        }
+                        // Goes on only through ink, which cuts a mark drawn across it into pieces.
+                        guard levels[next] == nil else { break }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     /// Otsu's method: the threshold maximising between-class variance over the histogram.

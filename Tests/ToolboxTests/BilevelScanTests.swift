@@ -137,6 +137,68 @@ final class BilevelScanTests: XCTestCase {
         XCTAssertNil(BilevelScan.binarise(image), "a photo must never be binarised")
     }
 
+    // MARK: pale marks
+
+    /// Each mark is far under the mid-tones and the colour that a page as a whole may carry, and
+    /// lighter than the threshold.
+    func testAPageWithAPaleMarkIsNotBinarised() throws {
+        let line = { (x: Int, y: Int) in (560..<760).contains(x) && abs(y - 700 - x % 60 / 2) < 3 }
+        let marks: [(name: String, colour: (Int, Int, Int), covers: (Int, Int) -> Bool)] = [
+            ("a pencil line", (205, 205, 205), line),
+            ("a light blue signature", (165, 190, 230), line),
+            ("a line across the text", (205, 205, 205), { x, y in (100..<500).contains(y) && abs(x - y) < 6 }),
+            ("a line along the page's edge", (205, 205, 205), { x, y in (20..<28).contains(x) && y > 500 }),
+            ("a tinted box", (232, 232, 232), { x, y in (100..<500).contains(x) && (600..<800).contains(y) }),
+        ]
+        for mark in marks {
+            let image = try scan { x, y in mark.covers(x, y) ? mark.colour : nil }
+            XCTAssertTrue(BilevelScan.isNearBilevel(image), "\(mark.name): the page as a whole must look two-tone")
+            XCTAssertNil(BilevelScan.binarise(image), "\(mark.name) would be erased")
+        }
+    }
+
+    /// What scans of plain black and white pages carry besides their ink.
+    func testAPlainScanIsStillBinarised() throws {
+        let pages: [(name: String, paper: Int, grain: Int, extra: (Int, Int) -> (Int, Int, Int)?)] = [
+            ("clean paper", 244, 0, { _, _ in nil }),
+            ("coarse grain", 236, 18, { _, _ in nil }),
+            // The rows a scanner blurs beside a short black rule fall in cells that hold no ink.
+            ("the blurred edge of a rule", 244, 2, { x, y in
+                guard (200..<360).contains(x) else { return nil }
+                switch y {
+                case 704..<708: return (20, 20, 20)
+                case 702, 703: return (185, 185, 185)
+                default: return nil
+                }
+            }),
+            ("dust", 244, 2, { x, y in (x + 6) % 160 < 12 && (y + 6) % 160 < 12 ? (190, 190, 190) : nil }),
+            ("a shadow down one edge", 244, 2, { x, _ in
+                x < 90 ? (216 + x / 4, 216 + x / 4, 216 + x / 4) : nil
+            }),
+            ("a scan smaller than its white page", 240, 2, { x, y in
+                min(x, y, 899 - x, 899 - y) < 60 ? (255, 255, 255) : nil
+            }),
+        ]
+        for page in pages {
+            let image = try scan(paper: page.paper, grain: page.grain, page.extra)
+            XCTAssertNotNil(BilevelScan.binarise(image), "\(page.name) is no mark")
+        }
+    }
+
+    /// Three inches square at 300 dpi: lines of black bars in the upper half, paper with
+    /// grains of four pixels, up to `grain` levels each way, and whatever `extra` puts over it.
+    private func scan(paper: Int = 244, grain: Int = 2,
+                      _ extra: (Int, Int) -> (Int, Int, Int)?) throws -> CGImage {
+        var rng = Fixtures.RNG()
+        let grains = (0..<225 * 225).map { _ in Int((rng.next() * 2 - 1) * Double(grain)) }
+        return try TestImages.rgb(width: 900, height: 900) { x, y in
+            if (90..<540).contains(y), y % 75 < 30, (80..<820).contains(x), x % 24 < 8 { return (20, 20, 20) }
+            if let colour = extra(x, y) { return colour }
+            let level = paper + grains[y / 4 * 225 + x / 4]
+            return (level, level, level)
+        }
+    }
+
     /// The router's own classification must still agree after the gate was tightened.
     func testGreyscaleScanClassifiesAsBilevelAndPhotoDoesNot() throws {
         let service = PDFService()
