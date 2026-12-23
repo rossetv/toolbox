@@ -22,18 +22,23 @@ One accent, for things you can press. The other colours say what state something
 | `surface` | `#FFFFFF` | `#242426` | Window, cards, popovers, sheets |
 | `text` | `#1D1D1F` | white | Main text |
 | `textSecondary` | black 80% | white 80% | Subtitles |
-| `textTertiary` | black 48% | white 48% | Meta lines, captions, disabled |
-| `accent` | `#0071E3` | `#0A84FF` | Buttons, selection, focus |
-| `link` | `#0066CC` | `#2997FF` | Text links |
-| `success` | `#34C759` | `#32D74B` | Done, savings |
+| `textTertiary` | black 56% | white 56% | Meta lines, captions, disabled |
+| `accent` | `#0071E3` | `#0A84FF` | Rings, glyphs, tints |
+| `accentFill` | `#0071E3` | same | Fills under white words |
+| `link` | `#0061C2` | `#4BA8FF` | Text links, accent-coloured words |
+| `success` | `#207836` | `#32D74B` | Done, savings |
 | `warn` | `#FF9F0A` | same | Needs attention |
-| `danger` | `#D70015` | `#FF453A` | Errors, locked files |
+| `danger` | `#D40015` | `#FF584E` | Errors, locked files |
 | `stroke` | black 16.8% | white 16.8% | Control borders |
 | `sep` | black 12% | white 12% | Separators |
 | `hairline` | black 9.6% | white 9.6% | Fainter inset lines |
 | `fill` | `#1D1D1F` 6% | white 10% | Quiet controls |
 | `track` | `#1D1D1F` 12% | white 12% | Progress track |
 | `documentBadge` | `#FF3B30` | same | The PDF label on thumbnails only |
+
+Under Increase Contrast `textTertiary` goes to 72%, `textSecondary` to 90%, and `stroke`, `sep` and `hairline` to 45%.
+
+Text colours keep 4.5:1 on every row tint (`ThemeTests` checks it), so no `danger` words on `fill` in dark, and no `success` or `danger` words on the update banner.
 
 `SecondaryButton` is `#3A3A3C` in dark, lighter than `surface` on purpose.
 
@@ -74,8 +79,8 @@ Look here before you make a new one.
 | Component | What it is |
 |---|---|
 | `VerbChip` | Compress or OCR. The label switches it, the arrow opens its options: two separate actions for VoiceOver. |
-| `QueueRow` | A file, in every state. Only its thumbnail and name open it. Return opens, Space shows the menu, Delete removes. Whatever hover reveals, focus and right-click reach too. |
-| `QueueRowSizeColumn` | Size now → size after, 70pt, right-aligned |
+| `QueueRow` | A file, in every state. Only its thumbnail and name open it. Return opens, Space shows the menu, Delete removes, ⇧⌘R shows it in Finder. Whatever hover reveals, focus and right-click reach too. |
+| `QueueRowSizeColumn` | Size now → size after, at least 80pt, right-aligned |
 | `StatusIndicator` | Green tick: done. Amber "!": done, with a note. Grey "−": nothing needed. Red triangle: failed. Blue arc: working. Dashed ring: waiting. |
 | `CapsuleProgressBar` | Progress of the whole batch |
 | `CapsuleBadge` | The version in use, and "Now" on a quality card |
@@ -83,7 +88,7 @@ Look here before you make a new one.
 | `BatchCard` | A past batch |
 | `SecondaryButton` | A neutral button |
 | `SegmentedRow`, `DropdownRow`, `ToggleRow`, `RadioRow` | Options inside popovers |
-| `PopoverChrome`, `SheetChrome`, `UpdateBannerChrome` | The frames. `PopoverChrome` turns vibrancy off, or a system switch nearly vanishes when off. |
+| `PopoverChrome`, `SheetChrome` | The frames. `PopoverChrome` turns vibrancy off, or a system switch nearly vanishes when off. |
 
 ### 4.3 Not components
 
@@ -97,7 +102,6 @@ Spacing: `small` 8, `medium` 16 (row inset), `large` 24 (window sides).
 |---|---|---|
 | `control` | 8 | Buttons, chips |
 | `row` | 10 | Rows, quality cards, scan banner |
-| `input` | 11 | Kept from before the redesign |
 | `card` | 12 | Popovers |
 | `sheet` | 14 | Sheets |
 | `pill` | 980 | Badges, toggle tracks |
@@ -108,17 +112,17 @@ Surfaces are flat. Only these have a shadow:
 
 | | Shadow | Ring |
 |---|---|---|
-| Popover | black 24%, radius 23, y 16 | 0.5px `stroke` |
+| Popover | black 24%, radius 23, y 16 | the system's |
 | Sheet | black 34%, radius 30, y 26 | 0.5px `stroke` |
 | Secondary button | black 18%, radius 1.5, y 0.5 | 0.5px `stroke`, inset |
 | Thumbnail | one tight, one wide and soft | none |
 
-**Keyboard focus is a 2px `accent` outline**, on everything you can press.
+**Keyboard focus is the system's ring**, on everything you can press. A row only shapes it to its corners; draw no second one.
 
 - Focus from the keyboard always shows it.
 - Focus from a click never does: give the control `.clearsClickFocus()`, not its own `@FocusState`.
 - Focus the system assigns by itself is cleared by `WindowSetup.installStrayFocusClear(on:)`.
-- Don't use `.focusEffectDisabled()`. It hides the outline from people who need it.
+- Don't use `.focusEffectDisabled()`. It hides the ring from people who need it.
 
 ## 7. Do and don't
 
@@ -138,7 +142,7 @@ Surfaces are flat. Only these have a shadow:
 | `press` | 0.12s | Press |
 | `popover` | 0.3s | Popover: fade, scale, rise |
 | `sheet` | 0.38s | Sheet: fade, scale, rise |
-| `banner` | 0.45s, after 0.15s | Update banner slides down |
+| `banner` | 0.45s | Update banner slides down |
 | `checkPop` | 0.45s | A tick pops, 0.4 → 1.16 → 1; rows 0.25s after the header |
 | `rowPoof` | 0.24s | A removed row: squeeze to 0.88 (0.98 across), drift −5pt, blur 9, fade |
 | `capGlow` | 1.6s | Glow at the end of the progress bar |

@@ -20,21 +20,22 @@ styling inline; nothing here depends on `ToolJob`/`CompressPreset`/view-model st
 
 | File | Role |
 |------|------|
-| `Sources/Toolbox/DesignSystem/Theme.swift` | `enum Theme` — Colors, Radius, Spacing, Shadow, Typography, Motion; `Color(light:dark:)` / `NSColor(hex:)` and the `themeFont(_:)` text helper |
+| `Sources/Toolbox/DesignSystem/Theme.swift` | `enum Theme` — Colors, Radius, Spacing, Typography, Motion; `Color(light:dark:highContrastLight:highContrastDark:)` / `NSColor(hex:)` and the `themeFont(_:)` text helper |
 | `Sources/Toolbox/DesignSystem/Components.swift` | The app-wide primitives: `PrimaryButton`, `LinkButton`, `PDFThumbnail`, `SectionLabel`, `MotionButtonStyle` (the one press/hover style every button wears — plain rendering, `configuration.isPressed` scale, hover lift/fade, Reduce Motion gated), `ParallaxAppIcon` + `parallaxStage(_:)` (the shared pointer-tilt app icon over glow+sheen, backed by `PointerTilt`/`ParallaxStageModifier`; used by the empty state and `AboutView`), `escapeToDismiss(_:)` (backed by `EscapeResponders`, the one app-wide Escape owner) and the `clearsClickFocus()`/`pointingHandCursor()`/`continuousHover(_:)` view modifiers |
-| `Sources/Toolbox/DesignSystem/QueueComponents.swift` | Everything the redesigned window is built from: `VerbChip`, `QueueRow` (+ `Emphasis`, `QueueRowSizeColumn`), `StatusIndicator`, `CapsuleProgressBar`, `CapsuleBadge`, `OptionCard`, `VariantCard`, `BatchCard`, `SecondaryButton`, `SegmentedRow`, `DropdownRow`, `ToggleRow`, `RadioRow`, `CheckRow`, `PopoverChrome` (pins its window's appearance via `NonVibrantWindowAppearance`, draws no tail — every caller now presents through a real system `.popover`), `SheetChrome`, `UpdateBannerChrome`, `QueueRowShimmer` (the active-row sweep, extracted so its `onAppear` fires when the row turns active). Its head comment carries the per-screen component map (which component each of the design's screens uses, and what is deliberately *not* a component) |
+| `Sources/Toolbox/DesignSystem/QueueComponents.swift` | Everything the redesigned window is built from: `VerbChip`, `QueueRow` (+ `Emphasis`, `QueueRowSizeColumn`), `StatusIndicator`, `CapsuleProgressBar`, `CapsuleBadge`, `OptionCard`, `VariantCard`, `BatchCard`, `SecondaryButton`, `SegmentedRow`, `DropdownRow`, `ToggleRow`, `RadioRow`, `CheckRow`, `PopoverChrome` (pins its window's appearance via `NonVibrantWindowAppearance`, draws no tail — every caller now presents through a real system `.popover`), `SheetChrome`, `QueueRowShimmer` (the active-row sweep, extracted so its `onAppear` fires when the row turns active). Its head comment carries the per-screen component map (which component each of the design's screens uses, and what is deliberately *not* a component) |
 
 ## Invariants
 
 - `Theme.Colors` values are built with `Color(light:dark:)`, which wraps an `NSColor`
   dynamic provider resolved lazily at draw time against the *current effective
   appearance* — a `static let` built once stays correct across live light/dark
-  switches with no further plumbing.
+  switches with no further plumbing. The optional high-contrast pair serves Increase Contrast.
+- `accentFill` is the fill under white words; `accent` is for rings and glyphs, `link` for
+  accent-coloured words.
 - `Theme.Radius.pill` (980) is reserved for pill CTAs and compact badges; the primary
   button and rectangular containers use `control` (8), `row` (10), `card` (12) and
   `sheet` (14) — root `DESIGN.md`'s Do/Don't caps rectangular corners at 12px, which
-  every token but the redesign's sheet radius keeps. `input` (11) has no consumer left
-  and is kept only as a token.
+  every token but the redesign's sheet radius keeps.
 - **`PrimaryButton`'s `compact: Bool` variant (13/semibold, 6×16 padding vs. the
   standard 14/semibold, 10×22) is banner-only** — the update banner's slim strip sits
   beside 13pt text, so the standard size overpowers it; every other `PrimaryButton`
@@ -106,6 +107,6 @@ styling inline; nothing here depends on `ToolJob`/`CompressPreset`/view-model st
 ## Related
 
 - Modules: [Queue](queue.md) (`QueueComponents.swift`'s main consumer; the app chrome
-  takes `SheetChrome`/`UpdateBannerChrome` from it too), [App](app.md),
+  takes `SheetChrome` from it too), [App](app.md),
   [Compress](compress.md), [OCR](ocr.md)
 - Human docs: root `DESIGN.md` (the law this module implements)

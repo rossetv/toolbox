@@ -12,7 +12,8 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Drag-over headline | "Drop {n} PDFs" |
 | Drag-over subtitle | "Nothing runs until you press Start." |
 | Header — clear the list | "Clear" |
-| Ready — add more | "+ Add" |
+| Ready — add more | "+ Add" (spoken "Add files") |
+| Not PDFs | "Only PDFs can be added" / "Only PDFs can be added. {n} files were left out." ("1 file was") |
 | Ready — save destination | "Saving beside the originals ⌄" |
 | Ready — drop hint | "Drop more PDFs anywhere in this window" |
 | Ready — footer note | "Your originals stay exactly where they are." |
@@ -23,6 +24,7 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Quality popover — High quality | "Safe to print at full size." |
 | Quality popover — badge | "RECOMMENDED" |
 | OCR popover — labels | "LANGUAGE ON THE PAGE", "HOW CAREFULLY TO READ" |
+| OCR popover — first language | "Automatic" |
 | OCR popover — accuracy caption | "Accurate takes about three times as long and is worth it for handwriting, faint fax paper and small print." |
 | OCR popover — footnote | "Pages that already contain text are left alone." |
 | Per-file settings — subtitle | "Overrides just this file" |
@@ -41,6 +43,7 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Finished — kept the result of an older original | "The new version is {name}. The original has changed, so {name} was kept." |
 | Finished — old version not kept | "Your previous {quality} version could not be kept." |
 | Finished — form fields lost | "This copy’s form fields can’t be filled in any more." |
+| Finished — compressing ran out of time | "Compressing took too long, but the text was added" |
 | Finished — some pages in letters the text cannot hold | "Some pages aren't searchable. Toolbox can't add this alphabet yet." |
 | Change quality — title and buttons | "Change quality" / "Cancel" / "Change {n} files" |
 | Change quality — row lines | "Ready at once, kept from earlier" / "Already {quality}" / "Tried before, can't get any smaller" / "Not ticked, stays {quality}" / "The original was moved or deleted, so this stays as it is" / "… · may stay as it is" / "… · may stay as it is, or grow with its text" |
@@ -54,6 +57,7 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Footer — every scan settled | "Colour scans now keep {sharp text or real paper}, without asking" / "Also used for the {n} that were waiting." / "Ask me each time instead" |
 | Problems — locked | "Needs a password to open" / "Opening…" / "Needs a password to open. You can type it when this run finishes." |
 | Password field | "Password" / "Unlock" (spoken "Password for {name}", row action "Enter password") |
+| Problems — locked, not yet tried (spoken) | "Waiting for a password" |
 | Unlocked | "{n} pages, {kind}. The new file will have the same password." / "…, with a weaker lock than the original." (spoken "{name} unlocked", "{n} files unlocked") |
 | Limits only | "{n} pages, {kind}. The new file keeps the same limits on its use." |
 | Locked or limited, with text asked for | "It will be compressed with no text added." / "Toolbox can't add text to a locked file." (or "a file with limits on its use") |
@@ -62,9 +66,16 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Finished — locked | "Same password." / "Weaker lock than the original." / "Locked with the password you typed." / "No text could be added to a locked file." (or "a file with limits on its use") |
 | Problems — moved/renamed | "Moved or renamed since you added it" |
 | Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
+| Problems — no permission | "Toolbox isn't allowed to open this file. Check its permissions." |
+| Problems — the save folder refused | "Choose Folder…", tooltip "Saves the whole list there, and tries this file again." |
+| Folder panel | "Choose where to save the files in this list." / "Use Folder" |
+| File menu | "Change Quality…" |
+| Row, on the keyboard | "Show in Finder" (⇧⌘R) |
 | Row menu — remove | "Remove from List" / "Files on your Mac stay where they are." |
 | Recent batches — title/footer | "{total} saved in total" / "Kept on this Mac. Clearing it doesn't delete any files." |
 | Recent batches — controls | "Clear list" / "Done" |
+| Recent batches — asking to clear | "Clear the list of recent batches?" / "Only the list is cleared. No files are deleted." / "Clear list" / "Cancel" |
+| Recent batches — folder gone | "Folder not found" / "“{folder}” can't be found. It may have been moved or deleted, or its disk is not connected." / "OK" |
 | Update banner | "A newer version {version} is available" / "See what changed" / "Update" |
 | Update banner — updating | "Updating to {version}…"; "Downloading… {pct}%" / "Verifying…" / "Cancelling…" / "Installing…" / "Restarting…" |
 | Update banner — ready | "Version {version} is ready to install" / "Restart to update" / "Restarting clears your list." |
