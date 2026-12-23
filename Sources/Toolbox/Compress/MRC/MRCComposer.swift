@@ -44,6 +44,8 @@ enum MRCComposer {
         let size: CGSize
         /// The page's `/CropBox`, in the composed page's own space. Nil when the source has none.
         var crop: CGRect?
+        /// The source page's `/UserUnit`, so that the page keeps its size on paper.
+        var userUnit: CGFloat = 1
     }
 
     enum Failure: Error {
@@ -103,7 +105,7 @@ enum MRCComposer {
             }
             let width = Self.number(page.size.width)
             let height = Self.number(page.size.height)
-            let cropBox = BilevelPDFComposer.cropBoxEntry(page.crop)
+            let boxes = BilevelPDFComposer.boxEntries(crop: page.crop, userUnit: page.userUnit)
 
             switch page.content {
             case .jpeg(let image):
@@ -112,7 +114,7 @@ enum MRCComposer {
 
                 beginObject(pageObject)
                 append("""
-                << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(cropBox) \
+                << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxes) \
                 /Resources << /XObject << /Im0 \(imageObject) 0 R >> >> \
                 /Contents \(contentObject) 0 R >>
                 endobj
@@ -134,7 +136,7 @@ enum MRCComposer {
 
                 beginObject(pageObject)
                 append("""
-                << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(cropBox) \
+                << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxes) \
                 /Resources << /XObject << /Bg \(bgObject) 0 R /Fg \(fgObject) 0 R >> >> \
                 /Contents \(contentObject) 0 R >>
                 endobj

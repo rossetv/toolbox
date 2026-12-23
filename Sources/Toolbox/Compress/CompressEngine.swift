@@ -515,8 +515,7 @@ struct CompressEngine {
         guard carriesOver(document, maxPages: maxBilevelPages) else { return false }
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
-            guard let page = document.page(at: $0) else { return false }
-            return page.annotations.isEmpty && isMeasuredInPoints(page)
+            return document.page(at: $0)?.annotations.isEmpty == true
         }
     }
 
@@ -528,17 +527,22 @@ struct CompressEngine {
         return try (0..<document.pageCount).allSatisfy {
             try Task.checkCancellation()
             guard let page = document.page(at: $0) else { return false }
-            return MRCClassifier.structure(of: page) == .simpleSingleImage && isMeasuredInPoints(page)
+            return MRCClassifier.structure(of: page) == .simpleSingleImage
         }
     }
 
-    /// False for a page with a `/UserUnit` of its own. A rebuilt page would come out at another size
-    /// on paper, and its resolution would be judged wrongly.
-    private static func isMeasuredInPoints(_ page: PDFPage) -> Bool {
+    /// How many points one unit of the page's own space measures, from its `/UserUnit`.
+    private static func userUnit(of page: PDFPage) -> CGFloat {
         var unit: CGPDFReal = 1
         guard let dictionary = page.pageRef?.dictionary,
-              CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit) else { return true }
-        return unit == 1
+              CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit), unit >= 0.0001, unit.isFinite else { return 1 }
+        return unit
+    }
+
+    /// The page's longest side in points, which its resolution is judged by. A unit below one point
+    /// does not count, so that it never makes the picture coarser.
+    private static func longestSide(of page: PDFPage, box: CGRect) -> CGFloat {
+        max(box.width, box.height) * max(1, userUnit(of: page))
     }
 
     /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
@@ -631,7 +635,7 @@ struct CompressEngine {
 
             // Render at the preset's bilevel DPI, bounded so a hostile /MediaBox cannot blow memory.
             let scale = CGFloat(preset.bilevelDPI) / 72.0
-            let longestSide = max(box.width, box.height)
+            let longestSide = Self.longestSide(of: page, box: box)
             let maxDimension = min(longestSide * scale, Self.maxBilevelPixels)
 
             // That cap is a memory guard and must never double as a silent quality decision. On a
@@ -653,6 +657,7 @@ struct CompressEngine {
             pages.append(.init(image: encoded,
                                size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
                                crop: crop,
+                               userUnit: Self.userUnit(of: page),
                                text: ocrText))
             progress(Double(index + 1) / Double(document.pageCount))
         }
@@ -718,7 +723,7 @@ struct CompressEngine {
             // while paying only the honest byte count. Absent (non-single-image page — never on this
             // path) it does not constrain.
             let scale = CGFloat(preset.bilevelDPI) / 72.0
-            let longestSide = max(box.width, box.height)
+            let longestSide = Self.longestSide(of: page, box: box)
             let sourceCap = MRCClassifier.sourceImageLongEdge(of: page).map(CGFloat.init)
                 ?? .greatestFiniteMagnitude
             let maxDimension = min(longestSide * scale, Self.maxBilevelPixels, sourceCap)
@@ -744,7 +749,8 @@ struct CompressEngine {
             // uses the displayed size (swapped at 90°/270°) and carries no `/Rotate` — see `MRCComposer.Page`.
             pages.append(MRCComposer.Page(content: content,
                                           size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
-                                          crop: Self.displayedCrop(of: page, mediaBox: box)))
+                                          crop: Self.displayedCrop(of: page, mediaBox: box),
+                                          userUnit: Self.userUnit(of: page)))
             verdicts.append(verdict)
             if case .mrcEncoded = verdict { anyMRC = true }
             progress(Double(index + 1) / Double(document.pageCount))
@@ -821,7 +827,7 @@ struct CompressEngine {
         let scale = CGFloat(preset.imageDPI) / 72.0
         let sourceCap = MRCClassifier.sourceImageLongEdge(of: page).map(CGFloat.init)
             ?? .greatestFiniteMagnitude
-        let maxDimension = min(max(box.width, box.height) * scale, Self.maxBilevelPixels, sourceCap)
+        let maxDimension = min(Self.longestSide(of: page, box: box) * scale, Self.maxBilevelPixels, sourceCap)
         guard let image = try? service.render(page, maxDimension: maxDimension),
               let jpeg = MRCPageEncoder.encodeJPEG(image, quality: MRCPageEncoder.fallbackQuality(for: preset))
         else { throw MRCDecline() }

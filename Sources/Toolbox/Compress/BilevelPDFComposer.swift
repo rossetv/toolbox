@@ -26,15 +26,19 @@ enum BilevelPDFComposer {
         let size: CGSize
         /// The page's `/CropBox`, in the composed page's own space. Nil when the source has none.
         let crop: CGRect?
+        /// The source page's `/UserUnit`, so that the page keeps its size on paper.
+        let userUnit: CGFloat
         /// An invisible OCR text layer to re-embed on this page. Empty for a scan with no text.
         /// `PDFWriter.contentStream` — the same emitter the OCR tool uses — sets text that reads
         /// upright on a turned page, so each part is written with its own rotation as the page's.
         let text: [TurnedText]
 
-        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, text: [TurnedText] = []) {
+        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, userUnit: CGFloat = 1,
+             text: [TurnedText] = []) {
             self.image = image
             self.size = size
             self.crop = crop
+            self.userUnit = userUnit
             self.text = text
         }
     }
@@ -101,7 +105,7 @@ enum BilevelPDFComposer {
             let fontEntry = page.text.isEmpty ? "" : " /Font << /\(fontResource) \(fontObject) 0 R >>"
             beginObject(pageObject)
             append("""
-            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(cropBoxEntry(page.crop)) \
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxEntries(crop: page.crop, userUnit: page.userUnit)) \
             /Resources << /XObject << /Im0 \(imageObject) 0 R >>\(fontEntry) >> \
             /Contents \(contentObject) 0 R >>
             endobj
@@ -162,11 +166,15 @@ enum BilevelPDFComposer {
         return out
     }
 
-    /// The page dictionary's `/CropBox` entry, empty when there is no box to write.
-    static func cropBoxEntry(_ crop: CGRect?) -> String {
-        guard let crop else { return "" }
-        let corners = [crop.minX, crop.minY, crop.maxX, crop.maxY].map(number).joined(separator: " ")
-        return " /CropBox [\(corners)]"
+    /// The page dictionary's `/CropBox` and `/UserUnit` entries, each left out when it says nothing.
+    static func boxEntries(crop: CGRect?, userUnit: CGFloat) -> String {
+        var entries = ""
+        if let crop {
+            let corners = [crop.minX, crop.minY, crop.maxX, crop.maxY].map(number).joined(separator: " ")
+            entries += " /CropBox [\(corners)]"
+        }
+        if userUnit != 1 { entries += " /UserUnit \(number(userUnit))" }
+        return entries
     }
 
     /// `data` as `/FlateDecode` reads it: Apple gives bare DEFLATE, which zlib wraps in a two-byte

@@ -107,15 +107,20 @@ final class PageBoxTests: XCTestCase {
     // MARK: - Size on paper
 
     func testAPageMeasuredInLargerUnitsKeepsItsSizeOnPaper() async throws {
-        for colour in [false, true] {
-            let input = try scan(colour: colour, extra: "/UserUnit 2")
-            let (outcome, output) = try await compress(input, .smallestSize)
-            XCTAssertEqual(outcome.shippedVariant, .plain)
+        for (colour, unit) in [(false, 2.0), (true, 1.25)] {
+            let input = try scan(colour: colour, extra: "/UserUnit \(unit)")
+            let (outcome, output) = try await compress(input, .balanced)
+            XCTAssertEqual(outcome.shippedVariant, colour ? .mrc : .plain)
             let page = try onlyPage(output)
-            var unit: CGPDFReal = 1
-            if let dictionary = page.pageRef?.dictionary { CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit) }
-            XCTAssertEqual(page.bounds(for: .mediaBox).width * unit, ShiftedPages.size.width * 2, accuracy: 0.5,
-                           "colour \(colour)")
+            var kept: CGPDFReal = 1
+            if let dictionary = page.pageRef?.dictionary { CGPDFDictionaryGetNumber(dictionary, "UserUnit", &kept) }
+            XCTAssertEqual(page.bounds(for: .mediaBox).width * kept, ShiftedPages.size.width * unit, accuracy: 0.5)
+
+            // The sharp layer: its pixels over the inches the page really measures.
+            let text = String(decoding: try Data(contentsOf: output), as: UTF8.self)
+            let height = try XCTUnwrap(text.range(of: "/Rows [0-9]+", options: .regularExpression), "not rebuilt")
+            let rows = try XCTUnwrap(Double(text[height].dropFirst(6)))
+            XCTAssertGreaterThanOrEqual(rows / (11 * unit), CompressEngine.minBilevelDPI, "colour \(colour)")
         }
     }
 
