@@ -119,9 +119,9 @@ struct QueueView: View {
             onDrop: { acceptDrop($0) }
         ))
         // A drop adds its files one at a time, so the line is read out once its count has settled.
-        .task(id: model.notPDFNotice) {
-            guard let line = model.notPDFNotice,
-                  (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+        .task(id: model.notPDFRejections) {
+            guard (try? await Task.sleep(for: .milliseconds(300))) != nil,
+                  let line = model.notPDFNotice else { return }
             AccessibilityNotification.Announcement(line).post()
         }
         // The modality a system sheet gave for free, restored by hand: presenting in-window put
