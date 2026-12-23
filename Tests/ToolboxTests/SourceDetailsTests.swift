@@ -144,6 +144,42 @@ final class SourceDetailsTests: XCTestCase {
         }
     }
 
+    func testAListSharedByManyNodesIsReadOnlySoFar() throws {
+        // A hundred nodes share one list of 10,000 entries; its later label for the page is the one that counts.
+        let url = try source(catalog: "/PageLabels 7 0 R", extra: [
+            Fixtures.rawObject(7, "<< /Kids [\((10..<110).map { "\($0) 0 R" }.joined(separator: " "))] >>"),
+            Fixtures.rawObject(8, "[\(String(repeating: "0 << /S /r >> ", count: 4_999))0 << /S /A >>]"),
+        ] + (10..<110).map { Fixtures.rawObject($0, "<< /Nums 8 0 R >>") })
+        let file = try XCTUnwrap(CGPDFDocument(url as CFURL))
+        var tree: CGPDFDictionaryRef?
+        CGPDFDictionaryGetDictionary(try XCTUnwrap(file.catalog), "PageLabels", &tree)
+        XCTAssertEqual(SourceDetails.leaves(of: try XCTUnwrap(tree), key: "Nums").count, 41)
+        let details = SourceDetails(of: try XCTUnwrap(PDFDocument(url: url)))
+        XCTAssertEqual(details.catalog(pageObjects: [3, 4]), " /PageLabels << /Nums [0 << /S /A >>] >>")
+    }
+
+    func testALongSharedStringIsNotWrittenOutForEveryEntry() throws {
+        let long = String(repeating: "a", count: 8_000)
+        let cases = [
+            (catalog: "/PageLabels << /Nums [\(String(repeating: "0 7 0 R ", count: 2_000))] >>",
+             object: "<< /P (\(long)) >>",
+             copied: " /PageLabels << /Nums [0 << /P <\(String(repeating: "61", count: 8_000))> >>] >>"),
+            // Every name but the last is as long as the one asked for and differs only at its end.
+            (catalog: "/OpenAction (\(long)b) /Names << /Dests << /Names "
+                + "[\(String(repeating: "7 0 R [4 0 R /Fit] ", count: 2_000))(\(long)b) [3 0 R /Fit]] >> >>",
+             object: "(\(long)c)", copied: " /OpenAction [3 0 R /Fit]"),
+        ]
+        for (catalog, object, copied) in cases {
+            let url = try source(catalog: catalog, extra: [Fixtures.rawObject(7, object)])
+            let document = try XCTUnwrap(PDFDocument(url: url))
+            let started = Date()
+            let details = SourceDetails(of: document)
+            // Writing the string out for each of the 2,000 entries takes many times this.
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+            XCTAssertEqual(details.catalog(pageObjects: [3, 4]), copied)
+        }
+    }
+
     func testNothingThatRunsOrPointsElsewhereIsCopied() throws {
         let actions = ["<< /S /JavaScript /JS (bad) >>", "<< /S /Launch /F (bad) >>", "<< /S /URI /URI (bad) >>",
                        "<< /S /GoToR /F (bad) /D [0 /Fit] >>", "<< /S /Named /N /Print >>", "[99 0 R /Fit]", "[7 /Fit]",

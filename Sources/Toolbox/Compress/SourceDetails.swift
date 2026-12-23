@@ -87,11 +87,12 @@ struct SourceDetails {
         var tree: CGPDFDictionaryRef?
         guard CGPDFDictionaryGetDictionary(catalog, "PageLabels", &tree), let tree else { return "" }
         var labels: [Int: String] = [:]
-        for leaf in leaves(of: tree, key: "Nums") {
-            for index in stride(from: 0, to: CGPDFArrayGetCount(leaf) - 1, by: 2) {
+        // Backwards, so that the label which counts for a page comes first and no other is written out.
+        for leaf in leaves(of: tree, key: "Nums").reversed() {
+            for index in stride(from: 0, to: CGPDFArrayGetCount(leaf) - 1, by: 2).reversed() {
                 var page: CGPDFInteger = 0
                 var label: CGPDFDictionaryRef?
-                guard CGPDFArrayGetInteger(leaf, index, &page), (0..<pageCount).contains(page),
+                guard CGPDFArrayGetInteger(leaf, index, &page), (0..<pageCount).contains(page), labels[page] == nil,
                       CGPDFArrayGetDictionary(leaf, index + 1, &label), let label else { continue }
                 var entries = ""
                 if let style = word(label, "S", of: ["D", "R", "r", "A", "a"]) { entries += " /S /\(style)" }
@@ -174,7 +175,7 @@ struct SourceDetails {
         for leaf in leaves(of: tree, key: "Names") {
             for index in stride(from: 0, to: CGPDFArrayGetCount(leaf) - 1, by: 2) {
                 var key: CGPDFStringRef?
-                if CGPDFArrayGetString(leaf, index, &key), let key, string(key) == string(wanted),
+                if CGPDFArrayGetString(leaf, index, &key), let key, same(key, wanted),
                    CGPDFArrayGetObject(leaf, index + 1, &named) {
                     return array(named)
                 }
@@ -226,15 +227,18 @@ struct SourceDetails {
 
     /// The arrays a name or number tree holds under `key`.
     static func leaves(of tree: CGPDFDictionaryRef, key: String) -> [CGPDFArrayRef] {
-        var found: [CGPDFArrayRef] = []
+        var found: [CGPDFArrayRef] = [], entries = 0
         var seen: Set<CGPDFDictionaryRef> = []   // a damaged tree may hold itself
-        // Nodes can share one long list of kids, so the walk has a limit too.
+        // Nodes can share one long list, of kids or of entries, so the walk has limits too.
         var pending = [tree], visitsLeft = 10_000
-        while let node = pending.popLast(), visitsLeft > 0 {
+        while let node = pending.popLast(), visitsLeft > 0, entries <= 400_000 {
             guard seen.insert(node).inserted else { continue }
             visitsLeft -= 1
             var leaf: CGPDFArrayRef?
-            if CGPDFDictionaryGetArray(node, key, &leaf), let leaf { found.append(leaf) }
+            if CGPDFDictionaryGetArray(node, key, &leaf), let leaf {
+                found.append(leaf)
+                entries += CGPDFArrayGetCount(leaf)
+            }
             var kids: CGPDFArrayRef?
             guard CGPDFDictionaryGetArray(node, "Kids", &kids), let kids else { continue }
             for index in 0..<min(CGPDFArrayGetCount(kids), visitsLeft) {
@@ -250,6 +254,12 @@ struct SourceDetails {
         guard CGPDFDictionaryGetName(dictionary, key, &word), let word else { return nil }
         let text = String(cString: word)
         return allowed.contains(text) ? text : nil
+    }
+
+    private static func same(_ one: CGPDFStringRef, _ other: CGPDFStringRef) -> Bool {
+        let length = CGPDFStringGetLength(one)
+        return length == CGPDFStringGetLength(other)
+            && memcmp(CGPDFStringGetBytePtr(one), CGPDFStringGetBytePtr(other), length) == 0
     }
 
     /// The same bytes, so whichever encoding the text is in stays as it is.
