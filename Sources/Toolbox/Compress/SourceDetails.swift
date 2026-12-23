@@ -56,9 +56,11 @@ struct SourceDetails {
 
     private static func information(_ dictionary: CGPDFDictionaryRef) -> String? {
         var entries: [String] = []
+        var changed: CGPDFObjectRef?
         CGPDFDictionaryApplyBlock(dictionary, { key, value, _ in
             var text: CGPDFStringRef?
             var word: UnsafePointer<CChar>?
+            if strcmp(key, "ModDate") == 0 { return true }
             if CGPDFObjectGetValue(value, .string, &text), let text {
                 entries.append("\(name(key)) \(string(text))")
             } else if CGPDFObjectGetValue(value, .name, &word), let word {
@@ -66,7 +68,17 @@ struct SourceDetails {
             }
             return true
         }, nil)
+        // The file is made now, so it cannot have been changed last when its source was.
+        if CGPDFDictionaryGetObject(dictionary, "ModDate", &changed) { entries.append("/ModDate (\(now()))") }
         return entries.isEmpty ? nil : "<< \(entries.sorted().joined(separator: " ")) >>"
+    }
+
+    private static func now() -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "UTC")
+        format.dateFormat = "'D:'yyyyMMddHHmmss'Z'"
+        return format.string(from: Date())
     }
 
     // MARK: - Page labels

@@ -12,8 +12,8 @@ import XCTest
 /// What a file rebuilt from a scan still says about itself.
 final class SourceDetailsTests: XCTestCase {
     private static let information = """
-    << /Title <FEFF0054006900740065006C201C> /Author (Some \\(one\\) \\351) /Subject (Subject) /Keywords (one, two) \
-    /Creator (Scanner) /Producer (Maker) /CreationDate (D:20200102030405Z) /Trapped /True /Own#20key (mine) \
+    << /Title <FEFF005400690074006C0065201C> /Author (Some \\(one\\) \\351) /Subject (Subject) /Keywords (one, two) \
+    /Creator (Scanner) /Producer (Maker) /CreationDate (D:20200102030405Z) /ModDate (D:20210102030405Z) /Trapped /True /Own#20key (mine) \
     /Odd << /S /JavaScript /JS (bad) >> >>
     """
     private static let everyDetail = """
@@ -132,6 +132,53 @@ final class SourceDetailsTests: XCTestCase {
             catalog: "/OpenAction << /S /GoTo /D [3 0 R /Fit] /Next << /S /JavaScript /JS (bad) >> >>")) {
             XCTAssertNotNil(data.range(of: Data("/OpenAction [\(pages[0]) 0 R /Fit]".utf8)), name)
             XCTAssertNil(data.range(of: Data("JavaScript".utf8)), name)
+        }
+    }
+
+    // MARK: - Through the engine
+
+    /// A scan of one page, with the details added the way an editor saves a change.
+    private func scanWithDetails(colour: Bool) throws -> URL {
+        let url = try ShiftedPages.scan(ShiftedPages.barsPicture(colour: colour, landscape: false), origin: .zero,
+                                        rotation: 0, extra: "/TrimBox [40 140 370 540]")
+        var data = try Data(contentsOf: url)
+        let end = String(decoding: data.suffix(60), as: UTF8.self).split(whereSeparator: \.isNewline)
+        let previous = try XCTUnwrap(end.dropLast().last)
+        var table = "xref\n"
+        for (number, body) in [(1, "<< /Type /Catalog /Pages 2 0 R /OpenAction [3 0 R /XYZ 10 700 2] \(Self.everyDetail) >>"),
+                               (9, Self.information)] {
+            table += "\(number) 1\n" + String(format: "%010d 00000 n \n", data.count)
+            data.append(Data("\(number) 0 obj\n\(body)\nendobj\n".utf8))
+        }
+        let start = data.count
+        data.append(Data((table + "trailer\n<< /Size 10 /Root 1 0 R /Info 9 0 R /Prev \(previous) >>\n"
+            + "startxref\n\(start)\n%%EOF\n").utf8))
+        try data.write(to: url)
+        return url
+    }
+
+    func testACompressedScanKeepsItsDetails() async throws {
+        for colour in [false, true] {
+            let input = try scanWithDetails(colour: colour), name = "colour \(colour)"
+            let source = try XCTUnwrap(PDFDocument(url: input))
+            XCTAssertEqual(source.page(at: 0)?.label, "iv", "the made-up file must have labels")
+            let output = input.deletingLastPathComponent().appendingPathComponent("details-out.pdf")
+            let started = Date().addingTimeInterval(-1)
+            _ = try await CompressEngine(runner: GhostscriptRunner())
+                .compress(input, preset: .balanced, to: output) { _ in }
+
+            let data = try Data(contentsOf: output)
+            XCTAssertNotNil(data.range(of: Data("CCITTFaxDecode".utf8)), "\(name): not rebuilt")
+            let document = try XCTUnwrap(PDFDocument(data: data), name), about = document.documentAttributes ?? [:]
+            XCTAssertEqual(about[PDFDocumentAttribute.titleAttribute] as? String, "Title\u{201C}", name)
+            XCTAssertEqual(about[PDFDocumentAttribute.creationDateAttribute] as? Date,
+                           Date(timeIntervalSince1970: 1_577_934_245), name)
+            let changed = try XCTUnwrap(about[PDFDocumentAttribute.modificationDateAttribute] as? Date, name)
+            XCTAssertGreaterThanOrEqual(changed, started, name)
+            XCTAssertLessThanOrEqual(changed, Date(), name)
+            XCTAssertEqual(document.page(at: 0)?.label, "iv", name)
+            XCTAssertEqual(document.page(at: 0)?.pageRef?.getBoxRect(.trimBox), CGRect(x: 40, y: 140, width: 330, height: 400), name)
+            XCTAssertNotNil(data.range(of: Data("/OpenAction [3 0 R /XYZ 10.0000 700.0000 2.0000]".utf8)), name)
         }
     }
 }
