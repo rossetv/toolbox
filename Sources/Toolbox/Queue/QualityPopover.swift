@@ -46,7 +46,7 @@ struct QualityPopover: View {
     /// Every row Start would compress at one quality or another, with its own override preset
     /// (nil = follows the batch) and its analysis, decoupled from `ToolJob` so the pure total below
     /// is directly testable. That leaves out a locked, damaged or skipped file, and counts a
-    /// finished one at each quality that would arm it to run again, whichever is chosen.
+    /// finished one at every quality: at the size it has where that quality would not run it again.
     static func rows(for model: QueueViewModel) -> [RowInput] {
         model.jobs.compactMap { job -> RowInput? in
             let isWaiting = QueueRowPartition.classify(job: job, inspections: model.inspections,
@@ -56,9 +56,10 @@ struct QualityPopover: View {
                 if case .armed = model.recompressState(for: job, batch: $0) { return true }
                 return false
             }
-            guard !runsAt.isEmpty else { return nil }
+            let finished = !isWaiting && model.hasQualityToChange(job) ? model.versions(for: job) : nil
+            guard finished != nil || !runsAt.isEmpty else { return nil }
             let analysis = model.analysis(for: job)
-            let current = isWaiting ? nil : model.versions(for: job)?.shipped?.bytes
+            let current = finished.map { $0.shipped?.bytes ?? $0.originalBytes }
             var estimates = analysis?.estimates
             // A finished file is priced as the change screen prices it.
             if let current {

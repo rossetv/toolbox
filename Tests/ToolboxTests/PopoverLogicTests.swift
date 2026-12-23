@@ -110,6 +110,22 @@ final class PopoverLogicTests: XCTestCase {
                        Array(repeating: HeavyEnv.heavyBytes, count: 3))
     }
 
+    func testAFileThatWasAlreadyAsSmallAsItCouldBeIsStillCounted() async throws {
+        let env = try HeavyEnv()
+        env.stub.script = { _, _ in
+            .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 9_000, compress: .noGain(bytes: 9_000)),
+                  shippedBytes: nil, runnerUpBytes: nil)
+        }
+        try await env.addRow()
+        env.model.compress()
+        try await waitUntil(timeout: 10) { !env.model.isRunning }
+
+        let rows = QualityPopover.rows(for: env.model)
+
+        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 9_000)
+        XCTAssertNotEqual(QualityPopover.totalText(rows: rows, candidate: .balanced), "—")
+    }
+
     /// Such a file never gets an estimate, so counting it would hide every total for good.
     func testQualityPopoverLeavesOutFilesThatWillNotRun() async throws {
         let env = try HeavyEnv()
