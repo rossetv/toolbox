@@ -9,6 +9,7 @@ import AppKit
 import CoreGraphics
 import PDFKit
 import SwiftUI
+import Vision
 import XCTest
 @testable import Toolbox
 
@@ -1513,11 +1514,49 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(ofLimited, 0)
     }
 
+    func testATextOnlyFilesSettingsOfferNoQualitySharpTextOrEstimate() async throws {
+        let model = try lockedModel()
+        model.ocrOn = true
+        let scan = try await add(Fixtures.imagePDF(), to: model)
+        let before = try await popover(in: model, for: scan.id)
+        XCTAssertEqual(before.switches, 2, "precondition: sharp text and OCR")
+
+        model.compressOn = false
+        let textOnly = try await popover(in: model, for: scan.id)
+
+        XCTAssertEqual(textOnly.switches, 1)
+        for word in ["Smallest", "Sharp text", "Estimate"] {
+            XCTAssertTrue(before.words.contains(word), "precondition: \(before.words)")
+            XCTAssertFalse(textOnly.words.contains(word), textOnly.words)
+        }
+    }
+
+    /// The row still says it has its own settings, so there has to be a way to drop them.
+    func testATextOnlyFileWithItsOwnQualityCanStillBeReset() async throws {
+        let model = try lockedModel()
+        model.ocrOn = true
+        let plain = try await add(Fixtures.bornDigitalPDF(pages: 1), to: model)
+        model.setOverride(RowOverride(preset: .smallestSize), for: plain.id)
+        model.compressOn = false
+
+        let words = try await popover(in: model, for: plain.id).words
+
+        XCTAssertTrue(words.contains("Reset override"), words)
+        XCTAssertFalse(words.contains("Estimate"), words)
+    }
+
     private func switches(in model: QueueViewModel, for id: ToolJob.ID) async throws -> Int {
+        try await popover(in: model, for: id).switches
+    }
+
+    private func popover(in model: QueueViewModel,
+                         for id: ToolJob.ID) async throws -> (switches: Int, words: String) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 480), styleMask: [.titled],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: PerFileSettingsPopover(model: model, jobID: id))
+        window.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: PerFileSettingsPopover(model: model, jobID: id)
+            .background(Color.white))
         host.frame = window.contentLayoutRect
         window.contentView = host
         window.orderBack(nil)
@@ -1526,7 +1565,13 @@ final class QueueViewStateTests: XCTestCase {
         func count(_ view: NSView) -> Int {
             (view is NSSwitch ? 1 : 0) + view.subviews.reduce(0) { $0 + count($1) }
         }
-        return count(host)
+        // SwiftUI's own text and buttons have no view to look for, so what is drawn is read.
+        let shot = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: shot)
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(shot.cgImage)).perform([request])
+        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        return (count(host), lines.joined(separator: "\n"))
     }
 
     func testTheHeaderCountsTheSizeOfEveryFile() async throws {

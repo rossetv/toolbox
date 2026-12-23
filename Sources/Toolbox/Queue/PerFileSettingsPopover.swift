@@ -31,7 +31,7 @@ struct PerFileSettingsPopover: View {
         let compresses = model.effectiveVerbs(for: jobID).compress
         return VStack(alignment: .leading, spacing: 14) {
             header(job)
-            if !isProtected || compresses {
+            if compresses {
                 VStack(alignment: .leading, spacing: 4) {
                     SectionLabel("Quality")
                     SegmentedRow(options: CompressPreset.allCases.map(\.title), selection: presetIndex)
@@ -45,21 +45,24 @@ struct PerFileSettingsPopover: View {
                     .themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                rebuildToggle(for: job)
+                if compresses { rebuildToggle(for: job) }
                 ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
             }
-            if !isProtected || compresses { estimate(for: job) }
+            // With nothing to estimate, the way to drop the row's own settings stays.
+            if compresses || hasOverride { footer(for: job, showsEstimate: compresses) }
         }
         .padding(10)
     }
 
-    private func estimate(for job: ToolJob) -> some View {
+    private func footer(for job: ToolJob, showsEstimate: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Divider()
             HStack {
-                (Text("Estimate ").themeFont(.body13)
-                    + Text(estimateText(for: job)).themeFont(.body13).fontWeight(.semibold))
-                    .foregroundStyle(Theme.Colors.text)
+                if showsEstimate {
+                    (Text("Estimate ").themeFont(.body13)
+                        + Text(estimateText(for: job)).themeFont(.body13).fontWeight(.semibold))
+                        .foregroundStyle(Theme.Colors.text)
+                }
                 Spacer(minLength: Theme.Spacing.small)
                 // Hidden rather than removed while the row matches the batch: this footer row's
                 // height is set by the taller link, so dropping it out of the layout made the
