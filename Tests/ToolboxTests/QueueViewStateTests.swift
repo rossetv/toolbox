@@ -1431,10 +1431,10 @@ final class QueueViewStateTests: XCTestCase {
         let file = try LockedFixtures.pdf(user: "", flags: -3900)
         let job = try await add(file, to: model)
 
-        XCTAssertTrue(QueueRowsView.keepsLimits(file))
-        XCTAssertFalse(QueueRowsView.keepsLimits(try Fixtures.bornDigitalPDF(pages: 1)))
-        XCTAssertFalse(QueueRowsView.keepsLimits(try LockedFixtures.pdf()), "that one needs a password")
-        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready, keepsLimits: true)
+        XCTAssertFalse(RowInspection.of(try Fixtures.bornDigitalPDF(pages: 1), password: nil).keepsLimits)
+        XCTAssertFalse(RowInspection.of(try LockedFixtures.pdf(), password: nil).keepsLimits,
+                       "that one needs a password")
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
         XCTAssertNil(descriptor.password)
         XCTAssertTrue(descriptor.meta.hasSuffix("The new file keeps its printing and copying limits."),
                       descriptor.meta)
@@ -1481,6 +1481,60 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(field.text, "")
         XCTAssertEqual(field.escapes, 1)
         XCTAssertEqual(field.sent, [])
+    }
+
+    func testBothSidesOfAComparisonOfALockedFileDrawItsPage() async throws {
+        let (model, job) = try await finishedLockedRow(hasImage: false)
+
+        let view = CompareView(model: model, jobID: job.id, onClose: {})
+        let shot = try await snapshot(view, width: 900, height: 640, appearance: .darkAqua)
+
+        // Either side of the line, where only a page is as light as this.
+        for x in [390.0, 510.0] {
+            XCTAssertTrue(shot.hasSolid(x ... x + 6, 150 ... 450) { $0 > 0.97 }, "no page at \(x)")
+        }
+    }
+
+    func testTheChangeQualityListShowsALockedFilesPage() async throws {
+        let (model, _) = try await finishedLockedRow(hasImage: true)
+
+        let view = ChangeQualityView(model: model, onClose: {})
+        let shot = try await snapshot(view, width: 900, height: 640, appearance: .aqua)
+
+        // The grey picture on the page, where the thumbnail of the only file is.
+        XCTAssertTrue(shot.hasSolid(36 ... 62, 0 ... 640) { $0 > 0.35 && $0 < 0.6 })
+    }
+
+    /// A compressed locked file, with its locked original kept beside it.
+    private func finishedLockedRow(hasImage: Bool) async throws -> (QueueViewModel, ToolJob) {
+        let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner(hasImage: hasImage)))
+        let source = try LockedFixtures.adding([(61, "(\(String(repeating: "-", count: 900_000)))")],
+                                               to: LockedFixtures.pdf(.aes(bits: 128), hasImage: hasImage))
+        let job = try await add(source, to: model)
+        _ = await model.unlock(job.id, with: password)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+        let done = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.versions(for: done)?.runnerUp, "precondition")
+        return (model, done)
+    }
+
+    /// What a view draws once it has had time to read its files, in a window nobody sees.
+    private func snapshot(_ view: some View, width: CGFloat, height: CGFloat,
+                          appearance: NSAppearance.Name) async throws -> NSBitmapImageRep {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: appearance)
+        let host = NSHostingView(rootView: view.frame(width: width, height: height))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let shot = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: shot)
+        return shot
     }
 
     func testALockedFileHasAPreviewOnlyWithItsPassword() throws {
@@ -1535,6 +1589,8 @@ final class QueueViewStateTests: XCTestCase {
 
 /// Stands in for Ghostscript: a locked file comes out as a small one with the usual lock.
 private struct SmallLockedRunner: GhostscriptRunning {
+    var hasImage = false
+
     func run(arguments: [String], readPaths: [URL], writePaths: [URL],
              onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
         throw GhostscriptError.launchFailed("no script")
@@ -1544,8 +1600,32 @@ private struct SmallLockedRunner: GhostscriptRunning {
              onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
         let output = try XCTUnwrap(arguments.first { $0.hasPrefix("-sOutputFile=") }).dropFirst("-sOutputFile=".count)
         let pages = try XCTUnwrap(PDFDocument(url: readPaths[0])).pageCount
-        try Data(contentsOf: LockedFixtures.pdf(pages: pages)).write(to: URL(fileURLWithPath: String(output)))
+        try Data(contentsOf: LockedFixtures.pdf(pages: pages, hasImage: hasImage))
+            .write(to: URL(fileURLWithPath: String(output)))
         return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+    }
+}
+
+private extension NSBitmapImageRep {
+    /// Whether a block six points square, somewhere within the given points, is all of a brightness.
+    func hasSolid(_ x: ClosedRange<CGFloat>, _ y: ClosedRange<CGFloat>, _ matches: (CGFloat) -> Bool) -> Bool {
+        let scale = CGFloat(pixelsWide) / size.width
+        func pixel(_ point: CGFloat) -> Int { Int(point * scale) }
+        let side = pixel(6)
+        let columns = pixel(x.lowerBound)..<min(pixel(x.upperBound), pixelsWide)
+        // For each column, how many rows in a row have matched.
+        var run = [Int](repeating: 0, count: columns.count)
+        for row in pixel(y.lowerBound)..<min(pixel(y.upperBound), pixelsHigh) {
+            var across = 0
+            for (index, column) in columns.enumerated() {
+                let colour = colorAt(x: column, y: row)?.usingColorSpace(.sRGB)
+                let brightness = colour.map { ($0.redComponent + $0.greenComponent + $0.blueComponent) / 3 }
+                run[index] = brightness.map(matches) == true ? run[index] + 1 : 0
+                across = run[index] >= side ? across + 1 : 0
+                if across >= side { return true }
+            }
+        }
+        return false
     }
 }
 

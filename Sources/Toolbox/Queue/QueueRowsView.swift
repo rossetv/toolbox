@@ -352,8 +352,6 @@ struct QueueRowsView: View {
     @State private var history = ListHistory()
     /// The row whose password field has the keyboard.
     @FocusState private var passwordFocus: ToolJob.ID?
-    /// The files that open for anyone and still limit what may be done with them.
-    @State private var limited: Set<URL> = []
 
     var body: some View {
         let groups = state == .working ? nil : model.settled.groups
@@ -521,8 +519,7 @@ struct QueueRowsView: View {
     @ViewBuilder
     private func row(for job: ToolJob, isWide: Bool) -> some View {
         let isGone = missing[job.id].map { $0 == Self.urlToOpen(for: job, model: model) } ?? false
-        let described = Self.describe(job: job, model: model, state: state, onChoose: onCompare,
-                                      keepsLimits: limited.contains(job.url))
+        let described = Self.describe(job: job, model: model, state: state, onChoose: onCompare)
         let descriptor = isGone ? Self.gone(described, hasResult: model.deliveredURL(for: job) != nil) : described
         let open: (() -> Void)? = descriptor.canOpen
             ? { use(job) { NSWorkspace.shared.open($0) } } : nil
@@ -574,24 +571,6 @@ struct QueueRowsView: View {
                 // At once: the ×, the buttons and the name move into the old one's place.
                 .transition(.identity))
         }
-        // Only a waiting file's row says it, so no other file is read for it.
-        .task(id: Self.isWaiting(job) ? job.url : nil) {
-            guard Self.isWaiting(job) else { return }
-            let url = job.url
-            if (try? await offloadBlocking({ Self.keepsLimits(url) })) == true {
-                limited.insert(url)
-            } else {
-                limited.remove(url)
-            }
-        }
-    }
-
-    private static func isWaiting(_ job: ToolJob) -> Bool {
-        job.state == .queued || job.state == .analysing
-    }
-
-    nonisolated static func keepsLimits(_ url: URL) -> Bool {
-        if case .limited = LockedPDF.protection(of: url) { true } else { false }
     }
 
     /// Without the rows whose file is being written again.
@@ -815,14 +794,14 @@ struct QueueRowsView: View {
     /// size or a searchability word (the model's values are never stale; the job state's can be).
     /// A finished scan with a question asks it only when `onChoose` can answer it.
     static func describe(job: ToolJob, model: QueueViewModel, state: QueueScreenState,
-                         onChoose: ((ToolJob.ID) -> Void)? = nil, keepsLimits: Bool = false) -> RowDescriptor {
+                         onChoose: ((ToolJob.ID) -> Void)? = nil) -> RowDescriptor {
         let standing = model.standing(of: job)
         if standing == .skipped { return describeSkipped(job: job, model: model) }
         let asks = standing == .question
             || standing == .notRedone && model.isScanUnanswered(job.id)
         switch job.state {
         case .queued, .analysing:
-            return describeQueued(job: job, model: model, state: state, keepsLimits: keepsLimits)
+            return describeQueued(job: job, model: model, state: state)
         case .running(let fraction):
             return describeRunning(job: job, model: model, state: state, fraction: fraction)
         case .done:
@@ -943,8 +922,8 @@ struct QueueRowsView: View {
 
     // MARK: queued / analysing
 
-    private static func describeQueued(job: ToolJob, model: QueueViewModel, state: QueueScreenState,
-                                       keepsLimits: Bool) -> RowDescriptor {
+    private static func describeQueued(job: ToolJob, model: QueueViewModel,
+                                       state: QueueScreenState) -> RowDescriptor {
         let inspection = model.inspections[job.id]
         if let problem = inspection?.problem {
             return describeProblem(job: job, model: model, problem: problem, meta: inspection?.metaLine ?? "")
@@ -980,7 +959,7 @@ struct QueueRowsView: View {
                 let isKept = inspection?.lock?.resultIsWeaker == false
                 descriptor.meta = "\(line). The new file will have the same password"
                     + (isKept ? "." : ", with a weaker lock than the original.")
-            } else if keepsLimits {
+            } else if inspection?.keepsLimits == true {
                 descriptor.meta = "\(line). The new file keeps its printing and copying limits."
             }
         }

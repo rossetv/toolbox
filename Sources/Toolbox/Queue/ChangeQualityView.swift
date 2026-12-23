@@ -198,7 +198,8 @@ struct ChangeQualityView: View {
                             list.click(row.id, extending: NSEvent.modifierFlags.contains(.shift),
                                        among: shownIDs)
                         }
-                        ChangeQualityRow(row: row, thumbnail: thumbnails[row.id], isTickable: isTickable,
+                        ChangeQualityRow(row: row, thumbnail: thumbnails[row.id],
+                                         password: model.password(for: row.id), isTickable: isTickable,
                                          isFocused: focus == .row(row.id)) {
                             toggle()
                             // After AppKit has given the click its focus, or the ring would stay.

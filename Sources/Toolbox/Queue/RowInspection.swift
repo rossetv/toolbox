@@ -53,6 +53,8 @@ struct RowInspection: Equatable {
     var rebuildable: Set<PDFContentType>?
     /// The lock on a file that was opened with its password; nil for any other file.
     var lock: LockedPDF.Lock?
+    /// The file opens for anyone and still limits what may be done with it.
+    var keepsLimits = false
 
     /// What a file is, or what keeps it from being opened. It blocks while it reads the file.
     static func of(_ url: URL, password: FilePassword?) -> RowInspection {
@@ -64,9 +66,11 @@ struct RowInspection: Equatable {
             case .ok(let count):
                 // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
                 // without re-parsing the document once per page.
-                return RowInspection(pageCount: count,
-                                     hasTextLayer: try? PDFService().pageHasText(url, index: 0),
-                                     rebuildable: rebuildableKinds(of: url))
+                var found = RowInspection(pageCount: count,
+                                          hasTextLayer: try? PDFService().pageHasText(url, index: 0),
+                                          rebuildable: rebuildableKinds(of: url))
+                if case .limited = LockedPDF.protection(of: url) { found.keepsLimits = true }
+                return found
             case .encrypted: return RowInspection(problem: .locked)
             case .corrupt: return RowInspection(problem: .unreadable)
             }
