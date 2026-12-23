@@ -31,10 +31,10 @@ struct QualityChange: Equatable, Sendable {
         /// Qualities already tried that made it no smaller.
         var tried: Set<CompressPreset> = []
         var isOriginalMissing = false
-        /// Qualities predicted to make it no smaller than the original, which leaves it as it is.
-        var notSmaller: Set<CompressPreset> = []
-        /// The predicted size at each quality that has one.
-        var estimates: [CompressPreset: Int] = [:]
+        /// The original as it was when the disk was last looked at.
+        var original: FileStamp?
+        /// What making it again is expected to give, at each quality that has an estimate.
+        var claims: [CompressPreset: SizeClaim] = [:]
         /// More estimates are still coming.
         var isPricing = false
         /// How long making it took, when that was timed.
@@ -129,8 +129,19 @@ struct QualityChange: Equatable, Sendable {
         return .redo
     }
 
+    /// Nil when it would be made again and has no estimate.
+    private static func claim(_ file: File, at quality: CompressPreset, _ outcome: Outcome) -> SizeClaim? {
+        switch outcome {
+        case .swap: return .exact(file.held?.bytes ?? file.currentBytes)
+        case .redo: return file.claims[quality]
+        case .idle, .unticked, .same, .tried, .missing: return .exact(file.currentBytes)
+        }
+    }
+
     private static func row(_ file: File, at picked: CompressPreset?, isTicked: Bool) -> Row {
         let outcome = outcome(file, at: picked, isTicked: isTicked)
+        var claim: SizeClaim?
+        if let picked { claim = Self.claim(file, at: picked, outcome) }
         let pages = file.pageCount.map { QueueByteFormat.count($0, "page") }
         let quality = file.quality?.title ?? "Original"
         let replaced = file.ownQuality.flatMap { $0 == picked ? nil : "replaces its own \($0.title)" }
@@ -146,25 +157,21 @@ struct QualityChange: Equatable, Sendable {
         case .swap: line = ["Ready at once, kept from earlier", replaced].compactMap { $0 }.joined(separator: " · ")
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
-            // It would keep its own setting too, which is cleared only once a file is made.
-            let parts = picked.map(file.notSmaller.contains) == true
-                ? [pages, "likely stays as it is, no smaller than the original"].compactMap { $0 }
-                : [pages, time, replaced].compactMap { $0 }
+            let mayStay: String?
+            switch claim {
+            case .atMost?: mayStay = "may stay as it is"
+            case .atMostBeforeText?: mayStay = "may stay as it is, or grow with its text"
+            case .exact?, .about?, nil: mayStay = nil
+            }
+            let parts = [pages, time, replaced, mayStay].compactMap { $0 }
             line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,
                       currentSize: QueueByteFormat.string(file.currentBytes),
                       outcome: outcome, isTicked: isTicked)
-        if outcome == .swap, let held = file.held {
-            row.newSize = QueueByteFormat.string(held.bytes)
-            row.hasNewFigure = true
-        } else if outcome == .redo, let picked {
-            if let estimate = file.notSmaller.contains(picked) ? file.currentBytes : file.estimates[picked] {
-                row.newSize = "≈" + QueueByteFormat.string(estimate)
-                row.hasNewFigure = true
-            } else {
-                row.newSize = file.isPricing ? "Estimating…" : "Not known"
-            }
+        if outcome.changes {
+            row.newSize = claim?.text ?? (file.isPricing ? "Estimating…" : "Not known")
+            row.hasNewFigure = claim != nil
         }
         return row
     }
@@ -177,7 +184,7 @@ struct QualityChange: Equatable, Sendable {
 
     private struct Totals {
         /// Every file as it would end up, without those whose new size is not known.
-        var bytes = 0
+        var size = SizeTotal()
         var ticked = 0
         var changing = 0
         var remade: [File] = []
@@ -185,32 +192,21 @@ struct QualityChange: Equatable, Sendable {
         var pending = 0
         /// The size now of the files whose new size is not known, to leave them out of "now" too.
         var unknownNow = 0
-        var notSmaller = 0
 
         init(_ files: [File], at quality: CompressPreset, ticked ids: Set<ToolJob.ID>) {
             for file in files {
                 let isTicked = ids.contains(file.id)
                 if isTicked { ticked += 1 }
-                switch QualityChange.outcome(file, at: quality, isTicked: isTicked) {
-                case .swap:
-                    changing += 1
-                    bytes += file.held?.bytes ?? file.currentBytes
-                case .redo:
-                    changing += 1
-                    remade.append(file)
-                    if file.notSmaller.contains(quality) {
-                        notSmaller += 1
-                        bytes += file.currentBytes
-                    } else if let estimate = file.estimates[quality] {
-                        bytes += estimate
-                    } else if file.isPricing {
-                        pending += 1
-                    } else {
-                        unknown += 1
-                        unknownNow += file.currentBytes
-                    }
-                case .idle, .unticked, .same, .tried, .missing:
-                    bytes += file.currentBytes
+                let outcome = QualityChange.outcome(file, at: quality, isTicked: isTicked)
+                if outcome.changes { changing += 1 }
+                if outcome == .redo { remade.append(file) }
+                if let claim = QualityChange.claim(file, at: quality, outcome) {
+                    size.add(claim)
+                } else if file.isPricing {
+                    pending += 1
+                } else {
+                    unknown += 1
+                    unknownNow += file.currentBytes
                 }
             }
         }
@@ -230,15 +226,22 @@ struct QualityChange: Equatable, Sendable {
         } else if totals.unknown > 0, totals.unknown == totals.changing {
             (total, difference) = ("Size not known", "")
         } else if totals.unknown > 0 {
-            total = "≈" + QueueByteFormat.string(totals.bytes)
-            difference = "plus \(QueueByteFormat.count(totals.unknown, "file")) of unknown size"
+            total = totals.size.text
+            difference = SizeTotal.leftOut(totals.unknown)
         } else if totals.changing == 0 {
             (total, difference) = (QueueByteFormat.string(now), "no change")
         } else {
-            total = (totals.isExact ? "" : "≈") + QueueByteFormat.string(totals.bytes)
-            let gap = abs(totals.bytes - now)
-            difference = gap * 100 < now ? "about the same size"
-                : "\(QueueByteFormat.string(gap)) \(totals.bytes < now ? "smaller" : "larger")"
+            total = totals.size.text
+            let gap = abs(totals.size.bytes - now)
+            let isLarger = totals.size.bytes > now
+            if totals.size.ceilings > 0 {
+                difference = isLarger ? "may be larger"
+                    : totals.size.isRough ? "may be smaller" : "no larger than now"
+            } else if gap * 100 < now {
+                difference = "about the same size"
+            } else {
+                difference = "\(QueueByteFormat.string(gap)) \(isLarger ? "larger" : "smaller")"
+            }
         }
         return Card(quality: quality, now: tag, total: total, difference: difference)
     }
@@ -270,11 +273,9 @@ struct QualityChange: Equatable, Sendable {
         } else if totals.unknown == totals.changing {
             size = "\(nowSize) \u{2192} size not known until it's made"
         } else {
-            let more = totals.unknown > 0
-                ? ", plus \(QueueByteFormat.count(totals.unknown, "file")) of unknown size" : ""
-            let about = totals.isExact ? "" : "about "
+            let more = totals.unknown > 0 ? ", \(SizeTotal.leftOut(totals.unknown))" : ""
             let known = QueueByteFormat.string(now - totals.unknownNow)
-            size = "\(known) \u{2192} \(about)\(QueueByteFormat.string(totals.bytes))\(more)"
+            size = "\(known) \u{2192} \(totals.size.text)\(more)"
         }
         if isUpdating {
             return Footer(title: size, detail:
@@ -302,8 +303,8 @@ struct QualityChange: Equatable, Sendable {
                 : "\(kept) \(kept == 1 ? "is" : "are") kept from earlier, \(remade) "
                     + "\(remade == 1 ? "is" : "are") made again from your \(originals)\(time)."
         }
-        let held = totals.notSmaller == 0 ? "" : " \(totals.notSmaller) may stay as "
-            + "\(totals.notSmaller == 1 ? "it is" : "they are")."
+        let ceilings = totals.size.ceilings
+        let held = ceilings == 0 ? "" : " \(ceilings) may stay as \(ceilings == 1 ? "it is" : "they are")."
         return Footer(title: size, detail: split + how + held)
     }
 

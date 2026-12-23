@@ -1350,6 +1350,7 @@ struct RadioRow: View {
     let subtitle: String
     let isSelected: Bool
     var trailingValue: String? = nil
+    var trailingDetail: String? = nil
     var badge: String? = nil
     let action: () -> Void
 
@@ -1378,10 +1379,17 @@ struct RadioRow: View {
                 }
                 Spacer(minLength: Theme.Spacing.small)
                 if let trailingValue {
-                    Text(trailingValue)
-                        .font(.system(size: 13, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(trailingValue)
+                            .font(.system(size: 13, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(isSelected ? Theme.Colors.text : Theme.Colors.textSecondary)
+                        if let trailingDetail {
+                            Text(trailingDetail)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Theme.Colors.textTertiary)
+                        }
+                    }
                 }
             }
             // The slot comes and goes, and the labels must jump with it: sliding, the tick crosses
@@ -1406,6 +1414,8 @@ struct RadioRow: View {
         // spring so the whole list settles together.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isSelected)
         .accessibilityLabel("\(title), \(subtitle)")
+        .accessibilityValue([trailingValue.map(QueueRowsView.spokenSize), trailingDetail]
+            .compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 

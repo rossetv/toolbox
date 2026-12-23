@@ -490,8 +490,8 @@ final class EstimatorTests: XCTestCase {
 
         XCTAssertEqual(model.analysis(for: job)?.isFinal, false)
         let rows = QualityPopover.rows(for: model)
-        XCTAssertNotNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
-        XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize))
+        XCTAssertTrue(QualityPopover.total(rows: rows, candidate: .balanced).text.hasPrefix("about "))
+        XCTAssertEqual(QualityPopover.total(rows: rows, candidate: .smallestSize).text, "Estimating…")
     }
 
     @MainActor

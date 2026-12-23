@@ -355,7 +355,7 @@ final class SettledListTests: XCTestCase {
 
     private func ready(_ name: String, _ kilobytes: Int, guess: Int) -> SettledList.File {
         var file = row(name, .ready, kilobytes)
-        file.estimatedBytes = guess * 1_000
+        file.claim = .about(guess * 1_000)
         return file
     }
 
@@ -432,7 +432,7 @@ final class SettledListTests: XCTestCase {
 
     func testAListNeverRunCountsItsFilesAndOnlyEstimatesWhatItCan() {
         var unknown = row("b", .ready, 2_000)
-        unknown.estimatedBytes = nil
+        unknown.claim = nil
         let list = SettledList(files: [ready("a", 1_000, guess: 400), unknown])
 
         XCTAssertEqual(list.headline, "2 files")

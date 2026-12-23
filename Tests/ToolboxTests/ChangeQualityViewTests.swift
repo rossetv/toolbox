@@ -35,6 +35,7 @@ final class ChangeQualityViewTests: XCTestCase {
             return ChangeQualityRow.spokenValue(row, isTickable: false)
         }
         XCTAssertEqual(spoken("2 MB"), "12.3 megabytes, 2 megabytes after")
+        XCTAssertEqual(spoken("≤2 MB"), "12.3 megabytes, at most 2 megabytes after")
         XCTAssertEqual(spoken(nil), "12.3 megabytes")
         var unknown = QualityChange.Row(id: UUID(), name: "Lease.pdf", line: "", currentBytes: 0,
                                         currentSize: "12.3 MB", outcome: .redo, isTicked: true)

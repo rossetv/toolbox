@@ -60,7 +60,7 @@ struct PerFileSettingsPopover: View {
             HStack {
                 if showsEstimate {
                     (Text("Estimate ").themeFont(.body13)
-                        + Text(estimateText(for: job)).themeFont(.body13).fontWeight(.semibold))
+                        + Text(Self.estimateText(for: job, model: model)).themeFont(.body13).fontWeight(.semibold))
                         .foregroundStyle(Theme.Colors.text)
                 }
                 Spacer(minLength: Theme.Spacing.small)
@@ -173,11 +173,9 @@ struct PerFileSettingsPopover: View {
     /// pass `QueueViewModel.setOverride` re-schedules whenever the rebuild opt-out flips, so
     /// this always reads the number the row itself would show, never a second, independently
     /// computed one.
-    private func estimateText(for job: ToolJob) -> String {
-        guard let bytes = model.analysis(for: job)?.estimates[model.effectivePreset(for: jobID)]?.predictedBytes else {
-            return "…"
-        }
-        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    static func estimateText(for job: ToolJob, model: QueueViewModel) -> String {
+        if let claim = model.forecast(for: job, at: model.effectivePreset(for: job.id)) { return claim.text }
+        return model.analysis(for: job)?.isFinal == true ? "Not known" : "…"
     }
 
     // MARK: override mutation

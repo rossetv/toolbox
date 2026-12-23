@@ -346,14 +346,35 @@ final class QualityRunTests: XCTestCase {
     }
 
     func testAFileThatWouldComeOutNoSmallerIsToldApartFromOneNotPricedYet() async throws {
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+        let gainsNothing = StubCompressEngine(outcome: .noGain(bytes: 1_000), shippedBytes: 0, runnerUpBytes: 0)
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: gainsNothing)
         try await env.runToDone()
+        XCTAssertEqual(try XCTUnwrap(env.model.qualityFiles().first).claims, [:])
+
         try await env.waitForEveryEstimate()
 
-        let file = try XCTUnwrap(env.model.qualityFiles().first)
+        XCTAssertEqual(try XCTUnwrap(env.model.qualityFiles().first).claims[.maximumQuality],
+                       .atMost(TestSupport.fileSize(env.input)))
+    }
 
-        XCTAssertTrue(file.notSmaller.contains(.maximumQuality))
-        XCTAssertNil(file.estimates[.maximumQuality])
+    func testAFileNeverMadeSmallerIsNamedAsTheOriginalItStillIs() async throws {
+        let env = try env(), model = env.model
+        env.engine.useless = [.balanced, .maximumQuality]
+        model.preset = .balanced
+        model.add(try files(1))
+        model.compress()
+        try await finish(model)
+        func change(to quality: CompressPreset) async throws {
+            await model.changeQuality(to: quality, ids: [id(0, model)])
+            try await finish(model)
+        }
+
+        try await change(to: .maximumQuality)
+        XCTAssertNil(model.qualityFiles().first?.quality)
+
+        try await change(to: .smallestSize)
+        XCTAssertEqual(QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished).meta,
+                       "Now Smallest, was Original")
     }
 
     // MARK: stopping
@@ -846,8 +867,8 @@ final class QualityRunTests: XCTestCase {
         try await finish(model)
 
         // Estimated at 30 to 50 against Balanced, which came out at `balanced` bytes.
-        let attached = try XCTUnwrap(model.qualityFiles().last?.estimates[.smallestSize])
-        XCTAssertEqual(Double(attached), Double(balanced) * 0.6, accuracy: 2)
+        let attached = try XCTUnwrap(model.qualityFiles().last?.claims[.smallestSize])
+        XCTAssertEqual(Double(attached.bytes), Double(balanced) * 0.6, accuracy: 2)
     }
 
     // MARK: what the history says

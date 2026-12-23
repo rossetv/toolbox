@@ -16,11 +16,11 @@ final class QualityChangeTests: XCTestCase {
     /// A file finished at Balanced, sizes in thousands of bytes.
     private func file(_ name: String, _ now: Int = 4_000, quality: CompressPreset? = .balanced,
                       smallest: Int? = nil, high: Int? = nil, seconds: Double? = 10) -> QualityChange.File {
-        var estimates: [CompressPreset: Int] = [:]
-        estimates[.smallestSize] = smallest.map { $0 * 1_000 }
-        estimates[.maximumQuality] = high.map { $0 * 1_000 }
+        var claims: [CompressPreset: SizeClaim] = [:]
+        claims[.smallestSize] = smallest.map { .about($0 * 1_000) }
+        claims[.maximumQuality] = high.map { .about($0 * 1_000) }
         return QualityChange.File(id: UUID(), name: name, pageCount: 24, currentBytes: now * 1_000,
-                                  quality: quality, estimates: estimates, seconds: seconds)
+                                  quality: quality, claims: claims, seconds: seconds)
     }
 
     private func change(_ files: [QualityChange.File], _ picked: CompressPreset? = .smallestSize,
@@ -95,7 +95,7 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertEqual(change.rows.map(\.newSize), ["≈2 MB", "≈2 MB", nil, nil, nil, nil])
         XCTAssertEqual(change.footer.title, "24 MB → about 20 MB")
         XCTAssertTrue(change.footer.detail.hasPrefix("2 files change, 4 stay as they are. "))
-        XCTAssertEqual(card(change).total, "≈20 MB")
+        XCTAssertEqual(card(change).total, "about 20 MB")
         XCTAssertEqual(card(change).difference, "4 MB smaller")
     }
 
@@ -154,25 +154,86 @@ final class QualityChangeTests: XCTestCase {
     func testAFileWithNoSizeIsLeftOutOfTheTotalAndNamed() {
         let change = change([file("a", smallest: 2_000), file("b", 1_000)])
         XCTAssertEqual(change.rows[1].newSize, "Not known")
-        XCTAssertEqual(card(change).total, "≈2 MB")
-        XCTAssertEqual(card(change).difference, "plus 1 file of unknown size")
-        XCTAssertEqual(change.footer.title, "4 MB → about 2 MB, plus 1 file of unknown size")
+        XCTAssertEqual(card(change).total, "about 2 MB")
+        XCTAssertEqual(card(change).difference, "plus 1 not known")
+        XCTAssertEqual(change.footer.title, "4 MB → about 2 MB, plus 1 not known")
         XCTAssertNil(change.disabledReason)
     }
 
-    func testAFileThatWouldComeOutNoSmallerIsCountedOnBothSidesAtTheSizeItKeeps() {
-        var stays = file("stays", 1_000)
-        stays.notSmaller = [.maximumQuality]
-        stays.ownQuality = .smallestSize
+    func testAFileThatMayNotShrinkIsCountedAtTheMostItCanBe() {
+        var ceiling = file("ceiling", 1_000)
+        ceiling.claims = [.maximumQuality: .atMost(5_000_000)]
+        ceiling.ownQuality = .smallestSize
 
-        let change = change([file("grows", high: 6_000), stays], .maximumQuality)
+        let change = change([file("grows", high: 6_000), ceiling], .maximumQuality)
 
-        XCTAssertEqual(change.rows[1].newSize, "≈1 MB")
-        XCTAssertEqual(change.rows[1].line, "24 pages · likely stays as it is, no smaller than the original")
-        XCTAssertEqual(card(change, .maximumQuality).total, "≈7 MB")
-        XCTAssertEqual(card(change, .maximumQuality).difference, "2 MB larger")
-        XCTAssertEqual(change.footer.title, "5 MB → about 7 MB")
-        XCTAssertTrue(change.footer.detail.hasSuffix("1 may stay as it is."), change.footer.detail)
+        XCTAssertEqual(change.rows[1].newSize, "≤5 MB")
+        XCTAssertEqual(change.rows[1].line,
+                       "24 pages · about 10 seconds · replaces its own Smallest · may stay as it is")
+        XCTAssertEqual(card(change, .maximumQuality).total, "up to about 11 MB")
+        XCTAssertEqual(card(change, .maximumQuality).difference, "may be larger")
+        XCTAssertEqual(change.footer.title, "5 MB → up to about 11 MB")
+        XCTAssertTrue(change.footer.detail.hasSuffix(" 1 may stay as it is."), change.footer.detail)
+
+        let alone = self.change([ceiling], .maximumQuality)
+        XCTAssertEqual(alone.footer.title, "1 MB → up to 5 MB", "with no rough figure in it, a hard limit")
+    }
+
+    func testACeilingUnderTheSizeNowIsNoLargerThanNow() {
+        var ceiling = file("a", 4_000, quality: nil)
+        ceiling.claims = [.maximumQuality: .atMost(4_000_000)]
+        XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "no larger than now")
+    }
+
+    func testOnlyAHardLimitUnderTheSizeNowSaysNoLargerThanNow() {
+        var ceiling = file("a", 4_000)
+        ceiling.claims = [.maximumQuality: .atMost(4_000_000)]
+        let rough = change([ceiling, file("b", 4_000, high: 1_000)], .maximumQuality)
+        XCTAssertEqual(card(rough, .maximumQuality).difference, "may be smaller")
+
+        ceiling.claims = [.maximumQuality: .atMost(4_010_000)]
+        XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "may be larger")
+    }
+
+    /// Every kind of file at once, 40 of each.
+    func testTwoHundredAndFortyMixedFilesAreTheSameOnBothSides() {
+        let kinds: [(Int) -> QualityChange.File] = [
+            { self.file("figure \($0)", 1_000, high: 2_000) },
+            { index in
+                var file = self.file("ceiling \(index)", 1_000)
+                file.claims = [.maximumQuality: .atMost(3_000_000)]
+                return file
+            },
+            { index in
+                var file = self.file("kept \(index)", 1_000)
+                file.held = .init(quality: .maximumQuality, bytes: 1_500_000)
+                return file
+            },
+            { self.file("already \($0)", 1_000, quality: .maximumQuality) },
+            { index in
+                var file = self.file("gone \(index)", 1_000)
+                file.isOriginalMissing = true
+                return file
+            },
+            { self.file("no estimate \($0)", 1_000) },
+        ]
+        let groups = kinds.map { make in (0..<40).map(make) }
+        let files = groups.flatMap { $0 }
+
+        // 80 + 120 + 60 + 40 + 40 MB, against 200 now without the 40 left out.
+        let all = change(files, .maximumQuality)
+        XCTAssertEqual(all.footer.title, "200 MB → up to about 340 MB, plus 40 not known")
+        XCTAssertEqual(card(all, .maximumQuality).total, "up to about 340 MB")
+        XCTAssertEqual(card(all, .maximumQuality).difference, "plus 40 not known")
+
+        let unticked = change(files, .maximumQuality, unticked: groups[1] + groups[5])
+        XCTAssertEqual(unticked.footer.title, "240 MB → about 300 MB")
+
+        let noFigures = change(files, .maximumQuality, unticked: groups[0] + groups[5])
+        XCTAssertEqual(noFigures.footer.title, "240 MB → up to 340 MB")
+
+        let onlyKept = change(files, .maximumQuality, unticked: groups[0] + groups[1] + groups[5])
+        XCTAssertEqual(onlyKept.footer.title, "240 MB → 260 MB")
     }
 
     func testAFilesOwnSettingThatTheChangeReplacesIsSaidOnItsRow() {

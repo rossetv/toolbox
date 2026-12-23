@@ -890,18 +890,19 @@ struct QueueRowsView: View {
         return parts
     }
 
-    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes".
+    /// The figure on screen with its unit in words: "≈2.2 MB" is "about 2.2 megabytes", "≤2.2 MB"
+    /// "at most 2.2 megabytes".
     static func spokenSize(_ text: String) -> String {
         var spoken = text
         var prefix = ""
-        if spoken.first == "\u{2248}" {
+        for (sign, words) in [("\u{2248}", "about "), ("\u{2264}", "at most ")] where spoken.hasPrefix(sign) {
             spoken.removeFirst()
-            prefix = "about "
+            prefix = words
         }
         for (short, word) in [(" KB", "kilobyte"), (" MB", "megabyte"), (" GB", "gigabyte")]
         where spoken.hasSuffix(short) {
             let number = String(spoken.dropLast(short.count))
-            spoken = "\(number) \(word)\(number == "1" ? "" : "s")"
+            spoken = "\(number) \(word)\(number.split(separator: " ").last == "1" ? "" : "s")"
         }
         return prefix + spoken
     }
@@ -944,9 +945,8 @@ struct QueueRowsView: View {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
             trailing = .sizeColumn(current: current, target: current, sameSize: true)
-        } else if let estimate = job.estimate, inputBytes != nil {
-            trailing = .sizeColumn(current: current,
-                                   target: "\u{2248}\(QueueByteFormat.string(estimate.predictedBytes))")
+        } else if let claim = model.forecast(for: job, at: model.effectivePreset(for: job.id)), inputBytes != nil {
+            trailing = .sizeColumn(current: current, target: claim.text)
         } else {
             trailing = .sizeColumn(current: current, target: "—")
         }
@@ -1179,7 +1179,7 @@ struct QueueRowsView: View {
     private static func changeWords(_ job: ToolJob, model: QueueViewModel,
                                     standing: QualityRun.Standing) -> String? {
         guard let run = model.qualityRun, let row = model.versions(for: job) else { return nil }
-        let now = row.shipped?.variant == .original ? "Original" : row.rowPreset.title
+        let now = row.madeAt?.title ?? "Original"
         switch standing {
         case .changed:
             return run.before[job.id].map { "Now \(now), was \($0.quality?.title ?? "Original")" }

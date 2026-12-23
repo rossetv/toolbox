@@ -509,6 +509,8 @@ final class QueueViewModel: ObservableObject {
     /// once, so changing preset is a lookup and the recompress prediction (R16) can tell whether
     /// the engine path repeats.
     private var analyses: [UUID: CompressEstimator.Analysis] = [:]
+    /// The file each of those was made from, as it was then.
+    private var estimatedFrom: [ToolJob.ID: FileStamp] = [:]
     private var analysingIDs: Set<UUID> = []
     private var estimationTasks: [UUID: Task<Void, Never>] = [:]
     /// Waiting rows this far down the list are priced for the chosen quality alone.
@@ -1796,12 +1798,13 @@ final class QueueViewModel: ObservableObject {
 
     // MARK: looking again
 
-    /// Nothing watches the disk, so files that were away are looked for again when the app comes
+    /// Nothing watches the disk, so files that were away or edited are looked for when the app comes
     /// forward.
     func lookForReturnedFiles() {
         lookForWaitingScans()
-        for job in queue.jobs where isStillQueued(job) && inspections[job.id]?.problem == .missing
-            && FileManager.default.fileExists(atPath: job.url.path) {
+        for job in queue.jobs where isStillQueued(job) {
+            guard let now = FileStamp(job.url),
+                  inspections[job.id]?.problem == .missing || isEstimateOutdated(job, now: now) else { continue }
             scheduleEstimate(for: job)
             inspect(job)
         }
@@ -3504,10 +3507,12 @@ final class QueueViewModel: ObservableObject {
             // never received.
             let why = Self.words(for: error) ?? Self.cause(of: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
-                let title = shipped.preset.title
+                // The original in use was never made at a quality.
+                let kept = versionStore.versions(for: plan.id)?.madeAt.map { "\($0.title) version" }
+                    ?? "original"
                 if isFinishedFileThere(plan.id) {
-                    noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
-                        ?? "Recompress failed — kept your \(title) version")
+                    noteKept(plan.id, why.map { "\($0) You still have your \(kept)." }
+                        ?? "Recompress failed — kept your \(kept)")
                 } else {
                     // With the saved file gone, "your file" can only be read as that one.
                     noteKept(plan.id, why?.replacingOccurrences(of: "Your file is unchanged.",
@@ -3716,6 +3721,8 @@ final class QueueViewModel: ObservableObject {
         // that will not be rebuilt must not be priced from the rebuild's reduction).
         let mrcEligible = overrides[job.id]?.rebuildScan ?? true
         let password = currentPassword(for: job)
+        let source = FileStamp(job.url)
+        if isEstimateOutdated(job, now: source) { analyses[job.id] = nil }
 
         estimationTasks[job.id] = Task { [weak self] in
             guard let self else { return }
@@ -3728,13 +3735,17 @@ final class QueueViewModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 latest = analysis
                 // A row being priced again keeps its old figures until there is a new one.
-                if self.analyses[job.id] == nil || !latest.estimates.isEmpty { self.analyses[job.id] = latest }
+                if self.analyses[job.id] == nil || !latest.estimates.isEmpty {
+                    self.analyses[job.id] = latest
+                    self.estimatedFrom[job.id] = source
+                }
                 self.inspections[job.id]?.contentType = latest.contentType
                 self.publishJobsSoon()
             }
             guard !Task.isCancelled else { return }
             latest.isFinal = true
             self.analyses[job.id] = latest
+            self.estimatedFrom[job.id] = source
             // Inspection's second pass (spec §6.6): the classification behind the Ready screen's
             // meta line only exists once this analysis lands, and it can legitimately never land
             // (the analysis is time-boxed). The two writes race in either order — the inspection
@@ -3744,6 +3755,11 @@ final class QueueViewModel: ObservableObject {
             self.estimationTasks[job.id] = nil
             self.publishJobsSoon()
         }
+    }
+
+    private func isEstimateOutdated(_ job: ToolJob, now: FileStamp?) -> Bool {
+        guard analyses[job.id] != nil, let source = estimatedFrom[job.id], let now else { return false }
+        return now != source
     }
 
     /// A colour scan is priced at the version that would be delivered, which the rebuild preference
@@ -3795,7 +3811,8 @@ final class QueueViewModel: ObservableObject {
     func priceFinishedRows() {
         guard !isRunning else { return }
         for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
-            && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
+            && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id)
+                || isEstimateOutdated(job, now: FileStamp(job.url)))
             // Given up on now, it would not be asked for again once the file is back.
             && !isOriginalMissing(for: job) {
             scheduleEstimate(for: job, inFull: true)
@@ -3857,6 +3874,7 @@ final class QueueViewModel: ObservableObject {
     private func pruneStaleEstimateState() {
         let liveIDs = Set(rawJobs.map(\.id))
         analyses = analyses.filter { liveIDs.contains($0.key) }
+        estimatedFrom = estimatedFrom.filter { liveIDs.contains($0.key) }
         analysingIDs = analysingIDs.filter { liveIDs.contains($0) }
         chosenAlone = chosenAlone.filter { liveIDs.contains($0) }
         versionStore.retain(only: liveIDs)
@@ -4043,34 +4061,45 @@ final class QueueViewModel: ObservableObject {
         !FileManager.default.fileExists(atPath: job.url.path)
     }
 
-    enum SizeForecast: Equatable {
-        case bytes(Int)
-        /// It would not beat the original, which leaves the file as it is.
-        case notSmaller
-    }
-
     /// The row's predicted size at `target`, or nil when no confident number can be given.
     func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
-        if case .bytes(let bytes) = forecast(for: job, at: target) { return bytes }
+        if case .about(let bytes) = forecast(for: job, at: target) { return bytes }
         return nil
     }
 
-    /// What making the row again at `target` is expected to give, or nil when that is not known.
+    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeClaim? {
+        forecast(for: job, at: target, original: FileStamp(job.url))
+    }
+
+    /// The size of the file a finished row has now. One that was made no smaller can still have been
+    /// given text.
+    func bytesInUse(_ job: ToolJob, _ row: RowVersions) -> Int {
+        row.shipped?.bytes ?? latestOutcome(for: job.id)?.finalBytes ?? row.originalBytes
+    }
+
+    /// What running the row at `target` is expected to give, or nil when that is not known.
     ///
     /// The estimator's figure is calibrated by what the engine actually did, but only when the
     /// same path is expected to run again: the row's `rebuildScan` opt-out, `.scanColour` and a
     /// preset other than `.maximumQuality`. A ratio learned on one path does not transfer to the
     /// other.
-    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeForecast? {
+    ///
+    /// Nil too when the file has been edited since it was estimated.
+    ///
+    /// - Parameter original: the file as it is now.
+    func forecast(for job: ToolJob, at target: CompressPreset, original: FileStamp?) -> SizeClaim? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
-              let row = versions(for: job) else { return nil }
-        // A sample that gained nothing gives the original's own size, which no scaling may turn
-        // into a gain.
-        guard raw < row.shipped?.source?.size ?? row.originalBytes else { return .notSmaller }
+              let original, original == estimatedFrom[job.id] else { return nil }
+        let row = versions(for: job)
+        if row == nil, isDone(job) { return nil }
+        let addsText = effectiveVerbs(for: job.id).ocr
+        let unscaled = SizeClaim(estimate: raw, scaled: raw, original: original.size, addsText: addsText)
+        // No scaling makes a figure of it.
+        guard case .about = unscaled else { return unscaled }
 
-        var predicted = raw
-        if let shipped = row.shipped,
+        // What the last run did to another document says nothing about this one.
+        if let shipped = row?.shipped, !shipped.isFromAnotherOriginal(than: original),
            // A shipped `.original` is the untouched input, not an engine result — there is no
            // observed ratio in it to calibrate with.
            shipped.variant != .original,
@@ -4090,11 +4119,11 @@ final class QueueViewModel: ObservableObject {
                 // Qualities are measured one at a time: the shipped one's figure may still be coming.
                 guard let baseline = analysis.estimates[shipped.preset]?.predictedBytes,
                       baseline > 0 else { return nil }
-                predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
+                let scaled = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
+                return SizeClaim(estimate: raw, scaled: scaled, original: original.size, addsText: addsText)
             }
         }
-        // A prediction that does not beat the original is never shown as a confident number.
-        return predicted < row.originalBytes ? .bytes(predicted) : .notSmaller
+        return unscaled
     }
 
     // MARK: heavy-version switch (R8–R11)

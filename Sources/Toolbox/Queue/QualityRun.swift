@@ -59,17 +59,18 @@ extension QueueViewModel {
         jobs.compactMap { job -> QualityChange.File? in
             guard ids?.contains(job.id) != false, hasQualityToChange(job),
                   let row = versions(for: job) else { return nil }
-            // A copy of the original carries the row's quality but was never compressed at it.
-            let quality = row.shipped?.variant == .original ? nil : row.rowPreset
+            // The original, delivered or left, carries the row's quality but was never made at it.
+            let quality = row.madeAt
             let own = overrides[job.id]?.preset
             var file = QualityChange.File(id: job.id, name: job.url.lastPathComponent,
-                                          currentBytes: row.shipped?.bytes ?? row.originalBytes,
+                                          currentBytes: bytesInUse(job, row),
                                           quality: quality)
             file.pageCount = pageCount(for: job)
             file.ownQuality = own
             file.held = held(row, original: job.url)
             file.tried = Set(CompressPreset.allCases.filter { isFutileAttempt(job.id, at: $0) })
             file.isOriginalMissing = isOriginalMissing(for: job)
+            file.original = FileStamp(job.url)
             // Only the compressing was timed, so a file that is read as well has no honest figure.
             if !effectiveVerbs(for: job.id).ocr, let pages = file.pageCount {
                 file.seconds = measuredPageRate(for: job.id).map { $0 * Double(pages) }
@@ -94,15 +95,10 @@ extension QueueViewModel {
     private func priced(_ file: QualityChange.File, _ job: ToolJob) -> QualityChange.File {
         var file = file
         file.isPricing = isPricing(job.id)
-        file.estimates = [:]
-        file.notSmaller = []
+        file.claims = [:]
         guard !file.isOriginalMissing else { return file }
         for quality in CompressPreset.allCases {
-            switch forecast(for: job, at: quality) {
-            case .bytes(let bytes): file.estimates[quality] = bytes
-            case .notSmaller: file.notSmaller.insert(quality)
-            case nil: break
-            }
+            file.claims[quality] = forecast(for: job, at: quality, original: file.original)
         }
         return file
     }
@@ -119,7 +115,7 @@ extension QueueViewModel {
     }
 
     /// The same, while there is a delivered file to swap it with.
-    private func held(_ row: RowVersions, original: URL) -> QualityChange.Held? {
+    func held(_ row: RowVersions, original: URL) -> QualityChange.Held? {
         guard let shipped = row.shipped, FileManager.default.fileExists(atPath: shipped.url.path),
               let kept = keptVersion(of: row, original: original) else { return nil }
         return QualityChange.Held(quality: kept.preset, bytes: kept.bytes)
