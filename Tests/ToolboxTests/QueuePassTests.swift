@@ -453,6 +453,48 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(model.offersAnotherFolder(for: try job(model, id)))
     }
 
+    /// Runs what waits, and does `meanwhile` once all `files` are made and none is yet in place.
+    private func run(_ env: HeavyEnv, files: Int, meanwhile: () throws -> Void = {}) async throws {
+        let gate = Gate()
+        env.stub.gate = gate
+        let calls = env.stub.callCount
+        env.model.compress()
+        try await waitUntil(timeout: 10) { env.stub.callCount == calls + files }
+        try meanwhile()
+        await gate.open()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+        env.stub.gate = nil
+    }
+
+    func testTheFolderButtonAsksThroughTheAppsPanelAndSaysWhatStays() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let id = try await env.addRow()
+        let refusing = try XCTUnwrap(model.outputFolder)
+        let other = refusing.deletingLastPathComponent().appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        defer { try? Fixtures.denyingNewEntries(false, at: refusing) }
+        try await run(env, files: 1) { try Fixtures.denyingNewEntries(true, at: refusing) }
+        var asked: [String] = []
+        model.pickFolder = { message, _ in
+            asked.append(message)
+            return other
+        }
+        let row = QueueRowsView.describe(job: try job(model, id), model: model, state: .problems)
+        let button = try XCTUnwrap(row.actions.button)
+
+        button.action()
+        try await waitUntil(timeout: 10) { !model.isRunning && self.outcome(model, id) != nil }
+
+        let message = try XCTUnwrap(asked.first)
+        let help = try XCTUnwrap(button.help)
+        XCTAssertTrue(message.contains("not saved yet"), message)
+        XCTAssertTrue(help.contains("couldn't be saved"), help)
+        for words in [message, help] {
+            XCTAssertTrue(words.contains("Finished files stay where they are"), words)
+        }
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {

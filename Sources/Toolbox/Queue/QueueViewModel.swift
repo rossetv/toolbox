@@ -150,6 +150,8 @@ final class QueueViewModel: ObservableObject {
     private var arrivals = (taken: 0, leftOut: 0)
     private var lastArrival = ContinuousClock.now
     private var noticeTask: Task<Void, Never>?
+    /// Asks the person for a folder. Tests replace it, as they must show no panel.
+    var pickFolder: @MainActor (_ message: String, _ prompt: String) -> URL? = FilePicker.chooseFolder
     /// Rows whose new file was refused by the folder it was meant for.
     private var refusedByFolder: Set<ToolJob.ID> = []
     /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run

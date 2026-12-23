@@ -1074,19 +1074,11 @@ struct QueueRowsView: View {
         model.locate(job.id, at: url)
     }
 
-    /// "Choose Folder…": a sheet on our own window, unlike `FilePicker`'s free-standing panel.
-    private static func chooseFolderViaSheet(for id: ToolJob.ID, model: QueueViewModel) {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-        let panel = NSOpenPanel()
-        panel.message = "Choose where to save the files in this list."
-        panel.prompt = "Use Folder"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.beginSheetModal(for: window) { response in
-            guard response == .OK, let folder = panel.url else { return }
-            model.tryAgain(id, savingIn: folder)
-        }
+    /// "Choose Folder…": the panel is app-modal, so menus and drops wait until it is answered.
+    private static func chooseAnotherFolder(for id: ToolJob.ID, model: QueueViewModel) {
+        let message = "Choose where to save the files not saved yet. Finished files stay where they are."
+        guard let folder = model.pickFolder(message, "Use Folder") else { return }
+        model.tryAgain(id, savingIn: folder)
     }
 
     // MARK: running
@@ -1366,8 +1358,9 @@ struct QueueRowsView: View {
             retry = nil
         } else if model.offersAnotherFolder(for: job) {
             // Choosing the same folder again tries it again, once it has been put right.
-            retry = idleAction("Choose Folder…", model: model) { chooseFolderViaSheet(for: job.id, model: model) }
-            retry?.help = "Saves the whole list there, and tries this file again."
+            retry = idleAction("Choose Folder…", model: model) { chooseAnotherFolder(for: job.id, model: model) }
+            retry?.help = "Choose another folder for the files that couldn't be saved. "
+                + "Finished files stay where they are."
         } else {
             retry = idleAction("Try Again", model: model) { model.tryAgain(job.id) }
         }
