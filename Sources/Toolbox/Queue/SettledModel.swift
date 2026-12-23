@@ -100,8 +100,9 @@ extension QueueViewModel {
         switch job.state {
         case .queued, .analysing:
             file.problem = inspections[job.id]?.problem
+            file.awaitsPassword = file.problem == .locked
+            file.originalBytes = QueueByteFormat.size(of: job)
             if file.standing == .ready || file.standing == .notStarted {
-                file.originalBytes = QueueByteFormat.size(of: job)
                 if effectiveVerbs(for: job.id).compress {
                     file.claim = forecast(for: job, at: effectivePreset(for: job.id))
                     file.isSizeNotKnown = file.claim == nil && !isPricing(job.id)
@@ -127,6 +128,7 @@ extension QueueViewModel {
                 file.change = .init(target: run.target, standing: standing, bytesBefore: run.before[job.id]?.bytes)
             }
         case .failed(let message):
+            file.originalBytes = QueueByteFormat.size(of: job)
             file.problem = RowProblem.fromRunTimeFailure(message)
             file.lost = switchFailures[job.id] != nil
         }

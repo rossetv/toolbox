@@ -25,27 +25,50 @@ struct PerFileSettingsPopover: View {
     }
 
     private func content(for job: ToolJob) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // A protected file is only ever compressed, so it is offered no more than that.
+        let isLimitsOnly = model.inspections[jobID]?.keepsLimits == true
+        let isProtected = isLimitsOnly || model.password(for: jobID) != nil
+        let compresses = model.effectiveVerbs(for: jobID).compress
+        return VStack(alignment: .leading, spacing: 14) {
             header(job)
-            VStack(alignment: .leading, spacing: 4) {
-                SectionLabel("Quality")
-                SegmentedRow(options: CompressPreset.allCases.map(\.title), selection: presetIndex)
-                Text(qualityCaption).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+            if compresses {
+                VStack(alignment: .leading, spacing: 4) {
+                    SectionLabel("Quality")
+                    SegmentedRow(options: CompressPreset.allCases.map(\.title), selection: presetIndex)
+                    Text(qualityCaption).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+                }
             }
-            rebuildToggle(for: job)
-            ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
-            Divider()
-            estimateRow(job)
+            if isProtected {
+                let kind = TextOnLockedFileError.kind(isLimitsOnly: isLimitsOnly)
+                Text(compresses ? "\(kind.prefix(1).uppercased() + kind.dropFirst()) gets no sharp text or OCR."
+                                : "Toolbox can't add text to \(kind).")
+                    .themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if compresses { rebuildToggle(for: job) }
+                ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
+            }
+            // With nothing to estimate, the way to drop the row's own settings stays.
+            if compresses || hasOverride { footer(for: job, showsEstimate: compresses) }
         }
         .padding(10)
     }
 
-    private func estimateRow(_ job: ToolJob) -> some View {
+    private func footer(for job: ToolJob, showsEstimate: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Divider()
+            estimateRow(job, showsEstimate: showsEstimate)
+        }
+    }
+
+    private func estimateRow(_ job: ToolJob, showsEstimate: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                (Text("Estimate ").themeFont(.body13)
-                    + Text(Self.estimateText(for: job, model: model)).themeFont(.body13).fontWeight(.semibold))
-                    .foregroundStyle(Theme.Colors.text)
+                if showsEstimate {
+                    (Text("Estimate ").themeFont(.body13)
+                        + Text(Self.estimateText(for: job, model: model)).themeFont(.body13).fontWeight(.semibold))
+                        .foregroundStyle(Theme.Colors.text)
+                }
                 Spacer(minLength: Theme.Spacing.small)
                 // Hidden rather than removed while the row matches the batch: this footer row's
                 // height is set by the taller link, so dropping it out of the layout made the
@@ -57,7 +80,7 @@ struct PerFileSettingsPopover: View {
                     .disabled(!hasOverride)
                     .accessibilityHidden(!hasOverride)
             }
-            if let note = model.forecast(for: job, at: model.effectivePreset(for: job.id))?.textCaveat {
+            if showsEstimate, let note = model.forecast(for: job, at: model.effectivePreset(for: job.id))?.textCaveat {
                 Text(note).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
             }
         }
@@ -69,7 +92,8 @@ struct PerFileSettingsPopover: View {
     private var hasOverride: Bool { model.differsFromBatch(jobID) }
 
     private func header(_ job: ToolJob) -> some View {
-        PopoverFileHeader(job: job, caption: "Overrides just this file") { dismiss() }
+        PopoverFileHeader(job: job, password: model.password(for: job.id),
+                          caption: "Overrides just this file") { dismiss() }
     }
 
     // MARK: rebuild-scan toggle domain (spec §7's UI half)
@@ -181,12 +205,13 @@ struct PerFileSettingsPopover: View {
 /// apart from the caption text.
 struct PopoverFileHeader: View {
     let job: ToolJob
+    var password: FilePassword? = nil
     let caption: String
     let onClose: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            PDFThumbnail(url: job.url, width: 26)
+            PDFThumbnail(url: job.url, width: 26, password: password)
             VStack(alignment: .leading, spacing: 1) {
                 Text(job.url.lastPathComponent).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
                     .lineLimit(1).truncationMode(.middle)

@@ -32,6 +32,8 @@ struct SettledList: Equatable {
         var madeSearchable = false
         var alreadySearchable = false
         var problem: RowProblem?
+        /// Not tried yet: it runs once its password is typed.
+        var awaitsPassword = false
         /// A note about a switch or redo sits beside the row's result.
         var hasNote = false
         /// A failed switch left the row with no new file it can point at.
@@ -92,6 +94,8 @@ struct SettledList: Equatable {
     let offersFinder: Bool
     let offersChangeQuality: Bool
     let offersAdd: Bool
+    /// Nothing has been tried, and nothing can be until a password is typed.
+    let waitsForPassword: Bool
 
     /// `armed` counts finished rows waiting to be redone; `startTitle` and `readyNote` are what
     /// the footer says when a run is waiting to be started.
@@ -111,6 +115,7 @@ struct SettledList: Equatable {
         offersChangeQuality = (nextStep == .showInFinder || (armed > 0 && rows.ready.isEmpty))
             && made.contains(where: \.compressed) && !files.contains { $0.standing == .switching }
         offersAdd = nextStep != .addFiles && nextStep != .rowHasIt
+        waitsForPassword = rows.waitsForPassword
     }
 
     /// The bytes saved, as the two sizes on screen show them; nil when that is under 1 KB or 0.1%,
@@ -143,6 +148,10 @@ struct SettledList: Equatable {
         let notRead: [File]
         let made: [File]
         let stoppedBeforeAnything: Bool
+        let awaitingPassword: [File]
+        var waitsForPassword: Bool {
+            !awaitingPassword.isEmpty && awaitingPassword.count + skipped.count == files.count
+        }
 
         init(_ input: [File]) {
             let finishedStandings: [RowStanding] = [.done, .note, .same, .question, .notRead, .switching,
@@ -169,6 +178,7 @@ struct SettledList: Equatable {
             notes = standing(.note)
             notRead = standing(.notRead)
             made = files.filter { $0.delivered != nil }
+            awaitingPassword = blocked.filter(\.awaitsPassword)
         }
     }
 
@@ -176,7 +186,7 @@ struct SettledList: Equatable {
 
     private static func title(_ rows: Rows, seconds: Double?) -> (Mark, String, [Detail]) {
         guard !rows.files.isEmpty else { return (.same, "", []) }
-        if !rows.ready.isEmpty { return readyTitle(rows) }
+        if !rows.ready.isEmpty || rows.waitsForPassword { return readyTitle(rows) }
 
         let total = rows.files.count
         let made = rows.made
@@ -272,10 +282,16 @@ struct SettledList: Equatable {
     private static func readyTitle(_ rows: Rows) -> (Mark, String, [Detail]) {
         let headline = rows.finished.isEmpty ? QueueByteFormat.count(rows.files.count, "file")
             : QueueByteFormat.count(rows.ready.count, "new file")
-        let bytes = rows.ready.compactMap(\.originalBytes).reduce(0, +)
+        // The size of the files the headline counts.
+        let counted = rows.finished.isEmpty ? rows.files : rows.ready
+        let bytes = counted.compactMap(\.originalBytes).reduce(0, +)
         let toRead = rows.notStarted.isEmpty || rows.notRead.isEmpty ? nil
             : "\(rows.notRead.count) still to be read"
-        let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil,
+        let locked = rows.awaitingPassword.count
+        let password = !rows.waitsForPassword ? nil
+            : rows.files.count == 1 ? "needs a password" : "\(locked) \(locked == 1 ? "needs" : "need") a password"
+        let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil, password,
+                           password == nil || rows.skipped.isEmpty ? nil : "\(rows.skipped.count) skipped",
                            rows.stoppedBeforeAnything ? "Stopped. Nothing was changed." : nil,
                            rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started",
                            notRedone(rows), toRead)
@@ -408,6 +424,11 @@ struct SettledList: Equatable {
                               readyNote: String) -> (String, String) {
         guard !rows.files.isEmpty else { return ("", "") }
         let made = rows.made
+        if rows.waitsForPassword {
+            let locked = rows.awaitingPassword.count
+            return locked == 1 ? ("1 file needs a password", "Type its password to start.")
+                : ("\(locked) files need a password", "Type a password to start.")
+        }
         if !rows.ready.isEmpty {
             // "Stay as they are" would be untrue of rows about to be redone.
             // Start reads these as well, so they do not stay as they are.
@@ -492,7 +513,7 @@ struct SettledList: Equatable {
         }
         // Files still to be read go with them, and are counted: the run works on those too.
         if !rows.notStarted.isEmpty { return run("Start the Other \(rows.notStarted.count + rows.notRead.count)") }
-        if armed > 0 { return run("Start") }
+        if armed > 0 || rows.waitsForPassword { return run("Start") }
         if canStart, !rows.notRead.isEmpty { return run("Finish Reading") }
         if !rows.made.isEmpty { return .showInFinder }
         if rows.files.count == 1, let only = rows.blocked.first,

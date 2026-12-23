@@ -198,7 +198,10 @@ struct OCREngine {
 
         // Temp file in the OUTPUT directory (same volume → atomic rename can't cross-device fail).
         let outputDir = output.deletingLastPathComponent().canonical
-        let tempURL = outputDir.appendingPathComponent(".toolbox-\(UUID().uuidString).pdf").canonical
+        let tempURL = WorkFiles.hiddenFile(.delivery, beside: outputDir.appendingPathComponent(output.lastPathComponent))
+            .canonical
+        try WorkFiles.shared.claim(tempURL)
+        defer { WorkFiles.shared.release(tempURL) }
         var renamed = false
         defer { if !renamed { try? FileManager.default.removeItem(at: tempURL) } }
 

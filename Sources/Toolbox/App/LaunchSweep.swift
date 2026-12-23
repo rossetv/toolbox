@@ -9,23 +9,47 @@ import AppKit
 
 /// Removes the working folders a quit or a crash left in the temporary folder. They can hold copies
 /// of a person's PDFs, and the `defer` that removes them never ran. An update's disk image can also
-/// be left mounted.
+/// be left mounted, and a hidden file beside a person's own.
 enum LaunchSweep {
-    static func run() {
-        let environment = ProcessInfo.processInfo.environment
-        guard !environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
+    /// What the sweep at launch looks at. A test puts its own in place.
+    struct Launch {
+        var environment = ProcessInfo.processInfo.environment
+        var temporary = FileManager.default.temporaryDirectory
+        var running: @Sendable () -> [(pid: pid_t, bundleID: String?)] = { LaunchSweep.runningApps() }
+    }
+
+    static func run(_ launch: Launch = Launch()) {
+        // A test run is not the app: nothing of the person's is swept from it.
+        guard !launch.environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
         // Anything newer than the launch may be this run's own.
         let launched = NSRunningApplication.current.launchDate ?? Date()
         let me = ProcessInfo.processInfo.processIdentifier
         DispatchQueue.global(qos: .utility).async {
-            sweep(FileManager.default.temporaryDirectory, launchedAt: launched, me: me) {
-                NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier) }
-            } hdiutil: {
-                guard let result = try? SystemTool.run("/usr/bin/hdiutil", $0, timeLimit: 30),
-                      result.status == 0 else { return nil }
-                return result.stdout
-            }
+            sweep(launch.temporary, launchedAt: launched, me: me,
+                  running: launch.running, hdiutil: hdiutil)
+            // Last: a person's folder may be on a disk that is slow to answer.
+            WorkFiles.shared.sweepRecorded { isAlone(me, among: launch.running()) }
         }
+    }
+
+    /// Whether no other copy of Toolbox is running, whatever its bundle id. Every copy shares the
+    /// temporary folder, the cache and the support folder.
+    static var isOnlyCopy: Bool {
+        isAlone(ProcessInfo.processInfo.processIdentifier, among: runningApps())
+    }
+
+    static func isAlone(_ me: pid_t, among running: [(pid: pid_t, bundleID: String?)]) -> Bool {
+        !running.contains { $0.pid != me && isToolbox($0.bundleID) }
+    }
+
+    static func runningApps() -> [(pid: pid_t, bundleID: String?)] {
+        NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier) }
+    }
+
+    static func hdiutil(_ arguments: [String]) -> Data? {
+        guard let result = try? SystemTool.run("/usr/bin/hdiutil", arguments, timeLimit: 30),
+              result.status == 0 else { return nil }
+        return result.stdout
     }
 
     /// The temporary folder is shared with other programs, so only names Toolbox makes are touched:
@@ -56,29 +80,39 @@ enum LaunchSweep {
             return changed < launch
         }
         // Asked before each removal: a copy can start while the sweep is under way.
-        func alone() -> Bool {
-            !running().contains { $0.pid != me && isToolbox($0.bundleID) }
-        }
+        func alone() -> Bool { isAlone(me, among: running()) }
         let updates = stale.filter { $0.lastPathComponent.hasPrefix("Toolbox-update-") }
         // First, so that a slow `hdiutil` cannot hold up the removal of anyone's PDFs.
         for url in stale where !updates.contains(url) {
             guard alone() else { return }
-            try? fm.removeItem(at: url)
+            WorkFiles.delete(url)
         }
         guard !updates.isEmpty, alone(), let images = attachedImages(hdiutil) else { return }
         for folder in updates {
-            let inside = folder.canonicalPath + "/"
-            var stillMounted = false
-            // By where the image file is, never by volume name: anyone's volume can be "Toolbox".
-            for image in images
-            where URL(fileURLWithPath: image.path).canonicalPath.hasPrefix(inside) {
-                guard alone() else { return }
-                if let device = image.device, hdiutil(["detach", device, "-quiet"]) != nil { continue }
-                stillMounted = true
-            }
-            guard alone() else { return }
-            if !stillMounted { try? fm.removeItem(at: folder) }
+            removeUpdateFolder(folder, detaching: images, hdiutil: hdiutil, while: alone)
         }
+    }
+
+    /// Removes an update's folder, detaching first any image of it still mounted. It is left for a
+    /// later launch when one will not detach, or they cannot be listed.
+    static func removeUpdateFolder(_ folder: URL, hdiutil: ([String]) -> Data? = LaunchSweep.hdiutil) {
+        guard FileManager.default.fileExists(atPath: folder.path),
+              let images = attachedImages(hdiutil) else { return }
+        removeUpdateFolder(folder, detaching: images, hdiutil: hdiutil, while: { true })
+    }
+
+    private static func removeUpdateFolder(_ folder: URL, detaching images: [(path: String, device: String?)],
+                                           hdiutil: ([String]) -> Data?, while mayGoOn: () -> Bool) {
+        let inside = folder.canonicalPath + "/"
+        var stillMounted = false
+        // By where the image file is, never by volume name: anyone's volume can be "Toolbox".
+        for image in images where URL(fileURLWithPath: image.path).canonicalPath.hasPrefix(inside) {
+            guard mayGoOn() else { return }
+            if let device = image.device, hdiutil(["detach", device, "-quiet"]) != nil { continue }
+            stillMounted = true
+        }
+        guard mayGoOn() else { return }
+        if !stillMounted { try? FileManager.default.removeItem(at: folder) }
     }
 
     /// Every attached disk image and its whole-disk device, or nil when they cannot be listed.

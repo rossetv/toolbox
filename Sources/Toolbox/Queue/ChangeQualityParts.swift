@@ -97,6 +97,8 @@ struct ChangeQualityTick: View {
 struct ChangeQualityRow: View {
     let row: QualityChange.Row
     let thumbnail: URL?
+    /// Opens `thumbnail` when it is locked.
+    var password: FilePassword? = nil
     /// A single file has no tick: there is nothing to leave out.
     let isTickable: Bool
     let isFocused: Bool
@@ -114,7 +116,7 @@ struct ChangeQualityRow: View {
             if isTickable {
                 ChangeQualityTick(mark: row.isTicked ? .all : .none).padding(.trailing, 12)
             }
-            PDFThumbnail(url: thumbnail, width: 26).padding(.trailing, 13)
+            PDFThumbnail(url: thumbnail, width: 26, password: password).padding(.trailing, 13)
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
                     .truncationMode(.middle)

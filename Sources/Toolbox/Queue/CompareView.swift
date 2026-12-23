@@ -84,7 +84,8 @@ struct CompareView: View {
                 if !sides.choices.isEmpty { pickers(sides) }
                 Divider()
                 CompareViewer(left: source(sides.left, loaded), right: source(sides.right, loaded),
-                              page: page, lineLabel: sides.lineLabel, geometry: $geometry,
+                              page: page, lineLabel: sides.lineLabel, password: model.password(for: jobID),
+                              geometry: $geometry,
                               pageCount: $pageCount, stage: $stage)
                     .id(jobID)
                 Divider()

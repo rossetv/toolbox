@@ -52,6 +52,16 @@ private struct FixedAnalyser: PDFAnalysing {
     func classify(_ url: URL) throws -> PDFContentType { type }
 }
 
+/// Puts another file in the place of the one it has just looked at.
+private struct ReplacingAnalyser: PDFAnalysing {
+    let replacement: URL
+    func pageCount(_ url: URL) throws -> Int { 3 }
+    func classify(_ url: URL) throws -> PDFContentType {
+        try Data(contentsOf: replacement).write(to: url)
+        return .bornDigital
+    }
+}
+
 /// An analyser whose `classify` always throws.
 private struct FailingAnalyser: PDFAnalysing {
     struct Boom: Error {}
@@ -954,6 +964,102 @@ final class EstimatorTests: XCTestCase {
             Fixtures.rawStream(8, body: payload, extraKeys: "/Type /EmbeddedFile"),
             Fixtures.rawObject(9, "<< /Type /Annot /Subtype /FileAttachment /Rect [ 72 72 90 90 ] /FS 7 0 R >>"),
         ], root: 1, name: "attached.pdf")
+    }
+
+    // MARK: locked files
+
+    /// Three pages of which two are sampled, the file being too large to run whole.
+    func testAProtectedFileIsMeasuredWithoutWritingAnUnlockedSample() async throws {
+        let filler = String(repeating: "x", count: 600_000)
+        for password in [LockedFixtures.password, nil] {
+            let input = try LockedFixtures.adding(
+                [(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
+                to: LockedFixtures.pdf(.aes(bits: 256), user: password ?? "", pages: 3, hasImage: true))
+            let runner = WatchingRunner(real: try GhostscriptRunner(), password: password)
+
+            var last = CompressEstimator.Analysis()
+            for await analysis in CompressEstimator(engine: CompressEngine(runner: runner)).analyse(
+                input, mrcEligible: true, keeps: nil, first: .balanced,
+                password: password.map { FilePassword(text: $0) }) { last = analysis }
+
+            let what = password == nil ? "limits only" : "locked"
+            XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count, what)
+            XCTAssertEqual(runner.samples.map(\.pages), [2, 2, 2], what)
+            XCTAssertTrue(runner.samples.allSatisfy(\.isLocked), "\(what): an unlocked file was written")
+            XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
+            // The estimate's own folder, not a listing of the one every process shares.
+            XCTAssertEqual(runner.folders.filter { FileManager.default.fileExists(atPath: $0.path) }, [], what)
+        }
+    }
+
+    func testAProtectedFileReachedThroughALinkIsMeasured() async throws {
+        for password in [LockedFixtures.password, nil] {
+            let source = try LockedFixtures.pdf(user: password ?? "", hasImage: true)
+            let link = source.deletingLastPathComponent().appendingPathComponent("link.pdf")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+
+            var last = CompressEstimator.Analysis()
+            for await analysis in CompressEstimator().analyse(
+                link, mrcEligible: true, keeps: nil, first: .balanced,
+                password: password.map { FilePassword(text: $0) }) { last = analysis }
+
+            XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count, password == nil ? "limits" : "locked")
+        }
+    }
+
+    /// Three pages, too large to run whole, that only limit what may be done with them.
+    func testAFileThatGetsLimitsBeforeItIsSampledIsNotMeasured() async throws {
+        let filler = String(repeating: "x", count: 600_000)
+        let limited = try LockedFixtures.adding(
+            [(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
+            to: LockedFixtures.pdf(user: "", pages: 3))
+        let input = try Fixtures.bornDigitalPDF(pages: 3)
+        let engine = ScriptedEngine { sample, _ in
+            XCTFail("written without its limits: \(sample.lastPathComponent)")
+            throw CompressError.encrypted
+        }
+
+        var last: CompressEstimator.Analysis?
+        for await analysis in CompressEstimator(analyser: ReplacingAnalyser(replacement: limited), engine: engine)
+            .analyse(input, mrcEligible: true, keeps: nil, first: .balanced) { last = analysis }
+
+        XCTAssertEqual(last?.contentType, .bornDigital, "it was looked at first")
+        XCTAssertEqual(last?.estimates.isEmpty, true)
+    }
+
+    /// Runs the real Ghostscript, noting what it is given.
+    private final class WatchingRunner: GhostscriptRunning, @unchecked Sendable {
+        private let real: GhostscriptRunner
+        private(set) var samples: [(pages: Int, isLocked: Bool)] = []
+        private(set) var arguments: [String] = []
+        private(set) var folders: [URL] = []
+
+        private let password: String?
+
+        init(real: GhostscriptRunner, password: String?) {
+            self.real = real
+            self.password = password
+        }
+
+        func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                 onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+            throw GhostscriptError.launchFailed("no script")
+        }
+
+        func run(arguments: [String], script: Data, readPaths: [URL], writePaths: [URL],
+                 onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+            self.arguments += arguments
+            folders.append(writePaths[0])
+            let files = try FileManager.default.contentsOfDirectory(at: writePaths[0], includingPropertiesForKeys: nil)
+            let isLocked = files.allSatisfy {
+                guard let file = PDFDocument(url: $0) else { return false }
+                return file.isEncrypted && file.isLocked == (password != nil)
+            }
+            let sample = try LockedPDF(opening: readPaths[0], password: password).document
+            samples.append((sample.pageCount, isLocked))
+            return try await real.run(arguments: arguments, script: script, readPaths: readPaths,
+                                      writePaths: writePaths, onProgress: onProgress)
+        }
     }
 
     private func temporaryFolders() -> Set<String> {

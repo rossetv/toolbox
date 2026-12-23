@@ -8,6 +8,7 @@
 import Combine
 import CoreGraphics
 import Foundation
+import PDFKit
 
 /// Drives the unified queue (spec §6.1): owns the `ToolQueue`, the verb set (Compress / OCR) and
 /// its options, the selected preset/output folder, the per-row overrides, and the engines. It
@@ -492,8 +493,18 @@ final class QueueViewModel: ObservableObject {
     /// The queue's own jobs, unmodified — `jobs` above is derived from this plus the local
     /// estimate/analysing state below.
     private var rawJobs: [ToolJob] = []
+    /// The passwords typed, for as long as their rows are listed. Never published or saved.
+    private var unlockedFiles: [ToolJob.ID: UnlockedFile] = [:]
+    /// What a row says about the lock of its result, with the original that result was made from.
+    private var lockNotes: [ToolJob.ID: (remarks: [LockedRun.Remark], source: FileStamp?)] = [:]
+    /// The rows whose password is being tried now.
+    @Published private(set) var passwordChecks: [ToolJob.ID: UUID] = [:]
+    /// Why the last password typed for a row was not taken, in words for the row.
+    @Published private(set) var passwordRefusals: [ToolJob.ID: String] = [:]
     /// Rows are leaving the queue one by one: their state is swept once, after the last.
     private var isClearing = false
+    /// The app is quitting: nothing more is started, and no password is taken.
+    private var isShutDown = false
     /// Per-job analysis — every preset's prediction plus the classification behind them, computed
     /// once, so changing preset is a lookup and the recompress prediction (R16) can tell whether
     /// the engine path repeats.
@@ -1120,6 +1131,8 @@ final class QueueViewModel: ObservableObject {
 
     private func failureCause(of job: ToolJob) -> FailureCause {
         if inspections[job.id]?.problem == .locked { return .locked }
+        // Locked since it was added, or changed since its password was typed.
+        if case .failed(let message) = job.state, RowProblem.fromRunTimeFailure(message) == .locked { return .locked }
         // Looked at now: the file may have gone since it was added.
         if !FileManager.default.fileExists(atPath: job.url.path) { return .moved }
         return inspections[job.id]?.problem == .unreadable ? .unreadable : .other
@@ -1592,7 +1605,7 @@ final class QueueViewModel: ObservableObject {
     /// `SelfUpdater`) refuses an update while a batch runs, but nothing previously refused a batch
     /// started AFTER the update began — the aside-swap + terminate would then land mid-batch.
     var canStart: Bool {
-        canChangeQuality && (compressOn || ocrOn)
+        canChangeQuality && (compressOn || ocrOn) && passwordChecks.isEmpty
             && (healthyQueuedCount > 0 || armedCount > 0 || !unreadJobs.isEmpty)
     }
 
@@ -1631,7 +1644,8 @@ final class QueueViewModel: ObservableObject {
     /// count the same rows `canStart`/`compress()` actually run, never `pendingCount` — which
     /// includes an unresolved problem row (locked/missing/unreadable) that never joins the run.
     var healthyQueuedCount: Int {
-        jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skippedRows) == .cleanPending }.count
+        jobs.filter { QueueRowPartition.classify(job: $0, inspections: inspections, skipped: skippedRows) == .cleanPending }
+            .count
     }
 
     /// Whether the list may be emptied: nothing may be at work on its files.
@@ -1720,6 +1734,7 @@ final class QueueViewModel: ObservableObject {
     /// A waiting file with a problem, or a skipped one, dropped again: it may have been repaired or
     /// unlocked, and it is wanted after all. What was found before stands until the new answer.
     private func lookAgain(at job: ToolJob) {
+        if forgetPasswordIfChanged(job) { analyses[job.id] = nil }
         guard isStillQueued(job),
               skippedRows.contains(job.id) || inspections[job.id]?.problem != nil else { return }
         skippedRows.remove(job.id)
@@ -1749,6 +1764,11 @@ final class QueueViewModel: ObservableObject {
         guard !isRunning, url.isFileURL,
               queue.jobs.contains(where: { $0.id == id }) else { return }
         queue.rebind(id, to: url)
+        // The same file, tried again, does not ask for its password again.
+        let isAnotherFile = unlockedFiles[id].map { $0.stamp != FileStamp(url) } == true
+        if isAnotherFile { unlockedFiles[id] = nil }
+        passwordChecks[id] = nil
+        passwordRefusals[id] = isAnotherFile ? Self.changedSincePasswordTyped : nil
         inspections[id] = nil
         skippedRows.remove(id)
         stoppedRows.remove(id)
@@ -1761,6 +1781,7 @@ final class QueueViewModel: ObservableObject {
         replacedSettings[id] = nil
         failedChanges[id] = nil
         qualityRun = qualityRun?.keeping { $0 != id }
+        lockNotes[id] = nil
         versionStore.discardRow(id)
         futileAttempts = futileAttempts.filter { $0.id != id }
         // The old file's leg/duration measurements describe a document this row no longer names.
@@ -1790,6 +1811,7 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
+        askAgainAboutChangedFiles()
         // Start and the list's words are worked out from the disk only when something changes.
         publishJobs()
     }
@@ -1842,42 +1864,239 @@ final class QueueViewModel: ObservableObject {
     private func inspect(_ job: ToolJob) {
         let url = job.url
         let id = job.id
+        let unlocked = unlockedFiles[id]
+        let password = currentPassword(for: job)
         Task.detached(priority: .utility) {
-            var pageCount: Int?
-            var hasTextLayer: Bool?
-            var problem: RowProblem?
-            var rebuildable: Set<PDFContentType>?
-            do {
-                switch try OpenGuard.inspect(url) {
-                case .ok(let count):
-                    pageCount = count
-                    // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
-                    // without re-parsing the document once per page.
-                    hasTextLayer = try? PDFService().pageHasText(url, index: 0)
-                    rebuildable = RowInspection.rebuildableKinds(of: url)
-                case .encrypted:
-                    problem = .locked
-                case .corrupt:
-                    problem = .unreadable
-                }
-            } catch {
-                // `OpenGuard` throws for a file that is not there and for one with no pages at
-                // all; only the first is a "moved or renamed" story.
-                problem = FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing
-            }
-            let resolved = (pageCount: pageCount, hasTextLayer: hasTextLayer, problem: problem,
-                            rebuildable: rebuildable)
+            let found = RowInspection.of(url, password: password)
             await MainActor.run { [weak self] in
-                guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url })
+                guard let self, self.queue.jobs.contains(where: { $0.id == id && $0.url == url }),
+                      // Unlocked since, or its password was forgotten: that was looked at apart.
+                      self.unlockedFiles[id] == unlocked
                 else { return }   // the row was removed, or rebound onto a different file
-                self.inspections[id] = RowInspection(pageCount: resolved.pageCount,
-                                                     hasTextLayer: resolved.hasTextLayer,
-                                                     contentType: self.analyses[id]?.contentType,
-                                                     problem: resolved.problem,
-                                                     rebuildable: resolved.rebuildable)
+                if found.problem == .locked {
+                    self.unlockedFiles[id] = nil
+                } else {
+                    self.passwordRefusals[id] = nil
+                }
+                self.inspections[id] = found
+                self.inspections[id]?.contentType = self.analyses[id]?.contentType
                 self.publishJobsSoon()
             }
         }
+    }
+
+    // MARK: locked files
+
+    private struct UnlockedFile: Equatable {
+        let password: FilePassword
+        /// The file that the password opened.
+        let stamp: FileStamp
+    }
+
+    /// Said when the password was tried and refused.
+    static let passwordNoLongerOpens = "That password no longer opens this file."
+    /// Said when the file changed and nothing has tried the password on it, which may still open it.
+    static let changedSincePasswordTyped = "This file has changed. Type its password again."
+
+    /// Something is being typed for the row: why it was asked again has been read.
+    func passwordTyped(for id: ToolJob.ID) {
+        if [Self.passwordNoLongerOpens, Self.changedSincePasswordTyped].contains(passwordRefusals[id]) {
+            passwordRefusals[id] = nil
+        }
+    }
+
+    /// Whether the row waits for a password. One can be typed when no run is on.
+    func needsPassword(_ id: ToolJob.ID) -> Bool {
+        guard !isShutDown, let job = queue.jobs.first(where: { $0.id == id }),
+              !skippedRows.contains(id) else { return false }
+        switch job.state {
+        case .queued: return inspections[id]?.problem == .locked
+        case .failed(let message): return RowProblem.fromRunTimeFailure(message) == .locked
+        default: return false
+        }
+    }
+
+    /// What opens the row's finished files, which are locked as the original was.
+    func password(for id: ToolJob.ID) -> FilePassword? { unlockedFiles[id]?.password }
+
+    /// What opens the row's original, or nil once that is not the file the password was typed for.
+    func currentPassword(for job: ToolJob) -> FilePassword? {
+        guard let unlocked = unlockedFiles[job.id], unlocked.stamp == FileStamp(job.url) else { return nil }
+        return unlocked.password
+    }
+
+    /// What the row says about the lock of the file in use. Nothing for the original itself, nor for
+    /// a version made from another file than these were noted for.
+    func lockRemarks(for id: ToolJob.ID) -> [LockedRun.Remark] {
+        guard let note = lockNotes[id] else { return [] }
+        // Nothing smaller came out of it.
+        guard let shipped = versionStore.versions(for: id)?.shipped else { return note.remarks }
+        return shipped.variant != .original && shipped.source == note.source ? note.remarks : []
+    }
+
+    private func noteLock(_ remarks: [LockedRun.Remark], madeFrom source: FileStamp?, for id: ToolJob.ID) {
+        lockNotes[id] = remarks.isEmpty ? nil : (remarks, source)
+    }
+
+    /// A protected original: one that needs a password, or that only limits what may be done with it.
+    private struct Protection {
+        /// Nil for a file that opens for anyone.
+        let password: FilePassword?
+    }
+
+    /// How the file is protected, looked at now. Nil for an ordinary one. Throws when it needs a
+    /// password and the one typed was for another file, or none was.
+    private func protection(of url: URL, for id: ToolJob.ID) async throws -> Protection? {
+        let found = try await offloadBlocking { () -> (isProtected: Bool, needsPassword: Bool) in
+            let document = PDFDocument(url: url)
+            return (document?.isEncrypted == true, document?.isLocked == true)
+        }
+        guard found.isProtected else { return nil }
+        guard found.needsPassword else { return Protection(password: nil) }
+        guard let unlocked = unlockedFiles[id] else { throw CompressError.encrypted }
+        guard unlocked.stamp == FileStamp(url) else {
+            passwordRefusals[id] = Self.changedSincePasswordTyped
+            throw CompressError.encrypted
+        }
+        return Protection(password: unlocked.password)
+    }
+
+    private struct Made {
+        var outcome: RowOutcome
+        var remarks: [LockedRun.Remark] = []
+        var report: MRCDocumentReport?
+    }
+
+    /// Compresses a row's original. Every file made from a protected one comes from here, locked.
+    private func make(from original: URL, protection: Protection?, for id: ToolJob.ID, preset: CompressPreset,
+                      addingText: Bool, to output: URL, alternate: URL?, engine: any Compressing,
+                      progress: @escaping (Double) -> Void) async throws -> Made {
+        guard let protection else {
+            var report: MRCDocumentReport?
+            // The ROW's rebuild decision, never the batch's and never nil: a per-file opt-out that
+            // reached the reservation but not the engine would rebuild the very scan the user
+            // excluded (spec §7's per-file settings).
+            let outcome = try await engine.compress(original, preset: preset, to: output,
+                                                    alternateOutput: alternate,
+                                                    rebuildScan: overrides[id]?.rebuildScan,
+                                                    mrcReport: { report = $0 }, progress: progress)
+            return Made(outcome: outcome, report: report)
+        }
+        guard let engine = engine as? CompressEngine else { throw LockedPDF.Failure.cannotLock }
+        do {
+            let finished = try await LockedRun(engine: engine).run(
+                original, password: protection.password?.text, preset: preset, addingText: addingText,
+                to: output, keepingOriginalAt: alternate, progress: progress)
+            return Made(outcome: finished.outcome, remarks: finished.remarks)
+        } catch LockedPDF.Failure.needsPassword, LockedPDF.Failure.wrongPassword {
+            // Another file has taken its place since it was looked at.
+            if protection.password != nil { passwordRefusals[id] = Self.passwordNoLongerOpens }
+            throw CompressError.encrypted
+        }
+    }
+
+    /// Tries a password on a row that needs one and, when it is right, on the others that do. A
+    /// refusal is in `passwordRefusals`.
+    ///
+    /// - Returns: the rows it opened.
+    @discardableResult
+    func unlock(_ id: ToolJob.ID, with typed: String) async -> Set<ToolJob.ID> {
+        guard !isRunning, needsPassword(id), passwordChecks[id] == nil,
+              let job = queue.jobs.first(where: { $0.id == id }) else { return [] }
+        let password = FilePassword(text: typed)
+        let check = UUID()
+        passwordChecks[id] = check
+        passwordRefusals[id] = nil
+        let answer = await Self.open(job.url, with: password)
+        // Another file by now, or no row at all.
+        guard passwordChecks[id] == check else { return [] }
+        passwordChecks[id] = nil
+        guard !isRunning, needsPassword(id) else { return [] }
+        switch answer {
+        case .success(let opened):
+            accept(opened, for: id)
+        case .failure(let failure):
+            switch failure {
+            // It is not the file it was when it was found to be locked.
+            case .needsNoPassword, .needsPassword:
+                startAfresh(id)
+            case .unreadable:
+                startAfresh(id)
+                passwordRefusals[id] = failure.errorDescription
+            default:
+                passwordRefusals[id] = failure.errorDescription
+            }
+            return []
+        }
+
+        var unlocked: Set = [id]
+        for other in queue.jobs where needsPassword(other.id) {
+            guard case .success(let opened) = await Self.open(other.url, with: password) else { continue }
+            guard !isRunning else { break }
+            guard needsPassword(other.id), passwordChecks[other.id] == nil,
+                  queue.jobs.contains(where: { $0.id == other.id && $0.url == other.url }) else { continue }
+            accept(opened, for: other.id)
+            unlocked.insert(other.id)
+        }
+        return unlocked
+    }
+
+    private typealias OpenedFile = (file: UnlockedFile, inspection: RowInspection)
+
+    private static func open(_ url: URL, with password: FilePassword) async -> Result<OpenedFile, LockedPDF.Failure> {
+        do {
+            return .success(try await offloadBlocking { () throws -> OpenedFile in
+                guard let stamp = FileStamp(url) else { throw LockedPDF.Failure.unreadable }
+                let file = try LockedPDF(opening: url, password: password.text)
+                // Fails when the lock cannot be kept, which is better said now than in the run.
+                _ = try file.script()
+                guard file.document.pageCount > 0 else { throw LockedPDF.Failure.unreadable }
+                let inspection = RowInspection(of: file)
+                guard FileStamp(url) == stamp else { throw LockedPDF.Failure.needsPassword }
+                return (UnlockedFile(password: password, stamp: stamp), inspection)
+            })
+        } catch {
+            return .failure(error as? LockedPDF.Failure ?? .unreadable)
+        }
+    }
+
+    private func accept(_ opened: OpenedFile, for id: ToolJob.ID) {
+        if let job = queue.jobs.first(where: { $0.id == id }), case .failed = job.state { startAfresh(id) }
+        guard let job = queue.jobs.first(where: { $0.id == id }) else { return }
+        unlockedFiles[id] = opened.file
+        passwordRefusals[id] = nil
+        analyses[id] = nil
+        inspections[id] = opened.inspection
+        scheduleEstimate(for: job)
+        publishJobs()
+    }
+
+    /// Looks at the row's file as if it had just been added.
+    private func startAfresh(_ id: ToolJob.ID) {
+        guard let job = queue.jobs.first(where: { $0.id == id }) else { return }
+        QueueByteFormat.forgetSize(of: id)
+        if case .failed = job.state { return rebind(id, to: job.url) }
+        analyses[id] = nil
+        scheduleEstimate(for: job)
+        inspect(job)
+        publishJobs()
+    }
+
+    /// Forgets the password of a waiting file that has changed on disk since it was typed. The
+    /// caller looks at the file again.
+    private func forgetPasswordIfChanged(_ job: ToolJob) -> Bool {
+        guard isStillQueued(job), let unlocked = unlockedFiles[job.id],
+              let now = FileStamp(job.url), now != unlocked.stamp else { return false }
+        unlockedFiles[job.id] = nil
+        // Taken back if the new file turns out to need none.
+        passwordRefusals[job.id] = Self.changedSincePasswordTyped
+        // Until it has been looked at, so that no run takes it.
+        inspections[job.id] = RowInspection(problem: .locked)
+        return true
+    }
+
+    private func askAgainAboutChangedFiles() {
+        for job in queue.jobs where forgetPasswordIfChanged(job) { startAfresh(job.id) }
     }
 
     /// Takes a row off the list. Its delivered file stays where it is.
@@ -1926,6 +2145,7 @@ final class QueueViewModel: ObservableObject {
     func pageCount(for job: ToolJob) -> Int? { inspections[job.id]?.pageCount }
 
     func compress() {
+        askAgainAboutChangedFiles()
         // Also refused while a switch is in flight: it is still rewriting the shipped path it owns,
         // and a fresh run here would work on the same files.
         guard let engine, canStart else {
@@ -1995,8 +2215,7 @@ final class QueueViewModel: ObservableObject {
                                      folder: activeSettings.folder, reserving: &reserved)
             return RecompressPlan(
                 id: job.id, url: job.url, target: target, output: output,
-                temp: output.deletingLastPathComponent()
-                    .appendingPathComponent(".toolbox-recompress-\(UUID().uuidString).pdf"),
+                temp: WorkFiles.hiddenFile(.recompress, beside: output),
                 parked: versionStore.reservePreviousURL(for: job.url, reserving: &reserved),
                 runnerUp: store.reserveURL(for: job.url, reserving: &reserved))
         }
@@ -2311,17 +2530,29 @@ final class QueueViewModel: ObservableObject {
         for task in rebuildTasks.values { task.cancel() }
     }
 
+    /// For a quit that is going ahead: stops all work, the estimates too, and forgets every password.
+    func shutDown() {
+        isShutDown = true
+        cancel()
+        for task in estimationTasks.values { task.cancel() }
+        estimationTasks = [:]
+        unlockedFiles = [:]
+        // A password being tried is not kept when its answer comes.
+        passwordChecks = [:]
+    }
+
     /// Which of a run's two files have lost the form fields the original had.
     private struct LostFields {
         var shipped = false
         var parked = false
     }
 
-    private func lostFields(of original: URL, shipped: URL, parked: URL?) async -> LostFields {
+    /// - Parameter password: opens the original and what was made from it.
+    private func lostFields(of original: URL, shipped: URL, parked: URL?, password: FilePassword?) async -> LostFields {
         let lost = try? await offloadBlocking {
-            guard Self.hasFormFields(original) else { return LostFields() }
+            guard Self.hasFormFields(original, password: password) else { return LostFields() }
             func lacks(_ url: URL) -> Bool {
-                FileManager.default.fileExists(atPath: url.path) && !Self.hasFormFields(url)
+                FileManager.default.fileExists(atPath: url.path) && !Self.hasFormFields(url, password: password)
             }
             return LostFields(shipped: lacks(shipped), parked: parked.map(lacks) ?? false)
         }
@@ -2330,8 +2561,10 @@ final class QueueViewModel: ObservableObject {
 
     /// Whether the PDF has a field a person could fill in. A signature's place is not one, or every
     /// signed file would be called a form, and nor is a push button.
-    private nonisolated static func hasFormFields(_ url: URL) -> Bool {
-        guard let document = CGPDFDocument(url as CFURL), let catalog = document.catalog else { return false }
+    private nonisolated static func hasFormFields(_ url: URL, password: FilePassword?) -> Bool {
+        guard let document = CGPDFDocument(url as CFURL) else { return false }
+        if let password, !document.isUnlocked { document.unlockWithPassword(password.text) }
+        guard let catalog = document.catalog else { return false }
         var form: CGPDFDictionaryRef?
         var list: CGPDFArrayRef?
         if CGPDFDictionaryGetDictionary(catalog, "AcroForm", &form), let form,
@@ -2445,6 +2678,23 @@ final class QueueViewModel: ObservableObject {
         // regardless of which leg(s) this row runs.
         rowStartTimes[job.id] = Date()
         pendingSources[job.id] = FileStamp(job.url)
+        let protection: Protection?
+        do {
+            protection = try await self.protection(of: job.url, for: job.id)
+            try Task.checkCancellation()
+            if let protection, !verbs.compress {
+                throw TextOnLockedFileError(isLimitsOnly: protection.password == nil)
+            }
+        } catch {
+            // As when a read fails: a row that will deliver nothing holds no name.
+            if !(error is CancellationError) {
+                releaseDelivery(for: job.id)
+                releaseAlternate(for: job.id)
+            }
+            throw error
+        }
+        // No text goes into a locked file, nor is a failed compression made up for with it.
+        let readsText = verbs.ocr && protection == nil
 
         if verbs.compress {
             // Read from the LEDGER, not from a snapshot: a row that joined this batch after it
@@ -2455,43 +2705,40 @@ final class QueueViewModel: ObservableObject {
                 throw MissingOutputReservationError()
             }
             // Hidden until it is whole and has a name: the reserved one may be taken meanwhile.
-            let temp = Self.hidden("pass", beside: output)
+            let temp = WorkFiles.hiddenFile(.pass, beside: output)
+            try WorkFiles.shared.claim(temp)
+            defer { WorkFiles.shared.release(temp) }
             defer { try? FileManager.default.removeItem(at: temp) }
             let alternate = reservedAlternate(for: job.id)
             // Before the first await, per the concurrency-retrofit lesson: a row launched into a
             // batch that is already cancelling must not start an engine run.
             try Task.checkCancellation()
-            var mrcReport: MRCDocumentReport?
             // The compress leg's own composed slice (spec §6.8's continuous per-row fill): the
             // WHOLE range when nothing follows, else the leading half — the OCR leg takes the
             // rest. Captured as plain `Double`s (trivially `Sendable`) so the wrapped `progress`
             // closure below needs no actor hop per tick — only this ONE write, here, is isolated.
-            let compressWeight = verbs.ocr ? Self.compressLegWeight : 1.0
+            let compressWeight = readsText ? Self.compressLegWeight : 1.0
             legSpans[job.id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
             let compressLegStarted = Date()
             do {
-                // The ROW's rebuild decision, never the batch's and never nil: a per-file opt-out
-                // that reached the reservation but not the engine would reserve no runner-up name
-                // and then produce one (spec §7's per-file settings).
-                let outcome = try await engine.compress(job.url,
-                                                        preset: effectivePreset(for: job.id),
-                                                        to: temp, alternateOutput: alternate,
-                                                        rebuildScan: overrides[job.id]?.rebuildScan,
-                                                        mrcReport: { mrcReport = $0 }) { raw in
+                let made = try await make(from: job.url, protection: protection, for: job.id,
+                                          preset: effectivePreset(for: job.id), addingText: verbs.ocr,
+                                          to: temp, alternate: alternate, engine: engine) { raw in
                     report(min(1, max(0, raw)) * compressWeight)
                 }
-                state = PassState(outcome: droppingUnwrittenRunnerUp(outcome, at: alternate),
-                                  mrcReport: mrcReport)
+                state = PassState(outcome: droppingUnwrittenRunnerUp(made.outcome, at: alternate),
+                                  mrcReport: made.report)
                 // Recorded on this, the SUCCESS path, only: a leg that threw (the rescue below)
                 // completed nothing, and `measuredPageRate` must never be fed a partial measurement
                 // as though it were a genuine one.
                 compressLegDurations[job.id] = Date().timeIntervalSince(compressLegStarted)
-                switch outcome.compress {
+                switch made.outcome.compress {
                 case .noGain:
                     break       // writes nothing, so there is no output file to point at
                 default:
                     pendingLostFields[job.id] = await lostFields(of: job.url, shipped: temp,
-                                                                 parked: alternate)
+                                                                 parked: alternate,
+                                                                 password: protection?.password)
                     do {
                         state.delivered = try await land(temp, as: output, of: job.url, for: job.id)
                     } catch {
@@ -2503,6 +2750,7 @@ final class QueueViewModel: ObservableObject {
                     // keyed on which one won the gate (spec §5's R7 reversal).
                     if state.outcome.runnerUp != nil { state.runnerUpFile = alternate }
                 }
+                noteLock(made.remarks, madeFrom: pendingSources[job.id], for: job.id)
             } catch let error as CompressError {
                 switch error {
                 case .ghostscriptFailed, .validationFailed:
@@ -2510,7 +2758,7 @@ final class QueueViewModel: ObservableObject {
                     // row is RESCUED rather than failed (spec §6.5): the compress leg is recorded as
                     // skipped and the read runs against the original. With the verb off there is
                     // nothing to rescue it with.
-                    guard verbs.ocr else { throw CompressLegFailure(cause: error) }
+                    guard readsText else { throw CompressLegFailure(cause: error) }
                     let bytes = fileBytes(job.url) ?? 0
                     state = PassState(outcome: RowOutcome(originalBytes: bytes, finalBytes: bytes,
                                                           compress: .skipped(problem: .compressFailed)))
@@ -2526,7 +2774,7 @@ final class QueueViewModel: ObservableObject {
             state = PassState(outcome: RowOutcome(originalBytes: bytes, finalBytes: bytes))
         }
 
-        guard verbs.ocr else { return state.result }
+        guard readsText else { return state.result }
         // The leg boundary. A compress delivery is atomic and complete, so a cancel landing here
         // keeps and banks it — "no partial output" binds WITHIN a leg, never across them — and the
         // row records why it is not searchable rather than reporting no OCR leg at all (spec §6.5).
@@ -2771,7 +3019,9 @@ final class QueueViewModel: ObservableObject {
                              of original: URL, for id: ToolJob.ID,
                              unless sourceHasChanged: () -> Bool = { false }) async throws -> Int? {
         let fm = FileManager.default
-        let temp = Self.hidden("ocr", beside: destination)
+        let temp = WorkFiles.hiddenFile(.ocr, beside: destination)
+        try WorkFiles.shared.claim(temp)
+        defer { WorkFiles.shared.release(temp) }
         // Unlocked first: a copy of a locked file is locked too, and would stay behind.
         defer {
             fm.unlockCopy(at: temp)
@@ -2810,11 +3060,6 @@ final class QueueViewModel: ObservableObject {
         return bytes
     }
 
-    private static func hidden(_ purpose: String, beside url: URL) -> URL {
-        url.deletingLastPathComponent()
-            .appendingPathComponent(".toolbox-\(purpose)-\(UUID().uuidString).pdf")
-    }
-
     /// Gives a finished hidden file `name`, or the next free one when another file has taken it.
     private func land(_ temp: URL, as name: URL, suffix: String = "compressed",
                       of original: URL, for id: ToolJob.ID) async throws -> URL {
@@ -2844,6 +3089,11 @@ final class QueueViewModel: ObservableObject {
             return refusal.localizedDescription
         case let failure as SaveFailure where failure.reason != .other:
             return failure.summary
+        case CompressError.encrypted:
+            // It opened when this row was done.
+            return OriginalChangedError.message
+        case let failure as LockedPDF.Failure:
+            return failure.errorDescription
         default:
             return nil
         }
@@ -3158,6 +3408,7 @@ final class QueueViewModel: ObservableObject {
 
     private func recompress(_ plan: RecompressPlan, engine: any Compressing) async {
         let fm = FileManager.default
+        defer { WorkFiles.shared.release(plan.temp) }
         runRedoStarted.insert(plan.id)
         // A recompress always reads the ORIGINAL input (D2 — never the compressed output), so a
         // missing original stops this row before it starts; its shipped result and versions stay
@@ -3179,23 +3430,24 @@ final class QueueViewModel: ObservableObject {
                 self.publishJobs()
             }
         }
-        var capturedReport: MRCDocumentReport?
         let source = FileStamp(plan.url)
         // The compress leg's own slice of this row's ring: the whole range when nothing follows it,
         // else the leading half — the OCR leg takes the rest (`runPass`'s split).
-        let compressWeight = effectiveVerbs(for: plan.id).ocr ? Self.compressLegWeight : 1.0
-        legSpans[plan.id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
+        let wantsText = effectiveVerbs(for: plan.id).ocr
+        legSpans[plan.id] = LegSpan(leg: .compress, start: 0, width: wantsText ? Self.compressLegWeight : 1,
+                                    began: Date())
         do {
-            // The ROW's rebuild decision, never a hard-coded nil: an opt-out that survives into the
-            // row's reservation but not into its re-run would rebuild the very scan the user
-            // excluded, the moment they changed quality (spec §7's per-file settings).
-            var outcome = try await engine.compress(plan.url, preset: plan.target, to: plan.temp,
-                                                    alternateOutput: plan.runnerUp,
-                                                    rebuildScan: overrides[plan.id]?.rebuildScan,
-                                                    mrcReport: { capturedReport = $0 },
-                                                    progress: { raw in
+            try WorkFiles.shared.claim(plan.temp)
+            let protection = try await self.protection(of: plan.url, for: plan.id)
+            // No text goes into a locked file.
+            let compressWeight = wantsText && protection == nil ? Self.compressLegWeight : 1.0
+            legSpans[plan.id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
+            let made = try await make(from: plan.url, protection: protection, for: plan.id, preset: plan.target,
+                                      addingText: wantsText, to: plan.temp, alternate: plan.runnerUp,
+                                      engine: engine) { raw in
                 report(min(1, max(0, raw)) * compressWeight)
-            })
+            }
+            var outcome = made.outcome
             // The engine may return normally after its own final checkpoint (`CompressEngine`'s
             // last `Task.checkCancellation()` precedes the rename-and-return), so a cancel landing
             // in that window arrives here as a successful outcome — committing it would overwrite
@@ -3206,7 +3458,7 @@ final class QueueViewModel: ObservableObject {
             // skipped) verdict wrote no artefact, so there is nothing to append to and nothing to
             // commit — `commit`'s own arms take those.
             var searchable: [VersionCardKey: Bool] = [:]
-            if case .compressed = outcome.compress {
+            if case .compressed = outcome.compress, protection == nil {
                 searchable = await rerunOCRLeg(for: plan.id, original: plan.url,
                                                compressedFrom: source, winner: plan.temp,
                                                runnerUp: outcome.runnerUp == nil ? nil : plan.runnerUp,
@@ -3215,13 +3467,17 @@ final class QueueViewModel: ObservableObject {
                 // inside the read must not reach the commit.
                 try Task.checkCancellation()
             }
-            let lost = await lostFields(of: plan.url, shipped: plan.temp, parked: plan.runnerUp)
+            let lost = await lostFields(of: plan.url, shipped: plan.temp, parked: plan.runnerUp,
+                                        password: protection?.password)
             await waitToSwitch(plan.id)
             do {
                 defer { endSwitch(plan.id) }
                 try Task.checkCancellation()
-                try await commit(outcome, plan: plan, source: source, report: capturedReport,
-                                 searchable: searchable, lost: lost)
+                try await commit(outcome, plan: plan, source: source, report: made.report,
+                                 searchable: searchable, lost: lost, isLocked: protection != nil)
+                if case .compressed = outcome.compress {
+                    noteLock(made.remarks, madeFrom: source, for: plan.id)
+                }
                 if case .compressed = outcome.compress, !runRedoFailed.contains(plan.id) {
                     clearReplacedSetting(plan.id, madeAt: plan.target)
                 }
@@ -3267,6 +3523,8 @@ final class QueueViewModel: ObservableObject {
                                                                 with: "Your original is unchanged.")
                         ?? "Recompress failed.")
                 }
+            } else if let why, error is LockedPDF.Failure || why == OriginalChangedError.message {
+                recompressErrors[plan.id] = why
             } else {
                 recompressErrors[plan.id] = why.map {
                     $0.contains("unchanged") ? $0 : "\($0) This file is unchanged."
@@ -3296,7 +3554,8 @@ final class QueueViewModel: ObservableObject {
     /// the replaced file's (`rerunOCRLeg`'s note).
     private func commit(_ outcome: RowOutcome, plan: RecompressPlan, source: FileStamp?,
                         report: MRCDocumentReport?,
-                        searchable: [VersionCardKey: Bool], lost: LostFields) async throws {
+                        searchable: [VersionCardKey: Bool], lost: LostFields,
+                        isLocked: Bool) async throws {
         let fm = FileManager.default
         // Both early returns below are unreachable by construction — a plan is only built for an
         // ARMED row, and `recompressState`'s own `guard let row = versions(for: job)` means a row
@@ -3417,18 +3676,20 @@ final class QueueViewModel: ObservableObject {
         if row.shipped != nil, destination != current {
             noteMoved(plan.id, from: current, to: destination, originalChanged: isAnotherOriginal)
         }
-        noteReading(outcome.ocr, for: plan.id)
+        noteReading(outcome.ocr, for: plan.id, isLocked: isLocked)
     }
 
     /// The queue's outcome is the first pass's, so what a later read found is kept here: it is why
     /// a version without the text says so, after a switch too.
-    private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID) {
+    private func noteReading(_ reading: OCROutcome?, for id: ToolJob.ID, isLocked: Bool = false) {
         guard reading != .cancelled, var outcome = latestOutcome(for: id) else { return }
         // Nil is a file made without text: what an earlier read found says nothing about it, while
         // a read still owed stays owed.
         if reading == nil {
             switch outcome.ocr {
             case .failed, .tooFaint: break
+            // Text never goes into a locked file, so none is owed to it.
+            case .cancelled where isLocked: break
             default: return
             }
         }
@@ -3450,7 +3711,7 @@ final class QueueViewModel: ObservableObject {
     private func scheduleEstimate(for job: ToolJob, inFull: Bool = false) {
         estimationTasks[job.id]?.cancel()
         // Nothing is sampled while a run is on: it is asked again once the run ends.
-        guard !isRunning else {
+        guard !isRunning, !isShutDown else {
             estimationTasks[job.id] = nil
             analysingIDs.remove(job.id)
             analyses[job.id]?.isFinal = false
@@ -3463,6 +3724,7 @@ final class QueueViewModel: ObservableObject {
         // is its own; what only this side knows is the row's opt-out (spec §6.7 honesty — a row
         // that will not be rebuilt must not be priced from the rebuild's reduction).
         let mrcEligible = overrides[job.id]?.rebuildScan ?? true
+        let password = currentPassword(for: job)
         let source = lookAtOriginal(of: job)
         if isEstimateOutdated(job) { analyses[job.id] = nil }
 
@@ -3472,7 +3734,7 @@ final class QueueViewModel: ObservableObject {
             for await analysis in self.estimator.analyse(job.url, mrcEligible: mrcEligible,
                                                          keeps: self.scanPreference.variant,
                                                          first: self.effectivePreset(for: job.id),
-                                                         onlyFirst: alone) {
+                                                         onlyFirst: alone, password: password) {
                 // What was on its way at the cancel describes a file or settings the row has left.
                 guard !Task.isCancelled else { return }
                 latest = analysis
@@ -3649,6 +3911,10 @@ final class QueueViewModel: ObservableObject {
         reservations = reservations.filter { liveIDs.contains($0.key) }
         overrides = overrides.filter { liveIDs.contains($0.key) }
         inspections = inspections.filter { liveIDs.contains($0.key) }
+        unlockedFiles = unlockedFiles.filter { liveIDs.contains($0.key) }
+        lockNotes = lockNotes.filter { liveIDs.contains($0.key) }
+        passwordChecks = passwordChecks.filter { liveIDs.contains($0.key) }
+        passwordRefusals = passwordRefusals.filter { liveIDs.contains($0.key) }
         skippedRows = skippedRows.filter { liveIDs.contains($0) }
         stoppedRows = stoppedRows.filter { liveIDs.contains($0) }
         stoppedRedos = stoppedRedos.filter { liveIDs.contains($0.key) }
@@ -3837,7 +4103,7 @@ final class QueueViewModel: ObservableObject {
               let original = originalsSeen[job.id], original == estimatedFrom[job.id] else { return nil }
         let row = versions(for: job)
         if row == nil, isDone(job) { return nil }
-        let addsText = effectiveVerbs(for: job.id).ocr
+        let addsText = effectiveVerbs(for: job.id).ocr && !analysis.isProtected
         let inUse = row.map { bytesInUse(job, $0) } ?? 0
         let unscaled = SizeClaim(estimate: raw, scaled: raw, original: original.size, inUse: inUse,
                                  addsText: addsText)
@@ -3963,7 +4229,10 @@ final class QueueViewModel: ObservableObject {
             reportKeptVersion(job.id, RunnerUpStore.ReplaceError.changed)
             return
         }
-        let temp = Self.hidden("original", beside: shipped.url)
+        let temp = WorkFiles.hiddenFile(.original, beside: shipped.url)
+        // Refused only once a quit has begun.
+        guard (try? WorkFiles.shared.claim(temp)) != nil else { return }
+        defer { WorkFiles.shared.release(temp) }
         defer { try? fm.removeItem(at: temp) }
         // Before the copy: an original saved during it then counts as changed, never as this one.
         let source = FileStamp(originalURL)
@@ -4203,6 +4472,7 @@ final class QueueViewModel: ObservableObject {
         let original = job.url.canonical
         do {
             try await offloadBlocking {
+                RunnerUpStore.makeFolder(parked.url.deletingLastPathComponent())
                 try FileManager.default.copyItem(at: original, to: parked.url)
                 FileManager.default.unlockCopy(at: parked.url)
             }
@@ -4276,7 +4546,9 @@ final class QueueViewModel: ObservableObject {
             }
         }
         if !isSwitched {
-            let temp = Self.hidden("switch", beside: shipped.url)
+            let temp = WorkFiles.hiddenFile(.switching, beside: shipped.url)
+            try WorkFiles.shared.claim(temp)
+            defer { WorkFiles.shared.release(temp) }
             defer { try? fm.removeItem(at: temp) }
             do {
                 try await offloadBlocking {
@@ -4444,7 +4716,6 @@ final class QueueViewModel: ObservableObject {
             if !isReady { store.discard(slot) }
             heldNames.remove(winnerName)
         }
-        var capturedReport: MRCDocumentReport?
         // The compress leg's slice of the row's ring, exactly as the batch and quality-re-run paths
         // divide it — a row re-running here shows a label and an ETA for the leg actually in
         // flight, not the one its last batch left behind.
@@ -4452,19 +4723,19 @@ final class QueueViewModel: ObservableObject {
         let parkedText = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
         let hadText = parkedText == true
             || parkedText == nil && latestOutcome(for: id)?.ocr == .failed(Self.somePagesUnwritable)
-        let compressWeight = hadText || effectiveVerbs(for: id).ocr ? Self.compressLegWeight : 1.0
-        legSpans[id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
-        var outcome: RowOutcome
+        let wantsText = hadText || effectiveVerbs(for: id).ocr
+        legSpans[id] = LegSpan(leg: .compress, start: 0, width: wantsText ? Self.compressLegWeight : 1, began: Date())
+        let protection: Protection?
+        let made: Made
         do {
-            // The ROW's rebuild decision, never a hard-coded nil: a row the user excluded from the
-            // rebuild must not be rebuilt by a switch it never asked to re-run (spec §7).
-            outcome = try await engine.compress(job.url, preset: wanted.preset, to: winner,
-                                                alternateOutput: slot,
-                                                rebuildScan: overrides[id]?.rebuildScan,
-                                                mrcReport: { capturedReport = $0 },
-                                                progress: { raw in
+            protection = try await self.protection(of: job.url, for: id)
+            // No text goes into a locked file.
+            let compressWeight = wantsText && protection == nil ? Self.compressLegWeight : 1.0
+            legSpans[id] = LegSpan(leg: .compress, start: 0, width: compressWeight, began: Date())
+            made = try await make(from: job.url, protection: protection, for: id, preset: wanted.preset,
+                                  addingText: wantsText, to: winner, alternate: slot, engine: engine) { raw in
                 report(min(1, max(0, raw)) * compressWeight)
-            })
+            }
         } catch {
             // Stopped, which needs no note. The slot names a file that is gone, as it did on the way
             // in — the row keeps offering a switch the user can retry.
@@ -4480,12 +4751,13 @@ final class QueueViewModel: ObservableObject {
 
         // Which of the two came back as the kind that was asked for is the descriptor's answer
         // alone, never "the hybrid must have".
-        let made: URL
+        var outcome = made.outcome
+        let file: URL
         if case .compressed = outcome.compress, (outcome.shippedVariant ?? .plain) == wanted.variant {
-            made = winner
+            file = winner
         } else if case .compressed = outcome.compress, let retained = outcome.runnerUp,
                   retained.kind == wanted.variant {
-            made = slot
+            file = slot
             outcome.finalBytes = retained.bytes
         } else {
             // The engine no longer makes it (an opt-out since, say), so the slot must stop
@@ -4495,18 +4767,18 @@ final class QueueViewModel: ObservableObject {
             return
         }
         // A copy that was not written keeps its slot: the next switch can make it again.
-        guard fm.fileExists(atPath: made.path) else {
+        guard fm.fileExists(atPath: file.path) else {
             reportKeptVersion(id, CocoaError(.fileNoSuchFile))
             return
         }
         outcome.runnerUp = nil
-        let lost = await lostFields(of: job.url, shipped: made, parked: nil)
+        let lost = await lostFields(of: job.url, shipped: file, parked: nil, password: protection?.password)
 
         // The untouched original is never added to, and reads as it did before.
         var searchable = versionStore.versions(for: id)?.searchableByCard[.runnerUp]
-        if wanted.variant != .original {
+        if wanted.variant != .original, protection == nil {
             let read = await rerunOCRLeg(for: id, original: job.url, compressedFrom: source,
-                                         winner: made, runnerUp: nil, evenWithTextOff: hadText,
+                                         winner: file, runnerUp: nil, evenWithTextOff: hadText,
                                          outcome: &outcome, report: report)
             searchable = read[.shipped]
             if let original = read[.originalReference] {
@@ -4519,7 +4791,7 @@ final class QueueViewModel: ObservableObject {
             noteKept(id, changed)
             return
         }
-        if made == winner {
+        if file == winner {
             store.discard(slot)
             do {
                 try fm.moveItem(at: winner, to: slot)
@@ -4547,7 +4819,8 @@ final class QueueViewModel: ObservableObject {
         }
         // With text off nothing was read, and a rebuilt version is as unread as the one it replaces.
         if let reading = outcome.ocr { noteReading(reading, for: id) }
-        rerunReports[id] = capturedReport
+        noteLock(made.remarks, madeFrom: source, for: id)
+        rerunReports[id] = made.report
         settleTotal([id])
     }
 }

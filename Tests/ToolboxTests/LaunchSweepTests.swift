@@ -76,6 +76,34 @@ final class LaunchSweepTests: XCTestCase {
         return (folder, image.canonicalPath)
     }
 
+    /// Kept alive: the delegate takes over the app's open events as it launches.
+    private static var delegates: [AppDelegate] = []
+
+    @MainActor
+    func testLaunchingTheAppRemovesWhatEarlierRunsLeft() async throws {
+        let saved = WorkFiles.shared
+        let records = temporary.appendingPathComponent("hidden-files")
+        WorkFiles.shared = WorkFiles(records: records)
+        defer { WorkFiles.shared = saved }
+        let folder = "toolbox-gs-\(UUID().uuidString)"
+        try make([folder])
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -86400)],
+            ofItemAtPath: temporary.appendingPathComponent(folder).path)
+        let hidden = WorkFiles.hiddenFile(.delivery, beside: temporary.appendingPathComponent("report.pdf"))
+        try WorkFiles(records: records).claim(hidden)
+        try Data().write(to: hidden)
+        let delegate = AppDelegate()
+        Self.delegates.append(delegate)
+        delegate.launch = LaunchSweep.Launch(environment: [:], temporary: temporary, running: { [] })
+
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        try await waitUntil(timeout: 5) {
+            !self.exists(folder) && !FileManager.default.fileExists(atPath: hidden.path)
+        }
+    }
+
     func testOnlyToolboxsOwnLeftoversAreRemoved() throws {
         let id = UUID().uuidString
         let leftovers = ["Toolbox/\(id)", "toolbox-gs-\(id)", "Toolbox-update-\(id)"]
@@ -183,6 +211,53 @@ final class LaunchSweepTests: XCTestCase {
         sweep(hdiutil: images.run)
 
         XCTAssertEqual(images.detached, ["/dev/disk4"])
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    /// An update folder old enough for the start of the next update to take it.
+    private func makeOldUpdate() throws -> (folder: String, image: String) {
+        let update = try makeUpdate()
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -7200)],
+            ofItemAtPath: temporary.appendingPathComponent(update.folder).path)
+        return update
+    }
+
+    func testStartingAnUpdateDetachesAnImageBeforeRemovingItsFolder() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { true }, hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, ["/dev/disk4"])
+        XCTAssertFalse(exists(update.folder))
+    }
+
+    func testStartingAnUpdateKeepsAFolderWhoseImageWillNotDetach() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+        images.detachSucceeds = false
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { true }, hdiutil: images.run)
+
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testStartingAnUpdateLeavesEveryFolderWhileAnotherCopyRuns() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { false }, hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, [])
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testAnUpdateFolderIsKeptWhenTheMountedImagesCannotBeListed() throws {
+        let update = try makeOldUpdate()
+
+        LaunchSweep.removeUpdateFolder(temporary.appendingPathComponent(update.folder), hdiutil: { _ in nil })
+
         XCTAssertTrue(exists(update.folder))
     }
 

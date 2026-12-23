@@ -350,6 +350,8 @@ struct QueueRowsView: View {
     /// The file each row was last asked for and that was not there.
     @State private var missing: [ToolJob.ID: URL] = [:]
     @State private var history = ListHistory()
+    /// The row whose password field has the keyboard.
+    @FocusState private var passwordFocus: ToolJob.ID?
 
     var body: some View {
         let groups = state == .working ? nil : model.settled.groups
@@ -433,6 +435,8 @@ struct QueueRowsView: View {
                                 : reduceMotion ? .linear(duration: 0.001).delay(Theme.Motion.hover)
                                 : Theme.Motion.standard,
                    value: ids)
+        // A refusal makes its row taller.
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: model.passwordRefusals)
     }
 
     /// The whole content, so that scrolling to it shows the space above the first row too.
@@ -532,10 +536,17 @@ struct QueueRowsView: View {
             meta: descriptor.meta,
             metaAccent: descriptor.metaAccent,
             fileURL: job.url,
+            filePassword: model.password(for: job.id),
+            password: descriptor.password.map { asked in
+                RowPassword(id: job.id, isChecking: asked.isChecking, refusal: asked.refusal,
+                            focus: $passwordFocus, typing: { model.passwordTyped(for: job.id) },
+                            submit: { unlock(job, with: $0) })
+            },
             emphasis: descriptor.emphasis,
             metaLineLimit: descriptor.metaLineLimit,
             speech: Self.speech(for: descriptor, hasResult: hasResult, open: open, reveal: reveal,
-                                settings: settings, versions: versions, remove: remove),
+                                settings: settings, versions: versions, remove: remove,
+                                enterPassword: { passwordFocus = job.id }),
             onOpen: open,
             onGear: settings,
             gearIsMarked: descriptor.isOverridden,
@@ -569,6 +580,25 @@ struct QueueRowsView: View {
         guard !missing.isEmpty else { return missing }
         let running = Set(jobs.filter { if case .running = $0.state { true } else { false } }.map(\.id))
         return missing.filter { !running.contains($0.key) && !switching.contains($0.key) }
+    }
+
+    private func unlock(_ job: ToolJob, with typed: String) {
+        Task {
+            let opened = await model.unlock(job.id, with: typed)
+            if let words = Self.unlockAnnouncement(name: job.url.lastPathComponent, opened: opened.count,
+                                                   refusal: model.passwordRefusals[job.id]) {
+                AccessibilityNotification.Announcement(words).post()
+            }
+        }
+    }
+
+    /// What VoiceOver is told once a password has been tried; nil when there is nothing to say.
+    static func unlockAnnouncement(name: String, opened: Int, refusal: String?) -> String? {
+        switch opened {
+        case 0: return refusal
+        case 1: return "\(name) unlocked"
+        default: return "\(opened) files unlocked"
+        }
     }
 
     /// Hands the row's file to `action`, or has the row say that the file is not there.
@@ -722,6 +752,8 @@ struct QueueRowsView: View {
         var versionsOffReason: String? = nil
         /// Said in place of "Ready", for a row that has no status mark.
         var spokenState = "Ready"
+        /// Set while the row asks for its file's password.
+        var password: PasswordPrompt? = nil
 
         /// The row's own buttons, which stay on screen.
         var actions: (button: RowAction?, link: RowAction?) {
@@ -742,6 +774,12 @@ struct QueueRowsView: View {
                 && lhs.capsuleTitle == rhs.capsuleTitle
                 && lhs.versionsOffReason == rhs.versionsOffReason
                 && lhs.spokenState == rhs.spokenState
+                && lhs.password == rhs.password
+        }
+
+        struct PasswordPrompt: Equatable {
+            var isChecking = false
+            var refusal: String? = nil
         }
     }
 
@@ -780,7 +818,8 @@ struct QueueRowsView: View {
     static func speech(for descriptor: RowDescriptor, hasResult: Bool,
                        open: (() -> Void)? = nil, reveal: (() -> Void)? = nil,
                        settings: (() -> Void)? = nil,
-                       versions: (() -> Void)? = nil, remove: (() -> Void)? = nil) -> RowSpeech {
+                       versions: (() -> Void)? = nil, remove: (() -> Void)? = nil,
+                       enterPassword: (() -> Void)? = nil) -> RowSpeech {
         var speech = RowSpeech(value: spokenValue(descriptor))
         func offer(_ title: String, _ run: (() -> Void)?) {
             if let run { speech.actions.append(RowSpeech.Action(title: title, run: run)) }
@@ -789,6 +828,7 @@ struct QueueRowsView: View {
             if let action { offer(action.title, action.action) }
         }
         if hasResult { speech.open = open } else { offer("Open", open) }
+        if descriptor.password != nil { offer("Enter password", enterPassword) }
         offer("Show in Finder", reveal)
         offer("Settings", settings)
         offer("Versions", versions)
@@ -796,6 +836,7 @@ struct QueueRowsView: View {
         offer(descriptor.actions.link)
         offer("Remove", remove)
         if let versions = descriptor.capsuleTitle { speech.value += ", \(versions)" }
+        if let refusal = descriptor.password?.refusal { speech.value += ", \(refusal)" }
         return speech
     }
 
@@ -915,6 +956,26 @@ struct QueueRowsView: View {
             meta: inspection?.metaLine ?? "Queued",
             metaAccent: isOverridden ? (text: "Its own settings", colour: Theme.Colors.accent) : nil,
             trailing: trailing, canOpen: true, canConfigure: true, canRemove: true, isOverridden: isOverridden)
+        let isLimitsOnly = inspection?.keepsLimits == true
+        if isLimitsOnly || model.password(for: job.id) != nil, let line = inspection?.metaLine, !line.isEmpty {
+            var sentences = ["\(line)."]
+            let text = noTextWords(job, model: model, isLimitsOnly: isLimitsOnly)
+            if let text { sentences.append(text) }
+            // Only a compressed file is made from a protected one.
+            if model.effectiveVerbs(for: job.id).compress {
+                if isLimitsOnly {
+                    sentences.append("The new file keeps the same limits on its use.")
+                } else {
+                    let isKept = inspection?.lock?.resultIsWeaker == false
+                    let promise = inspection?.isOpenedByOwner == true
+                        ? "The new file opens only with the password you typed"
+                        : "The new file will have the same password"
+                    sentences.append(promise + (isKept ? "." : ", with a weaker lock than the original."))
+                }
+            }
+            descriptor.meta = sentences.joined(separator: " ")
+            descriptor.metaLineLimit = 3
+        }
         if model.standing(of: job) == .notStarted {
             descriptor.meta = "Not started"
             descriptor.spokenState = "Not started"
@@ -923,16 +984,38 @@ struct QueueRowsView: View {
         return descriptor
     }
 
-    /// Locked/moved/unreadable rows (spec §6.6/§7). Password unlock is deferred (D3, non-goal §3),
-    /// and an unreadable file has no way out here either, so both only offer Skip. "Moved or
-    /// renamed" is the one condition the app can put right.
+    /// What becomes of the text asked for on a protected file, which none can be added to.
+    private static func noTextWords(_ job: ToolJob, model: QueueViewModel, isLimitsOnly: Bool) -> String? {
+        let verbs = model.effectiveVerbs(for: job.id)
+        guard verbs.ocr else { return nil }
+        return verbs.compress ? "It will be compressed with no text added."
+            : "Toolbox can't add text to \(TextOnLockedFileError.kind(isLimitsOnly: isLimitsOnly))."
+    }
+
+    /// Locked/moved/unreadable rows (spec §6.6/§7). A locked row asks for its password, a moved
+    /// one offers "Locate…", and an unreadable file can only be skipped.
     private static func describeProblem(job: ToolJob, model: QueueViewModel,
                                         problem: RowProblem, meta: String) -> RowDescriptor {
         let locate = problem != .missing ? nil
             : idleAction("Locate…", model: model) { locateViaOpenPanel(job, model: model) }
-        return RowDescriptor(meta: meta, emphasis: .problemDanger,
-                             trailing: .problem(button: locate, link: skip(job, model: model)),
-                             canRemove: isRemovable(job, model: model), controls: .none)
+        var descriptor = RowDescriptor(meta: meta, emphasis: .problemDanger,
+                                       trailing: .problem(button: locate, link: skip(job, model: model)),
+                                       canRemove: isRemovable(job, model: model), controls: .none)
+        guard problem == .locked else { return descriptor }
+        // A password is only taken between runs.
+        if model.isRunning {
+            descriptor.meta = "Needs a password to open. You can type it when this run finishes."
+        } else {
+            let isChecking = model.passwordChecks[job.id] != nil
+            if isChecking {
+                descriptor.meta = "Opening…"
+            } else if let text = noTextWords(job, model: model, isLimitsOnly: false) {
+                descriptor.meta = "\(meta). \(text)"
+                descriptor.metaLineLimit = 3
+            }
+            descriptor.password = .init(isChecking: isChecking, refusal: model.passwordRefusals[job.id])
+        }
+        return descriptor
     }
 
     private static func describeSkipped(job: ToolJob, model: QueueViewModel) -> RowDescriptor {
@@ -1063,7 +1146,12 @@ struct QueueRowsView: View {
         let first = isFailed ? note ?? "This file couldn't be changed." : change ?? words.meta
         // What the file lacks is still said beside what the change did.
         let lacks = (change != nil || isFailed) && words.isNote ? words.meta : nil
-        let more = [lacks, notRedone, moved, forms].compactMap { $0 }
+        // An original brought back has its own lock, not the new file's.
+        let lock = lockWords(hasPassword: hasNewFile && row?.shipped?.variant != .original
+                                && model.password(for: job.id) != nil,
+                             isLimitsOnly: model.password(for: job.id) == nil,
+                             remarks: model.lockRemarks(for: job.id))
+        let more = [lacks, notRedone, moved, forms, lock].compactMap { $0 }
         let emphasis: QueueRow<AnyView>.Emphasis = compare != nil ? .question
             : isFailed ? .problemDanger : isNote ? .degraded : .none
         return RowDescriptor(
@@ -1078,6 +1166,15 @@ struct QueueRowsView: View {
             capsuleTitle: compare == nil ? capsuleTitle(row) : nil,
             versionsOffReason: model.isRunning ? "You can change the version when this run has finished."
                 : model.switchesInFlight.contains(job.id) ? "This file is switching version." : nil)
+    }
+
+    /// What a finished row says about the lock of its new file.
+    static func lockWords(hasPassword: Bool, isLimitsOnly: Bool = false,
+                          remarks: [LockedRun.Remark]) -> String? {
+        // An owner password typed replaces the one others may have been given.
+        let same = hasPassword && !remarks.contains(.lockedWithTypedPassword) ? ["Same password."] : []
+        let words = same + remarks.map { $0.text(isLimitsOnly: isLimitsOnly) }
+        return words.isEmpty ? nil : words.joined(separator: " ")
     }
 
     /// What the last change of quality did, or is doing, to a finished file; nil where the row's
@@ -1215,7 +1312,9 @@ struct QueueRowsView: View {
         // A switch that lost its file: the message says where the file is, so it is never cut, and
         // starting again would discard what it points to.
         let isLost = model.switchFailures[job.id] != nil
-        let retry = isLost ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
+        // With text alone asked for, another try could only be refused again.
+        let isFutile = TextOnLockedFileError.isMessage(message) && !model.effectiveVerbs(for: job.id).compress
+        let retry = isLost || isFutile ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
         return RowDescriptor(meta: message, metaLineLimit: isLost ? nil : 3, emphasis: .problemDanger,
                              trailing: .problem(button: retry, link: skip(job, model: model)),
                              canRemove: isRemovable(job, model: model), controls: .none)

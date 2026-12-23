@@ -283,8 +283,16 @@ struct SecondaryButton: View {
 struct PDFThumbnail: View {
     let url: URL?
     var width: CGFloat = 30
+    /// Opens a locked file; without it the file has no preview.
+    var password: FilePassword? = nil
     @State private var preview: NSImage?
-    @State private var loadedURL: URL?
+    @State private var loaded: Request?
+
+    /// What a preview is drawn from: a password typed later draws it afresh.
+    private struct Request: Equatable {
+        let url: URL?
+        let password: FilePassword?
+    }
 
     private var height: CGFloat { (width * 1.3).rounded() }         // roughly A4/Letter proportions
     /// A fifth of the card. Deep enough to hold the label comfortably, shallow enough that the
@@ -315,7 +323,7 @@ struct PDFThumbnail: View {
         // size and is most of why the first attempt looked cheap.
         .shadow(color: .black.opacity(0.28), radius: 0.8, x: 0, y: 0.5)
         .shadow(color: .black.opacity(0.14), radius: 3, x: 0, y: 1.5)
-        .task(id: url) { await loadPreview() }
+        .task(id: Request(url: url, password: password)) { await loadPreview() }
     }
 
     /// The page itself, filling the card above the label band.
@@ -340,16 +348,16 @@ struct PDFThumbnail: View {
 
     private func loadPreview() async {
         // The task runs again when a lazy row scrolls back: what it already drew stays.
-        if preview != nil, loadedURL == url { return }
+        let request = Request(url: url, password: password)
+        if preview != nil, loaded == request { return }
         preview = nil
         guard let url else { return }
         let pixels = CGSize(width: width * 3, height: height * 3)   // 3x, so it stays crisp on Retina
         let render = Task.detached(priority: .utility) { () -> NSImage? in
             // Checked twice, because `PDFDocument(url:)` reads and parses the whole file: a row
             // scrolled past before its turn comes up must not pay for the parse at all.
-            guard !Task.isCancelled, let page = PDFDocument(url: url)?.page(at: 0) else { return nil }
             guard !Task.isCancelled else { return nil }
-            return page.thumbnail(of: pixels, for: .mediaBox)
+            return Self.image(of: url, password: request.password, pixels: pixels)
         }
         // A detached task does NOT inherit cancellation, so `.task(id:)`'s teardown has to be
         // forwarded by hand — without this the parse and render always run to completion and
@@ -361,7 +369,16 @@ struct PDFThumbnail: View {
         }
         guard !Task.isCancelled else { return }
         preview = rendered
-        if rendered != nil { loadedURL = url }
+        if rendered != nil { loaded = request }
+    }
+
+    /// The first page, or nil when there is none to draw. A locked file that is not opened has a
+    /// first page too, and it is blank.
+    nonisolated static func image(of url: URL, password: FilePassword?, pixels: CGSize) -> NSImage? {
+        guard let document = PDFDocument(url: url),
+              !document.isLocked || document.unlock(withPassword: password?.text ?? ""),
+              let page = document.page(at: 0), !Task.isCancelled else { return nil }
+        return page.thumbnail(of: pixels, for: .mediaBox)
     }
 }
 

@@ -572,6 +572,10 @@ struct QueueRow<Trailing: View>: View {
     /// action (R12) passes `.danger` instead. Nil when the row has no accent text at all.
     var metaAccent: (text: String, colour: Color)? = nil
     var fileURL: URL? = nil
+    /// Opens `fileURL` for its preview when it is locked.
+    var filePassword: FilePassword? = nil
+    /// Set on a row whose file needs a password: the row then asks for it.
+    var password: RowPassword? = nil
     var emphasis: Emphasis = .none
     /// Lines the meta may take before it is cut; a file name gets one, cut in the middle. Nil
     /// never cuts it.
@@ -613,6 +617,12 @@ struct QueueRow<Trailing: View>: View {
     @State private var isMenuOpen = false
     @State private var menuAnchor = PopUpMenu.Anchor()
     @FocusState private var isFocused: Bool
+    /// A password was sent from this row, so the keyboard stays with the row it opens.
+    @State private var takesFocus = false
+
+    private var isTypingPassword: Bool {
+        password.map { $0.focus.wrappedValue == $0.id } ?? false
+    }
 
     var body: some View {
         HStack(spacing: 14) {
@@ -655,6 +665,12 @@ struct QueueRow<Trailing: View>: View {
                 // Fades in with the result, but never out beside the spinner that replaces it.
                 .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
+            if let password {
+                PasswordEntry(fileName: name, id: password.id, isChecking: password.isChecking,
+                              refusal: password.refusal, focus: password.focus,
+                              onSubmit: { takesFocus = true; password.submit($0) },
+                              onEscape: { isFocused = true }, onType: password.typing)
+            }
             if let actions { actions }
             if controls == .settled { openAndMore }
             if isSpread { Spacer(minLength: Theme.Spacing.small) }
@@ -696,17 +712,25 @@ struct QueueRow<Trailing: View>: View {
         // A row changing state mid-run (queued → active → finished) re-tints its background and
         // re-lays its trailing column; the standard spring keeps that from flickering.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: emphasis)
+        .onChange(of: password != nil) { _, asks in
+            if !asks, takesFocus { isFocused = true }
+            takesFocus = false
+        }
+        .onChange(of: password?.refusal) { _, refusal in
+            if refusal != nil { takesFocus = false }
+        }
+        // The row's keys are the field's while it is typed in.
         .onKeyPress(.return) {
-            guard let onOpen else { return .ignored }
+            guard !isTypingPassword, let onOpen else { return .ignored }
             onOpen()
             return .handled
         }
         .onKeyPress(.space) {
-            guard !menu.isEmpty else { return .ignored }
+            guard !isTypingPassword, !menu.isEmpty else { return .ignored }
             openMenu()
             return .handled
         }
-        .onDeleteCommand(perform: onRemove)
+        .onDeleteCommand(perform: isTypingPassword ? nil : onRemove)
         .contextMenu {
             ForEach(Array(menu.enumerated()), id: \.offset) { _, item in
                 switch item {
@@ -746,7 +770,7 @@ struct QueueRow<Trailing: View>: View {
     /// name and its icon, and the hand cursor sits on that same region rather than the full width.
     private var leading: some View {
         HStack(spacing: 13) {
-            PDFThumbnail(url: fileURL).accessibilityHidden(true)
+            PDFThumbnail(url: fileURL, password: filePassword).accessibilityHidden(true)
                 .modifier(RowOpenModifier(onOpen: onOpen, help: "Open this PDF"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).themeFont(.rowName).foregroundStyle(Theme.Colors.text)
@@ -897,6 +921,80 @@ struct QueueRow<Trailing: View>: View {
         var label = "\(name), \(meta)"
         if let metaAccent { label += ", \(metaAccent.text)" }
         return label
+    }
+}
+
+/// What a row needs to ask for its file's password.
+struct RowPassword {
+    let id: ToolJob.ID
+    let isChecking: Bool
+    /// Why the last try was not taken, in words for the row.
+    let refusal: String?
+    let focus: FocusState<ToolJob.ID?>.Binding
+    let typing: () -> Void
+    let submit: (String) -> Void
+}
+
+/// The secure field of a row whose file needs a password, its button and why the last try was not
+/// taken. The text stays in the field only until it is sent.
+struct PasswordEntry: View {
+    let fileName: String
+    let id: ToolJob.ID
+    let isChecking: Bool
+    let refusal: String?
+    let focus: FocusState<ToolJob.ID?>.Binding
+    let onSubmit: (String) -> Void
+    let onEscape: () -> Void
+    var onType: () -> Void = {}
+    @State private var typed = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: Theme.Spacing.small) {
+                SecureField("Password", text: $typed)
+                    .textFieldStyle(.plain)
+                    .font(Theme.Typography.body13.font)
+                    .focused(focus, equals: id)
+                    .onSubmit(send)
+                    .onExitCommand {
+                        typed = ""
+                        focus.wrappedValue = nil
+                        onEscape()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.Colors.fill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(focus.wrappedValue == id ? Theme.Colors.accent : .clear, lineWidth: 2))
+                    .accessibilityLabel("Password for \(fileName)")
+                    .accessibilityHint(refusal ?? "")
+                SecondaryButton(title: "Unlock", action: send)
+            }
+            .disabled(isChecking)
+            .opacity(isChecking ? 0.5 : 1)
+            if let refusal {
+                Text(refusal).themeFont(.meta).foregroundStyle(Theme.Colors.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: 250, alignment: .leading)
+        // A field that was off while the password was tried has lost the keyboard.
+        .onChange(of: isChecking) { _, isChecking in
+            guard !isChecking, refusal != nil else { return }
+            DispatchQueue.main.async { if focus.wrappedValue == nil { focus.wrappedValue = id } }
+        }
+        .onChange(of: typed) { _, typed in
+            if !typed.isEmpty { onType() }
+        }
+        .onDisappear { typed = "" }
+    }
+
+    private func send() {
+        guard !isChecking, !typed.isEmpty else { return }
+        let password = typed
+        typed = ""
+        onSubmit(password)
     }
 }
 

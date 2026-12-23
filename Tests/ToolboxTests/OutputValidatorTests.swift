@@ -68,6 +68,27 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: input, output: input))
     }
 
+    func testALockedResultIsJudgedLikeAnyOther() throws {
+        let password = LockedFixtures.password
+        let input = try LockedFixtures.attaching("kept", to: LockedFixtures.pdf(hasImage: true))
+        XCTAssertTrue(try validator.validate(input: input, output: input, password: password))
+        // It opens freely, but its limits are a lock as well.
+        let limited = try LockedFixtures.pdf(user: "", flags: -3904)
+        XCTAssertTrue(try validator.validate(input: limited, output: limited))
+
+        let wrong = [
+            "a page missing": try LockedFixtures.attaching("kept", to: LockedFixtures.pdf(pages: 1, hasImage: true)),
+            "a page gone blank": try LockedFixtures.adding([(6, "<< /Length 0 >>\nstream\n\nendstream")], to: input),
+            "no attached file": try LockedFixtures.pdf(hasImage: true),
+            "an attached file changed": try LockedFixtures.attaching("lost", to: LockedFixtures.pdf(hasImage: true)),
+            "another password": try LockedFixtures.attaching("kept", to: LockedFixtures.pdf(user: "madeup-pass-2", hasImage: true)),
+        ]
+        for (what, output) in wrong {
+            XCTAssertFalse(try validator.validate(input: input, output: output, password: password), what)
+        }
+        XCTAssertFalse(try validator.validate(input: input, output: input), "judged without being opened")
+    }
+
     /// Looking up each page of a long flat tree by its number takes many seconds.
     func testNotesInAManyPagedFileAreFoundQuickly() throws {
         let count = 20_000

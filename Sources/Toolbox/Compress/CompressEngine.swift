@@ -161,14 +161,7 @@ struct CompressEngine {
         case .encrypted: throw CompressError.encrypted
         case .corrupt: throw CompressError.corrupt
         }
-        // Ghostscript turns a portfolio into one of its attached files, without the cover.
-        let source = PDFDocument(url: input)
-        if let source, source.isPortfolio, source.attachedFileCount > 0 {
-            throw AttachedFilesError()
-        }
-        if source?.holdsUncountedPages == true {
-            throw DamagedPagesError()
-        }
+        if let source = PDFDocument(url: input) { try Self.refuseWhatWouldBeLost(of: source) }
 
         let inputSize = Self.fileSize(input)
 
@@ -207,12 +200,12 @@ struct CompressEngine {
         //    grant) copies the input in and, on success, the result back out. Always removed.
         let work = fm.temporaryDirectory
             .appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
-        defer { try? fm.removeItem(at: work) }
+        defer { WorkFiles.shared.removeFolder(work) }
 
         let workIn = work.appendingPathComponent("in.pdf")
         let workOut = work.appendingPathComponent("out.pdf")
         try Self.namingAFullStartupDisk {
-            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try WorkFiles.shared.makeFolder(work)
             // The rebuilds read the staged copy page by page, and it can be parked as the "original".
             if PDFDocument.isLinearised(input), PDFDocument(url: input)?.hasMisplacedPages() == true {
                 try PDFDocument.dataWithoutHints(input).write(to: workIn)
@@ -223,18 +216,18 @@ struct CompressEngine {
             }
         }
 
+        // Nothing made here has a lock. Asked of the copy, as the input can be replaced meanwhile.
+        guard !LockedPDF.isProtected(workIn) else { throw CompressError.encrypted }
+
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
         //    document this is the baseline Rung 2 is raced against (step 4b) rather than the sole
         //    result — Ghostscript's mono settings only apply to images that are ALREADY 1-bit, so
         //    a greyscale scan that merely looks black-and-white can come out LARGER here, and
         //    binarising + CCITT G4 usually wins; but on a noisy or already-OCR'd scan gs's mono
         //    downsampling can beat CCITT, and racing the two is what keeps the smaller of them.
-        let arguments = preset.gsArguments()
-            + ["-sOutputFile=\(workOut.path)", "-c", preset.gsDistillerParams(), "-f", workIn.path]
-        let result: ProcessResult
-        do {
-            result = try await runner.allowing(pages: pageCount).run(
-                arguments: arguments,
+        let result = try await Self.inPlainWords {
+            try await runner.allowing(pages: pageCount).run(
+                arguments: Self.arguments(preset, output: workOut, input: workIn.path),
                 readPaths: [workIn],
                 writePaths: [work],
                 onProgress: { page in
@@ -242,10 +235,6 @@ struct CompressEngine {
                         reportProgress(min(1.0, Double(page) / Double(pageCount)) * gsProgressCeiling)
                     }
                 })
-        } catch GhostscriptError.timedOut(let seconds) {
-            throw Self.timedOut(after: seconds)
-        } catch GhostscriptError.launchFailed(let reason) {
-            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
         }
         // A cancel that landed while gs was running (or just as it finished) must produce nothing:
         // the work dir's `defer` discards the staged output and the job returns to `.queued`.
@@ -425,23 +414,108 @@ struct CompressEngine {
                           shippedVariant: .plain, runnerUp: parkedHybrid)
     }
 
-    /// Copies a version to switch to into its slot. False, leaving nothing there, when the copy is
-    /// not as long as its source.
-    private func park(_ version: URL, at slot: URL) -> Bool {
-        try? copyVersion(version, slot)
+    /// Throws for a document that Ghostscript would lose a part of and still report success.
+    private static func refuseWhatWouldBeLost(of source: PDFDocument) throws {
+        // Ghostscript turns a portfolio into one of its attached files, without the cover.
+        if source.isPortfolio, source.attachedFileCount > 0 { throw AttachedFilesError() }
+        if source.holdsUncountedPages { throw DamagedPagesError() }
+    }
+
+    /// Compresses a protected file into a new one in `folder`, locked the way the source is, and
+    /// returns it once the lock and the page count are proven. Its size and its content are not
+    /// compared with the source's. When this throws, it leaves no file.
+    ///
+    /// One Ghostscript pass opens, compresses and locks. While it runs, Ghostscript keeps unlocked page
+    /// data in its own private scratch folder, which goes when it ends. The rebuilds of scans, which
+    /// write plain files, are not tried.
+    ///
+    /// - Parameters:
+    ///   - source: opened from a private copy, as gs cannot be given a path in the user's folders. The
+    ///     copy must be named `LockedPDF.copyName`: gs reads some characters of a path as its own.
+    ///   - folder: private to the app.
+    func compress(_ source: LockedPDF,
+                  preset: CompressPreset,
+                  in folder: URL,
+                  progress: @escaping (Double) -> Void) async throws -> URL {
+        guard source.url.lastPathComponent == LockedPDF.copyName else {
+            throw CompressError.ghostscriptFailed("the copy is not named \(LockedPDF.copyName)",
+                                                  summary: CompressError.validationFailed.errorDescription)
+        }
+        try await offloadBlocking { try Self.refuseWhatWouldBeLost(of: source.document) }
+        let script = try source.script()
+        let folder = folder.canonical
+        let output = folder.appendingPathComponent("\(UUID().uuidString).pdf")
+        let pageCount = source.document.pageCount
+        do {
+            let result = try await Self.inPlainWords {
+                try await runner.allowing(pages: pageCount).run(
+                    arguments: Self.arguments(preset, output: output, input: "-"),
+                    script: script,
+                    // gs opens its output again to set the lock, which takes reading it.
+                    readPaths: [source.url, output],
+                    writePaths: [folder],
+                    onProgress: { progress(min(1.0, Double($0) / Double(max(pageCount, 1)))) })
+            }
+            try Task.checkCancellation()
+            func namingAFullDisk(_ failure: CompressError) -> any Error {
+                self.namingAFullDisk(failure, in: folder, inputSize: Self.fileSize(source.url), stderr: result.stderr)
+            }
+            guard result.exitCode == 0 else {
+                throw namingAFullDisk(.ghostscriptFailed("exit \(result.exitCode)",
+                                                         summary: CompressError.validationFailed.errorDescription))
+            }
+            do {
+                try await offloadBlocking { try source.check(output) }
+            } catch {
+                // A full disk cuts the output short, which also loses its lock.
+                let failure = namingAFullDisk(.validationFailed)
+                throw failure is SaveFailure ? failure : error
+            }
+            try Task.checkCancellation()
+            return output
+        } catch {
+            try? FileManager.default.removeItem(at: output)
+            throw error
+        }
+    }
+
+    private static func arguments(_ preset: CompressPreset, output: URL, input: String) -> [String] {
+        preset.gsArguments() + ["-sOutputFile=\(output.path)", "-c", preset.gsDistillerParams(), "-f", input]
+    }
+
+    private static func inPlainWords(_ run: () async throws -> ProcessResult) async throws -> ProcessResult {
+        do {
+            return try await run()
+        } catch GhostscriptError.timedOut(let seconds) {
+            throw timedOut(after: seconds)
+        } catch GhostscriptError.launchFailed(let reason) {
+            throw CompressError.ghostscriptFailed(reason, summary: CompressError.validationFailed.errorDescription)
+        }
+    }
+
+    /// Copies a version to switch to into its slot. False when the copy is not as long as its source,
+    /// or when the slot is taken: a file already there is never touched.
+    func park(_ version: URL, at slot: URL) -> Bool {
+        let fm = FileManager.default
+        let part = slot.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).part")
+        defer { try? fm.removeItem(at: part) }
+        RunnerUpStore.makeFolder(slot.deletingLastPathComponent())
+        try? copyVersion(version, part)
         // A locked original's lock comes with the copy, and a slot must stay removable.
-        FileManager.default.unlockCopy(at: slot)
-        if Self.fileSize(slot) == Self.fileSize(version) { return true }
-        try? FileManager.default.removeItem(at: slot)
-        return false
+        fm.unlockCopy(at: part)
+        guard Self.fileSize(part) == Self.fileSize(version) else { return false }
+        return (try? fm.moveItemExclusively(at: part, to: slot)) != nil
     }
 
     /// Copy the result onto the DESTINATION volume, then rename into place (same volume, so the
     /// rename cannot fail across devices). The rename refuses a taken name rather than replacing it.
-    private static func deliver(_ staged: URL, to output: URL) throws {
+    static func deliver(_ staged: URL, to output: URL) throws {
         let fm = FileManager.default
-        let destTemp = output.deletingLastPathComponent().canonical
-            .appendingPathComponent(".toolbox-\(UUID().uuidString).pdf")
+        let destTemp = WorkFiles.hiddenFile(
+            .delivery, beside: output.deletingLastPathComponent().canonical
+                .appendingPathComponent(output.lastPathComponent))
+        try WorkFiles.shared.claim(destTemp)
+        defer { WorkFiles.shared.release(destTemp) }
         var placed = false
         defer { if !placed { try? fm.removeItem(at: destTemp) } }
         // Checked on both sides of the copy, the slow part: a cancel during it must ship nothing.
@@ -474,7 +548,7 @@ struct CompressEngine {
     /// can take several times the input. With almost nothing free it can fail without a word.
     static func isDiskFull(free: Int, inputSize: Int, stderr: String) -> Bool {
         free < 50_000_000
-            || (free < inputSize * 4 && stderr.contains("on closing pdfwrite device"))
+            || (free < inputSize * 4 && stderr.contains(GhostscriptRunner.cutShortMessage))
     }
 
     private func namingAFullDisk(_ failure: CompressError, in work: URL, inputSize: Int,
@@ -546,10 +620,10 @@ struct CompressEngine {
     }
 
     /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
-    /// as a whole: every page, the bookmarks and the attached files.
+    /// as a whole: every page, the bookmarks, the attached files and the lock.
     private static func carriesOver(_ document: PDFDocument, maxPages: Int) -> Bool {
         hasEveryPage(document, maxPages: maxPages)
-            && document.outlineRoot == nil && document.attachedFileCount == 0
+            && document.outlineRoot == nil && document.attachedFileCount == 0 && !document.isEncrypted
     }
 
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil

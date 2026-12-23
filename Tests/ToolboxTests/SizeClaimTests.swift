@@ -242,6 +242,22 @@ final class SizeClaimOnScreenTests: XCTestCase {
         XCTAssertEqual(total.leftOut, "plus 1 not known")
     }
 
+    /// It is not run, so the first run's total neither adds it in nor names it as not known.
+    func testAFileWaitingForItsPasswordIsNoPartOfTheFirstRunsTotal() async throws {
+        let env = try env(.compressed(before: 1_000, after: 300)), model = env.model
+        try await env.addRow()
+        try await env.waitForEveryEstimate(asking: false)
+        let alone = model.settled.place
+        XCTAssertTrue(alone.contains("\u{2192}"), "precondition: \(alone)")
+
+        let locked = try await env.addRow(Fixtures.encryptedPDF())
+        try await waitUntil(timeout: 5) {
+            model.inspections[locked]?.problem == .locked && !model.isPricing(locked)
+        }
+
+        XCTAssertEqual(model.settled.place, alone)
+    }
+
     func testAFileStillBeingEstimatedIsNotCalledNotKnown() async throws {
         let (env, samples) = try await pricedFile(), model = env.model
         let gate = Gate()

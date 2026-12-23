@@ -29,12 +29,12 @@ struct OutputValidator {
         self.service = service
     }
 
-    func validate(input: URL, output: URL, samplePages: Int = 3) throws -> Bool {
-        // An input that cannot be read in order is still a fair, if weaker, reference.
-        // Only a wrong hint table can be put right, and checking every page of a long file is slow.
-        let orderedInput = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
-        guard let inputDoc = orderedInput ?? PDFDocument(url: input),
-              let outputDoc = PDFDocument(url: output) else {
+    /// - Parameter password: opens both files. Without one, neither may need one. Whether the lock is
+    ///   the right one is for `LockedPDF.check` to say.
+    func validate(input: URL, output: URL, password: String? = nil, samplePages: Int = 3) throws -> Bool {
+        guard let inputDoc = Self.reference(input, password: password),
+              let outputDoc = PDFDocument(url: output), outputDoc.isLocked == (password != nil),
+              password.map(outputDoc.unlock(withPassword:)) ?? true else {
             return false
         }
         guard outputDoc.pageCount > 0, outputDoc.pageCount == inputDoc.pageCount,
@@ -46,6 +46,14 @@ struct OutputValidator {
             return false
         }
         return try keepsInk(of: inputDoc, in: outputDoc, samplePages: samplePages)
+    }
+
+    private static func reference(_ input: URL, password: String?) -> PDFDocument? {
+        if let password { return try? LockedPDF(opening: input, password: password).document }
+        // An input that cannot be read in order is still a fair, if weaker, reference.
+        // Only a wrong hint table can be put right, and checking every page of a long file is slow.
+        let ordered = PDFDocument.isLinearised(input) ? PDFDocument.inPageOrder(input) : nil
+        return ordered ?? PDFDocument(url: input)
     }
 
     /// Whether N sample pages of `outputDoc` render with about the ink they have in `inputDoc`, which

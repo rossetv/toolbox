@@ -5,8 +5,11 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import AppKit
 import CoreGraphics
+import PDFKit
 import SwiftUI
+import Vision
 import XCTest
 @testable import Toolbox
 
@@ -1301,7 +1304,469 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertFalse(QueueListItem.returnsToTop(from: .ready, to: .ready), "one of the new files was removed")
     }
 
+    // MARK: rows of files that need a password
+
+    private let password = LockedFixtures.password
+
+    func testALockedRowAsksForItsPassword() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertEqual(descriptor.meta, "Needs a password to open")
+        XCTAssertEqual(descriptor.password, QueueRowsView.RowDescriptor.PasswordPrompt())
+        XCTAssertNotNil(descriptor.actions.link, "Skip stays")
+    }
+
+    func testALockedRowSaysItIsOpeningWhileThePasswordIsTried() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        let answer = Task { await model.unlock(job.id, with: password) }
+        for _ in 0..<1000 where model.passwordChecks[job.id] == nil { await Task.yield() }
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertEqual(descriptor.meta, "Opening…")
+        XCTAssertEqual(descriptor.password?.isChecking, true)
+        _ = await answer.value
+    }
+
+    func testARefusedPasswordIsSaidByTheField() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(job.id, with: "madeup-pass-2")
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        let refusal: String = try XCTUnwrap(model.passwordRefusals[job.id])
+        XCTAssertEqual(descriptor.password?.refusal, refusal)
+    }
+
+    func testNoPasswordIsAskedForDuringARun() async throws {
+        let engine = StubCompressEngine(outcome: .compressed(before: 9000, after: 1200), shippedBytes: 1200,
+                                        runnerUpBytes: 0)
+        let gate = Gate()
+        engine.gate = gate
+        let model = try lockedModel(engine: engine)
+        let locked = try await add(LockedFixtures.pdf(), to: model)
+        try await add(Fixtures.bornDigitalPDF(pages: 1), to: model)
+        model.compress()
+        XCTAssertTrue(model.isRunning, "precondition")
+
+        let descriptor = QueueRowsView.describe(job: locked, model: model, state: .working)
+
+        XCTAssertNil(descriptor.password)
+        XCTAssertEqual(descriptor.meta, "Needs a password to open. You can type it when this run finishes.")
+        await gate.open()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+    }
+
+    func testAnUnlockedRowSaysWhatLockTheNewFileHas() async throws {
+        let cases: [(LockedPDF.Lock.Cipher, String)] = [
+            (.rc4(bits: 128), "The new file will have the same password."),
+            (.aes(bits: 128), "The new file will have the same password, with a weaker lock than the original."),
+        ]
+        for (cipher, promise) in cases {
+            let model = try lockedModel()
+            let job = try await add(LockedFixtures.pdf(cipher), to: model)
+            _ = await model.unlock(job.id, with: password)
+
+            let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+            XCTAssertNil(descriptor.password)
+            XCTAssertTrue(descriptor.meta.hasPrefix("2 pages"), descriptor.meta)
+            XCTAssertTrue(descriptor.meta.hasSuffix(promise), descriptor.meta)
+            XCTAssertNil(descriptor.actions.link, "an ordinary row has no Skip")
+        }
+    }
+
+    /// The new file opens with what was typed, which is not what others were given.
+    func testAnOwnersPasswordIsNotCalledTheSamePassword() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(job.id, with: LockedFixtures.ownerPassword)
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertFalse(descriptor.meta.contains("same password"), descriptor.meta)
+        XCTAssertTrue(descriptor.meta.contains("only with the password you typed"), descriptor.meta)
+    }
+
+    func testTextAloneOnAFileWithLimitsSaysSoAndOffersNoSecondTryThatWouldFail() async throws {
+        let model = try lockedModel()
+        model.compressOn = false
+        model.ocrOn = true
+        _ = try await add(LockedFixtures.pdf(user: ""), to: model)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+
+        let descriptor = QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished)
+
+        XCTAssertTrue(descriptor.meta.contains("a file with limits on its use"), descriptor.meta)
+        XCTAssertFalse(descriptor.meta.contains("locked"), descriptor.meta)
+        XCTAssertNil(descriptor.actions.button)
+
+        // With compressing asked for, another try has something to do.
+        model.compressOn = true
+        XCTAssertNotNil(QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished).actions.button)
+    }
+
+    func testAnUnlockedRowPromisesNoNewFileWhenOnlyTextIsAskedFor() async throws {
+        let model = try lockedModel()
+        model.compressOn = false
+        model.ocrOn = true
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(job.id, with: password)
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertFalse(descriptor.meta.contains("new file"), descriptor.meta)
+    }
+
+    func testAFinishedRowSaysWhatLockItsNewFileHas() async throws {
+        let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner()))
+        model.ocrOn = true
+        // Larger than what comes back, with the same pages to look at.
+        let source = try LockedFixtures.adding([(61, "(\(String(repeating: "-", count: 9000)))")],
+                                               to: LockedFixtures.pdf(.aes(bits: 128)))
+        let job = try await add(source, to: model)
+        _ = await model.unlock(job.id, with: password)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+
+        let done = try XCTUnwrap(model.jobs.first)
+        let descriptor = QueueRowsView.describe(job: done, model: model, state: .finished)
+
+        XCTAssertTrue(descriptor.meta.hasSuffix("\nSame password. Weaker lock than the original. "
+            + "No text could be added to a locked file."), descriptor.meta)
+    }
+
+    func testARowWithNoNewFileStillSaysNoTextWasAdded() async throws {
+        let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner()))
+        model.ocrOn = true
+        // No larger than what comes back.
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(job.id, with: password)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+
+        let done = try XCTUnwrap(model.jobs.first)
+        let descriptor = QueueRowsView.describe(job: done, model: model, state: .finished)
+
+        XCTAssertNil(model.deliveredURL(for: done), "precondition")
+        XCTAssertTrue(descriptor.meta.hasSuffix("\nNo text could be added to a locked file."), descriptor.meta)
+    }
+
+    func testAFileWithOnlyLimitsSaysTheNewOneKeepsThem() async throws {
+        let model = try lockedModel()
+        let file = try LockedFixtures.pdf(user: "", flags: -3900)
+        let job = try await add(file, to: model)
+
+        XCTAssertFalse(RowInspection.of(try Fixtures.bornDigitalPDF(pages: 1), password: nil).keepsLimits)
+        XCTAssertFalse(RowInspection.of(try LockedFixtures.pdf(), password: nil).keepsLimits,
+                       "that one needs a password")
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+        XCTAssertNil(descriptor.password)
+        XCTAssertTrue(descriptor.meta.hasSuffix("The new file keeps the same limits on its use."),
+                      descriptor.meta)
+    }
+
+    func testARowSaysBeforeStartThatNoTextCanBeAdded() async throws {
+        let cases: [(file: URL, compress: Bool, typed: String?, words: String)] = [
+            (try LockedFixtures.pdf(), false, nil, "Toolbox can't add text to a locked file."),
+            (try LockedFixtures.pdf(), true, nil, "It will be compressed with no text added."),
+            (try LockedFixtures.pdf(), false, password, "Toolbox can't add text to a locked file."),
+            (try LockedFixtures.pdf(), true, password, "It will be compressed with no text added."),
+            (try LockedFixtures.pdf(user: ""), false, nil, "Toolbox can't add text to a file with limits on its use."),
+            (try LockedFixtures.pdf(user: ""), true, nil, "It will be compressed with no text added."),
+        ]
+        for (file, compress, typed, words) in cases {
+            let model = try lockedModel()
+            model.compressOn = compress
+            model.ocrOn = true
+            let job = try await add(file, to: model)
+            if let typed { _ = await model.unlock(job.id, with: typed) }
+
+            let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+            XCTAssertTrue(descriptor.meta.contains(words), descriptor.meta)
+            // With only text asked for, no new file is promised.
+            XCTAssertEqual(descriptor.meta.contains("new file"), compress && (typed != nil || descriptor.password == nil),
+                           descriptor.meta)
+        }
+    }
+
+    func testAProtectedFilesSettingsOfferNothingThatIsNotApplied() async throws {
+        let model = try lockedModel()
+        model.ocrOn = true
+        let plain = try await add(Fixtures.bornDigitalPDF(pages: 1), to: model)
+        let locked = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(locked.id, with: password)
+        let limited = try await add(LockedFixtures.pdf(user: ""), to: model)
+
+        let offered = try await switches(in: model, for: plain.id)
+        let ofLocked = try await switches(in: model, for: locked.id)
+        let ofLimited = try await switches(in: model, for: limited.id)
+
+        XCTAssertGreaterThan(offered, 0, "precondition")
+        XCTAssertEqual(ofLocked, 0)
+        XCTAssertEqual(ofLimited, 0)
+    }
+
+    func testATextOnlyFilesSettingsOfferNoQualitySharpTextOrEstimate() async throws {
+        let model = try lockedModel()
+        model.ocrOn = true
+        let scan = try await add(Fixtures.imagePDF(), to: model)
+        // Sharp text is offered only once the estimator has named the file a scan, after `add` returns.
+        try await waitUntil(timeout: 30) { model.inspections[scan.id]?.contentType == .scanColour }
+        let before = try await popover(in: model, for: scan.id)
+        XCTAssertEqual(before.switches, 2, "precondition: sharp text and OCR")
+
+        model.compressOn = false
+        let textOnly = try await popover(in: model, for: scan.id)
+
+        XCTAssertEqual(textOnly.switches, 1)
+        for word in ["Smallest", "Sharp text", "Estimate"] {
+            XCTAssertTrue(before.words.contains(word), "precondition: \(before.words)")
+            XCTAssertFalse(textOnly.words.contains(word), textOnly.words)
+        }
+    }
+
+    /// The row still says it has its own settings, so there has to be a way to drop them.
+    func testATextOnlyFileWithItsOwnQualityCanStillBeReset() async throws {
+        let model = try lockedModel()
+        model.ocrOn = true
+        let plain = try await add(Fixtures.bornDigitalPDF(pages: 1), to: model)
+        model.setOverride(RowOverride(preset: .smallestSize), for: plain.id)
+        model.compressOn = false
+
+        let words = try await popover(in: model, for: plain.id).words
+
+        XCTAssertTrue(words.contains("Reset override"), words)
+        XCTAssertFalse(words.contains("Estimate"), words)
+    }
+
+    private func switches(in model: QueueViewModel, for id: ToolJob.ID) async throws -> Int {
+        try await popover(in: model, for: id).switches
+    }
+
+    private func popover(in model: QueueViewModel,
+                         for id: ToolJob.ID) async throws -> (switches: Int, words: String) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 480), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: PerFileSettingsPopover(model: model, jobID: id)
+            .background(Color.white))
+        host.frame = window.contentLayoutRect
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        func count(_ view: NSView) -> Int {
+            (view is NSSwitch ? 1 : 0) + view.subviews.reduce(0) { $0 + count($1) }
+        }
+        // SwiftUI's own text and buttons have no view to look for, so what is drawn is read.
+        // Two pixels a point whatever the screen: at one, Vision drops letters.
+        let shot = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width) * 2, pixelsHigh: Int(host.bounds.height) * 2,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        shot.size = host.bounds.size
+        host.cacheDisplay(in: host.bounds, to: shot)
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(shot.cgImage)).perform([request])
+        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        return (count(host), lines.joined(separator: "\n"))
+    }
+
+    func testTheHeaderCountsTheSizeOfEveryFile() async throws {
+        let model = try lockedModel()
+        let locked = try await add(LockedFixtures.pdf(hasImage: true), to: model)
+        let plain = try await add(Fixtures.bornDigitalPDF(pages: 1), to: model)
+
+        let bytes = try [locked, plain].reduce(0) { try $0 + XCTUnwrap(QueueByteFormat.size(of: $1)) }
+
+        XCTAssertEqual(model.settled.details.first?.text, QueueByteFormat.string(bytes))
+    }
+
+    func testALockedFileWaitingForItsPasswordReadsAsAQueueNotAsAFailure() async throws {
+        let model = try lockedModel()
+        let locked = try await add(LockedFixtures.pdf(), to: model)
+        let size = try QueueByteFormat.string(XCTUnwrap(QueueByteFormat.size(of: locked)))
+
+        XCTAssertEqual(model.settled.headline, "1 file")
+        XCTAssertEqual(model.settled.details.map(\.text), [size, "needs a password"])
+        XCTAssertEqual(model.settled.mark, .same)
+        let words = QueueFooterView.words(model: model)
+        XCTAssertEqual(words.title, "1 file needs a password")
+        XCTAssertEqual(words.detail, "Type its password to start.")
+        XCTAssertEqual(model.settled.nextStep, .start(title: "Start"))
+        XCTAssertFalse(model.canStart)
+
+        try await add(LockedFixtures.pdf(), to: model)
+
+        XCTAssertEqual(model.settled.headline, "2 files")
+        XCTAssertEqual(model.settled.details.last?.text, "2 need a password")
+        XCTAssertEqual(QueueFooterView.words(model: model).title, "2 files need a password")
+    }
+
+    func testAFinishedFileWithLimitsIsNotCalledLocked() async throws {
+        let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner(user: "", flags: -3900)))
+        model.ocrOn = true
+        let source = try LockedFixtures.adding([(61, "(\(String(repeating: "-", count: 9000)))")],
+                                               to: LockedFixtures.pdf(user: "", flags: -3900))
+        _ = try await add(source, to: model)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+
+        let done = try XCTUnwrap(model.jobs.first)
+        let descriptor = QueueRowsView.describe(job: done, model: model, state: .finished)
+
+        XCTAssertTrue(descriptor.meta.hasSuffix("No text could be added to a file with limits on its use."),
+                      descriptor.meta)
+    }
+
+    func testTheWordsForTheLockFollowWhatWasDone() {
+        func words(hasPassword: Bool, _ remarks: [LockedRun.Remark]) -> String? {
+            QueueRowsView.lockWords(hasPassword: hasPassword, remarks: remarks)
+        }
+        XCTAssertEqual(words(hasPassword: true, []), "Same password.")
+        XCTAssertEqual(words(hasPassword: true, [.weakerLock]), "Same password. Weaker lock than the original.")
+        XCTAssertEqual(words(hasPassword: true, [.lockedWithTypedPassword]), "Locked with the password you typed.",
+                       "an owner password typed is not the same one others have")
+        XCTAssertEqual(words(hasPassword: false, [.noTextAdded]), "No text could be added to a locked file.")
+        XCTAssertNil(words(hasPassword: false, []))
+    }
+
+    func testVoiceOverIsToldHowATriedPasswordWent() {
+        func said(_ opened: Int, _ refusal: String?) -> String? {
+            QueueRowsView.unlockAnnouncement(name: "Lease.pdf", opened: opened, refusal: refusal)
+        }
+        XCTAssertEqual(said(1, nil), "Lease.pdf unlocked")
+        XCTAssertEqual(said(3, nil), "3 files unlocked")
+        XCTAssertEqual(said(0, "Try again."), "Try again.")
+        XCTAssertNil(said(0, nil))
+    }
+
+    func testReturnSendsTheTypedPasswordAndEmptiesTheField() async throws {
+        let field = try await PasswordFieldHost()
+
+        field.type("madeup-pass-1")
+        field.press("\r", keyCode: 36)
+
+        XCTAssertEqual(field.sent, ["madeup-pass-1"])
+        try await waitUntil(timeout: 2) { field.text.isEmpty }
+    }
+
+    func testTypingInTheFieldIsHeard() async throws {
+        let field = try await PasswordFieldHost()
+
+        field.type("m")
+
+        try await waitUntil(timeout: 2) { field.typings == 1 }
+    }
+
+    func testEscapeEmptiesTheFieldAndSendsNothing() async throws {
+        let field = try await PasswordFieldHost()
+
+        field.type("madeup-pass-1")
+        field.press("\u{1B}", keyCode: 53)
+
+        XCTAssertEqual(field.text, "")
+        XCTAssertEqual(field.escapes, 1)
+        XCTAssertEqual(field.sent, [])
+    }
+
+    func testBothSidesOfAComparisonOfALockedFileDrawItsPage() async throws {
+        let (model, job) = try await finishedLockedRow(hasImage: false)
+
+        let view = CompareView(model: model, jobID: job.id, onClose: {})
+        let shot = try await snapshot(view, width: 900, height: 640, appearance: .darkAqua)
+
+        // Either side of the line, where only a page is as light as this.
+        for x in [390.0, 510.0] {
+            XCTAssertTrue(shot.hasSolid(x ... x + 6, 150 ... 450) { $0 > 0.97 }, "no page at \(x)")
+        }
+    }
+
+    func testTheChangeQualityListShowsALockedFilesPage() async throws {
+        let (model, _) = try await finishedLockedRow(hasImage: true)
+
+        let view = ChangeQualityView(model: model, onClose: {})
+        let shot = try await snapshot(view, width: 900, height: 640, appearance: .aqua)
+
+        // The grey picture on the page, where the thumbnail of the only file is.
+        XCTAssertTrue(shot.hasSolid(36 ... 62, 0 ... 640) { $0 > 0.35 && $0 < 0.6 })
+    }
+
+    /// A compressed locked file, with its locked original kept beside it.
+    private func finishedLockedRow(hasImage: Bool) async throws -> (QueueViewModel, ToolJob) {
+        let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner(hasImage: hasImage)))
+        let source = try LockedFixtures.adding([(61, "(\(String(repeating: "-", count: 900_000)))")],
+                                               to: LockedFixtures.pdf(.aes(bits: 128), hasImage: hasImage))
+        let job = try await add(source, to: model)
+        _ = await model.unlock(job.id, with: password)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+        let done = try XCTUnwrap(model.jobs.first)
+        XCTAssertNotNil(model.versions(for: done)?.runnerUp, "precondition")
+        return (model, done)
+    }
+
+    /// What a view draws once it has had time to read its files, in a window nobody sees.
+    private func snapshot(_ view: some View, width: CGFloat, height: CGFloat,
+                          appearance: NSAppearance.Name) async throws -> NSBitmapImageRep {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: appearance)
+        let host = NSHostingView(rootView: view.frame(width: width, height: height))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let shot = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: shot)
+        return shot
+    }
+
+    func testALockedFileHasAPreviewOnlyWithItsPassword() throws {
+        let file = try LockedFixtures.pdf()
+        let size = CGSize(width: 90, height: 120)
+
+        XCTAssertNil(PDFThumbnail.image(of: file, password: nil, pixels: size))
+        XCTAssertNil(PDFThumbnail.image(of: file, password: FilePassword(text: "madeup-pass-2"), pixels: size))
+        XCTAssertNotNil(PDFThumbnail.image(of: file, password: FilePassword(text: password), pixels: size))
+    }
+
     // MARK: helpers
+
+    private func lockedModel(engine: any Compressing = StubCompressEngine(
+        outcome: .compressed(before: 9000, after: 1200), shippedBytes: 1200, runnerUpBytes: 0)) throws -> QueueViewModel {
+        let folder = try Fixtures.uniqueURL("locked-rows")
+        let output = folder.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let estimator = CompressEstimator(engine: CompressEngine(runner: SmallLockedRunner()),
+                                          samples: Slots(count: 1), inspections: Slots(count: 1))
+        let model = QueueViewModel(engine: engine, estimator: estimator,
+                                   store: RunnerUpStore(rootOverride: folder.appendingPathComponent("cache")),
+                                   history: makeHermeticHistory(),
+                                   defaults: try XCTUnwrap(UserDefaults(suiteName: "rows-\(UUID().uuidString)")))
+        model.outputFolder = output
+        return model
+    }
+
+    /// Adds a file and waits until it has been looked at.
+    @discardableResult
+    private func add(_ url: URL, to model: QueueViewModel) async throws -> ToolJob {
+        model.add([url])
+        let job = try XCTUnwrap(model.jobs.last)
+        try await waitUntil(timeout: 5) { model.inspections[job.id] != nil }
+        return job
+    }
 
     /// Every `QueueViewModel` this file constructs directly (not via `HeavyEnv`, which already
     /// roots its own) gets a temp-directory `HistoryStore` — never the developer's real
@@ -1315,5 +1780,116 @@ final class QueueViewStateTests: XCTestCase {
 
     private func makeView(model: QueueViewModel) -> QueueView {
         QueueView(model: model, history: model.history, showAbout: .constant(false))
+    }
+}
+
+/// Stands in for Ghostscript: a locked file comes out as a small one with the usual lock.
+private struct SmallLockedRunner: GhostscriptRunning {
+    var hasImage = false
+    var user = LockedFixtures.password
+    var flags: Int32 = -4
+
+    func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+             onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+        throw GhostscriptError.launchFailed("no script")
+    }
+
+    func run(arguments: [String], script: Data, readPaths: [URL], writePaths: [URL],
+             onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+        let output = try XCTUnwrap(arguments.first { $0.hasPrefix("-sOutputFile=") }).dropFirst("-sOutputFile=".count)
+        let pages = try XCTUnwrap(PDFDocument(url: readPaths[0])).pageCount
+        try Data(contentsOf: LockedFixtures.pdf(user: user, flags: flags, pages: pages, hasImage: hasImage))
+            .write(to: URL(fileURLWithPath: String(output)))
+        return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+    }
+}
+
+private extension NSBitmapImageRep {
+    /// Whether a block six points square, somewhere within the given points, is all of a brightness.
+    func hasSolid(_ x: ClosedRange<CGFloat>, _ y: ClosedRange<CGFloat>, _ matches: (CGFloat) -> Bool) -> Bool {
+        let scale = CGFloat(pixelsWide) / size.width
+        func pixel(_ point: CGFloat) -> Int { Int(point * scale) }
+        let side = pixel(6)
+        let columns = pixel(x.lowerBound)..<min(pixel(x.upperBound), pixelsWide)
+        // For each column, how many rows in a row have matched.
+        var run = [Int](repeating: 0, count: columns.count)
+        for row in pixel(y.lowerBound)..<min(pixel(y.upperBound), pixelsHigh) {
+            var across = 0
+            for (index, column) in columns.enumerated() {
+                let colour = colorAt(x: column, y: row)?.usingColorSpace(.sRGB)
+                let brightness = colour.map { ($0.redComponent + $0.greenComponent + $0.blueComponent) / 3 }
+                run[index] = brightness.map(matches) == true ? run[index] + 1 : 0
+                across = run[index] >= side ? across + 1 : 0
+                if across >= side { return true }
+            }
+        }
+        return false
+    }
+}
+
+/// A password field in a window nobody sees, typed into as the keyboard does it.
+@MainActor
+private final class PasswordFieldHost {
+    private var isFocused = false
+    private(set) var sent: [String] = []
+    private(set) var escapes = 0
+    private(set) var typings = 0
+    private var window: NSWindow!
+    private var field: NSTextField!
+
+    private struct Content: View {
+        @FocusState private var focus: ToolJob.ID?
+        let id = UUID()
+        let focused: () -> Void
+        let send: (String) -> Void
+        let escape: () -> Void
+        let typing: () -> Void
+
+        var body: some View {
+            PasswordEntry(fileName: "Lease.pdf", id: id, isChecking: false, refusal: nil, focus: $focus,
+                          onSubmit: send, onEscape: escape, onType: typing)
+                .onAppear { focus = id }
+                .onChange(of: focus) { _, focus in if focus == id { focused() } }
+        }
+    }
+
+    init() async throws {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 80), styleMask: [.titled],
+                          backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: Content(focused: { [weak self] in self?.isFocused = true },
+                                                   send: { [weak self] in self?.sent.append($0) },
+                                                   escape: { [weak self] in self?.escapes += 1 },
+                                                   typing: { [weak self] in self?.typings += 1 }))
+        host.frame = window.contentLayoutRect
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        // Behind everything and unseen: SwiftUI gives the keyboard only in a window that is in.
+        window.orderBack(nil)
+        window.makeKey()
+        // The field takes typing before SwiftUI knows it has the focus, and Escape is lost until it does.
+        try await waitUntil(timeout: 5) { self.isFocused }
+        field = try XCTUnwrap(Self.textField(in: host))
+    }
+
+    var text: String { field.stringValue }
+
+    func type(_ text: String) {
+        editor?.insertText(text, replacementRange: NSRange(location: 0, length: 0))
+    }
+
+    func press(_ characters: String, keyCode: UInt16) {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil,
+                                           characters: characters, charactersIgnoringModifiers: characters,
+                                           isARepeat: false, keyCode: keyCode) else { return XCTFail("no event") }
+        window.sendEvent(event)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    private var editor: NSTextView? { window.firstResponder as? NSTextView }
+
+    private static func textField(in view: NSView) -> NSTextField? {
+        (view as? NSTextField) ?? view.subviews.lazy.compactMap { textField(in: $0) }.first
     }
 }

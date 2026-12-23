@@ -311,7 +311,9 @@ final class SelfUpdaterTests: XCTestCase {
                              rename: @escaping @Sendable (URL, URL) throws -> Void = {
                                  try SelfUpdater.moveItem($0, $1)
                              },
-                             systemVersion: String = "15.0.0") throws -> SelfUpdater {
+                             systemVersion: String = "15.0.0",
+                             hdiutil: @escaping @Sendable ([String]) -> Data? = { LaunchSweep.hdiutil($0) })
+        throws -> SelfUpdater {
         // The fixtures install into a scratch temp dir, never the real /Applications or
         // ~/Applications — so tests exercising the accepted-destination path must declare the
         // bundle's own parent as an allowed root explicitly, exactly as production would for a
@@ -324,7 +326,10 @@ final class SelfUpdaterTests: XCTestCase {
                     relaunch: { url, _ in relaunches.record(url) },
                     rename: rename,
                     systemVersion: systemVersion,
-                    defaults: try makeStore())
+                    defaults: try makeStore(),
+                    hdiutil: hdiutil,
+                    // Another test run's app must not decide what an update's start sweeps.
+                    isOnlyCopy: { true })
         // Throws away a download left waiting for a restart.
         addTeardownBlock { @MainActor in updater.cancel() }
         return updater
@@ -558,7 +563,56 @@ final class SelfUpdaterTests: XCTestCase {
         updater.releaseChanged()
 
         XCTAssertEqual(updater.phase, .idle)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+        try await waitUntil(timeout: 10) { !FileManager.default.fileExists(atPath: download.path) }
+    }
+
+    /// Listing the disk images can take seconds, which the window must not wait for.
+    @MainActor
+    func testTheDiskImagesAreLookedForOffTheMainThread() async throws {
+        for isRefused in [false, true] {
+            let server = try startDMGServer()
+            if isRefused {
+                server.route("/Toolbox.dmg.sha256",
+                             .init(status: 200, body: Data((String(repeating: "a", count: 64) + "\n").utf8)))
+            }
+            let looks = ThreadLog()
+            let updater = try makeUpdater(bundle: makeInstalledApp(), relaunches: RelaunchLog(), hdiutil: {
+                looks.note()
+                return LaunchSweep.hdiutil($0)
+            })
+            await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
+            // A refused download is removed after the update ends, a checked one on Cancel.
+            if let download = updater.preparedDownload {
+                updater.cancel()
+                try await waitUntil(timeout: 10) { !FileManager.default.fileExists(atPath: download.path) }
+            }
+            try await waitUntil(timeout: 10) { !looks.wasOnMain.isEmpty }
+
+            XCTAssertFalse(looks.wasOnMain.isEmpty, "refused: \(isRefused)")
+            XCTAssertFalse(looks.wasOnMain.contains(true), "refused: \(isRefused)")
+        }
+    }
+
+    /// Listing or detaching a disk image can take a long time.
+    @MainActor
+    func testAFailedDownloadCanBeTriedAgainWhileItsFolderIsStillBeingRemoved() async throws {
+        let server = try startDMGServer()
+        server.route("/Toolbox.dmg", .init(status: 500, body: Data()))
+        let held = DispatchSemaphore(value: 0)
+        let looked = ThreadLog()
+        let updater = try makeUpdater(bundle: makeInstalledApp(), relaunches: RelaunchLog(), hdiutil: {
+            _ = held.wait(timeout: .now() + 5)
+            looked.note()
+            return LaunchSweep.hdiutil($0)
+        })
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+
+        await updater.update(release: available)
+
+        XCTAssertTrue(looked.wasOnMain.isEmpty, "the button waited for the tidy-up")
+        await updater.update(release: available)
+        XCTAssertEqual(server.servedPaths.filter { $0 == "/Toolbox.dmg" }.count, 2)
+        for _ in 0..<20 { held.signal() }
     }
 
     @MainActor
@@ -1142,7 +1196,7 @@ final class SelfUpdaterTests: XCTestCase {
         updater.cancel()
 
         XCTAssertEqual(updater.phase, .idle)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: download.path))
+        try await waitUntil(timeout: 10) { !FileManager.default.fileExists(atPath: download.path) }
     }
 
     @MainActor
@@ -1573,6 +1627,13 @@ final class UpdaterBox: @unchecked Sendable {
     weak var updater: SelfUpdater?
     var phasesAfterCancel: [SelfUpdater.Phase] = []
     var swapping: [Bool] = []
+}
+
+private final class ThreadLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: [Bool] = []
+    var wasOnMain: [Bool] { lock.withLock { seen } }
+    func note() { lock.withLock { seen.append(Thread.isMainThread) } }
 }
 
 /// Records the relaunch the real updater would perform (which terminates the process).

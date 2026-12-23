@@ -66,7 +66,8 @@ struct QueueHeaderView: View {
         case .empty: return nil
         case .working: return .working
         case .ready, .finished, .problems:
-            return model.settled.groups.contains { $0.kind == .ready } ? .ready : .result
+            let list = model.settled
+            return list.waitsForPassword || list.groups.contains { $0.kind == .ready } ? .ready : .result
         }
     }
 

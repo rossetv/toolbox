@@ -51,6 +51,37 @@ struct RowInspection: Equatable {
     /// The kinds of scan the engine could rebuild this file as: attached files, bookmarks and more
     /// rule a rebuild out whatever the pages hold. Nil when that is not known.
     var rebuildable: Set<PDFContentType>?
+    /// The lock on a file that was opened with its password; nil for any other file.
+    var lock: LockedPDF.Lock?
+    /// The file opens for anyone and still limits what may be done with it.
+    var keepsLimits = false
+    /// The password typed was the owner's, so another the file opens with will not open a new one.
+    var isOpenedByOwner = false
+
+    /// What a file is, or what keeps it from being opened. It blocks while it reads the file.
+    static func of(_ url: URL, password: FilePassword?) -> RowInspection {
+        if let password, let file = try? LockedPDF(opening: url, password: password.text) {
+            return RowInspection(of: file)
+        }
+        do {
+            switch try OpenGuard.inspect(url) {
+            case .ok(let count):
+                // A SAMPLE, per spec §6.6: the first page answers "does this file read yet?"
+                // without re-parsing the document once per page.
+                var found = RowInspection(pageCount: count,
+                                          hasTextLayer: try? PDFService().pageHasText(url, index: 0),
+                                          rebuildable: rebuildableKinds(of: url))
+                if case .limited = LockedPDF.protection(of: url) { found.keepsLimits = true }
+                return found
+            case .encrypted: return RowInspection(problem: .locked)
+            case .corrupt: return RowInspection(problem: .unreadable)
+            }
+        } catch {
+            // `OpenGuard` throws for a file that is not there and for one with no pages at
+            // all; only the first is a "moved or renamed" story.
+            return RowInspection(problem: FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing)
+        }
+    }
 
     func canRebuild(_ type: PDFContentType) -> Bool? { rebuildable?.contains(type) }
 
@@ -93,5 +124,17 @@ struct RowInspection: Equatable {
         case .scanColour, .scanBilevel, .mixedColour: return "mostly photographs"
         case .bornDigital, nil: return nil
         }
+    }
+}
+
+extension RowInspection {
+    /// - Parameter file: opened with its password.
+    init(of file: LockedPDF) {
+        pageCount = file.document.pageCount
+        hasTextLayer = file.document.page(at: 0).map(PDFService().pageHasText)
+        // The rebuilds write plain files, so a locked one is never rebuilt.
+        rebuildable = []
+        isOpenedByOwner = file.isOpenedByOwner
+        if case .needsPassword(let lock) = LockedPDF.protection(of: file.url) { self.lock = lock }
     }
 }

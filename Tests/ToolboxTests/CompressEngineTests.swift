@@ -789,6 +789,20 @@ extension CompressEngineTests {
         }
     }
 
+    /// As when another copy of Toolbox put its own version there first.
+    func testAFileAlreadyInTheSlotIsLeftAndNotOffered() throws {
+        let version = try Fixtures.bornDigitalPDF(pages: 1)
+        let folder = version.deletingLastPathComponent()
+        let slot = folder.appendingPathComponent("slot.pdf")
+        let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: Data()))
+        for kept in [Data("kept".utf8), Data(count: TestSupport.fileSize(version))] {
+            try kept.write(to: slot)
+            XCTAssertFalse(engine.park(version, at: slot))
+            XCTAssertEqual(try? Data(contentsOf: slot), kept)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 2)
+        }
+    }
+
     /// The copy of a locked original comes out locked, and could then never be cleared away.
     func testAParkedVersionIsNeverLocked() async throws {
         let input = try Fixtures.colourTextScanPDF(pages: 1)

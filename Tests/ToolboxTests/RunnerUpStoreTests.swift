@@ -190,10 +190,54 @@ final class RunnerUpStoreTests: XCTestCase {
         try Data("a".utf8).write(to: root.appendingPathComponent("one.pdf"))
         try Data("b".utf8).write(to: root.appendingPathComponent(".swap-leftover.pdf"))
 
-        store.sweepStale()
+        store.sweepStale(isOnlyCopy: true)
 
         let contents = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertTrue(contents.isEmpty)
+    }
+
+    func testASecondCopyLeavesTheVersionsARunningCopyKeeps() throws {
+        let shared = try tempRoot()
+        let theirs = shared.appendingPathComponent("running/kept.pdf")
+        try FileManager.default.createDirectory(at: theirs.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data("theirs".utf8).write(to: theirs)
+        let second = RunnerUpStore(rootOverride: shared.appendingPathComponent("second"), sharedOverride: shared)
+
+        second.sweepStale(isOnlyCopy: false)
+
+        XCTAssertEqual(try Data(contentsOf: theirs), Data("theirs".utf8))
+    }
+
+    func testTheOnlyCopyClearsWhatEarlierRunsLeftAndKeepsItsOwnFolder() throws {
+        let shared = try tempRoot()
+        let fm = FileManager.default
+        let crashed = shared.appendingPathComponent("crashed/kept.pdf")
+        try fm.createDirectory(at: crashed.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: crashed)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: crashed.path)
+        try Data("old".utf8).write(to: shared.appendingPathComponent("flat.pdf"))
+        let store = RunnerUpStore(rootOverride: shared.appendingPathComponent("own"), sharedOverride: shared)
+
+        store.sweepStale(isOnlyCopy: true)
+
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: shared.path), ["own"])
+    }
+
+    /// A quit of one copy must not empty the cache of another.
+    func testEmptyingThisCopysCacheLeavesAnothers() throws {
+        let fm = FileManager.default
+        let theirs = RunnerUpStore.sharedRoot.appendingPathComponent("other-\(UUID().uuidString)")
+        try fm.createDirectory(at: theirs, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: theirs) }
+        let mine = RunnerUpStore.ownRoot.appendingPathComponent("\(UUID().uuidString).pdf")
+        try fm.createDirectory(at: RunnerUpStore.ownRoot, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: mine)
+
+        RunnerUpStore.removeAllOnDisk()
+
+        XCTAssertFalse(fm.fileExists(atPath: mine.path))
+        XCTAssertTrue(fm.fileExists(atPath: theirs.path))
     }
 
     /// The quit-time hook (Task 19): a static that empties the cache directory without needing
@@ -264,9 +308,10 @@ final class RunnerUpStoreTests: XCTestCase {
 
         let shipped = delivery.appendingPathComponent("shipped.pdf")
         let fresh = delivery.appendingPathComponent(".toolbox-recompress.pdf")
-        // A park path inside a directory that does not exist: the copy to the cache slot cannot
-        // succeed, deterministically.
-        let parked = root.appendingPathComponent("absent-dir/shipped-previous.pdf")
+        // A park path inside a folder that cannot be made, a file holding its name: the copy to the
+        // cache slot cannot succeed, deterministically.
+        try Data().write(to: root.appendingPathComponent("not-a-folder"))
+        let parked = root.appendingPathComponent("not-a-folder/shipped-previous.pdf")
         try Data("old-version".utf8).write(to: shipped)
         try Data("new-version".utf8).write(to: fresh)
 
@@ -548,6 +593,33 @@ final class RunnerUpStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.isLocked(name))
     }
 
+    /// An older version quitting beside this one empties the cache both share, this copy's folder
+    /// with it.
+    func testAVersionIsStillKeptAfterTheCacheFolderWasRemoved() async throws {
+        let files = try replacement()
+        let cache = files.slot.deletingLastPathComponent().appendingPathComponent("cache", isDirectory: true)
+        let store = RunnerUpStore(rootOverride: cache)
+        try FileManager.default.removeItem(at: cache)
+
+        let written = try await store.replace(files.delivered, with: files.temp, expecting: files.stamp,
+                                              parking: cache.appendingPathComponent("previous.pdf"),
+                                              parkingRequired: true)
+
+        XCTAssertTrue(written.parked)
+        XCTAssertEqual(try Data(contentsOf: cache.appendingPathComponent("previous.pdf")), Data("old-version".utf8))
+    }
+
+    func testANameIsReservedInACacheFolderThatIsThere() throws {
+        let cache = try tempRoot().appendingPathComponent("cache", isDirectory: true)
+        let store = RunnerUpStore(rootOverride: cache)
+        try FileManager.default.removeItem(at: cache)
+        var reserved: Set<String> = []
+
+        _ = store.reserveURL(for: URL(fileURLWithPath: "/tmp/report.pdf"), reserving: &reserved)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cache.path))
+    }
+
     func testSweepRemovesALockedLeftover() throws {
         let root = try tempRoot()
         let store = RunnerUpStore(rootOverride: root)
@@ -556,7 +628,7 @@ final class RunnerUpStoreTests: XCTestCase {
         try setLocked(true, leftover)
         defer { try? setLocked(false, leftover) }
 
-        store.sweepStale()
+        store.sweepStale(isOnlyCopy: true)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
     }
