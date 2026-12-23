@@ -54,6 +54,24 @@ final class LockedRunTests: XCTestCase {
         XCTAssertEqual(try workFolders(), [])
     }
 
+    func testAProtectedFileReachedThroughALinkIsCompressedAndItsCopyIsAFile() async throws {
+        for (user, typed) in [(password, password), ("", nil)] {
+            let source = try padded(LockedFixtures.pdf(user: user))
+            let link = source.deletingLastPathComponent().appendingPathComponent("link.pdf")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+            let result = delivery.appendingPathComponent("result\(user).pdf")
+            let kept = delivery.appendingPathComponent("kept\(user).pdf")
+
+            let finished = try await run(link, password: typed, engine: engine(writing: LockedFixtures.pdf(user: user)),
+                                         to: result, original: kept)
+
+            XCTAssertNotNil(finished.outcome.runnerUp, user)
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: kept.path)[.type] as? FileAttributeType,
+                           .typeRegular, user)
+            XCTAssertEqual(try Data(contentsOf: kept), try Data(contentsOf: source), user)
+        }
+    }
+
     func testTheRowIsToldWhatIsDifferentAboutTheNewLock() async throws {
         let cases: [(source: URL, typed: String?, result: URL, remarks: [LockedRun.Remark])] = [
             (try LockedFixtures.pdf(.aes(bits: 256)), password, try LockedFixtures.pdf(), [.weakerLock]),

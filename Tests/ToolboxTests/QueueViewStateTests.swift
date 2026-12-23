@@ -1380,6 +1380,37 @@ final class QueueViewStateTests: XCTestCase {
         }
     }
 
+    /// The new file opens with what was typed, which is not what others were given.
+    func testAnOwnersPasswordIsNotCalledTheSamePassword() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+        _ = await model.unlock(job.id, with: LockedFixtures.ownerPassword)
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertFalse(descriptor.meta.contains("same password"), descriptor.meta)
+        XCTAssertTrue(descriptor.meta.contains("only with the password you typed"), descriptor.meta)
+    }
+
+    func testTextAloneOnAFileWithLimitsSaysSoAndOffersNoSecondTryThatWouldFail() async throws {
+        let model = try lockedModel()
+        model.compressOn = false
+        model.ocrOn = true
+        _ = try await add(LockedFixtures.pdf(user: ""), to: model)
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+
+        let descriptor = QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished)
+
+        XCTAssertTrue(descriptor.meta.contains("limits changes"), descriptor.meta)
+        XCTAssertFalse(descriptor.meta.contains("locked"), descriptor.meta)
+        XCTAssertNil(descriptor.actions.button)
+
+        // With compressing asked for, another try has something to do.
+        model.compressOn = true
+        XCTAssertNotNil(QueueRowsView.describe(job: model.jobs[0], model: model, state: .finished).actions.button)
+    }
+
     func testAnUnlockedRowPromisesNoNewFileWhenOnlyTextIsAskedFor() async throws {
         let model = try lockedModel()
         model.compressOn = false

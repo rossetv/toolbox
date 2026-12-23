@@ -2655,7 +2655,9 @@ final class QueueViewModel: ObservableObject {
         do {
             protection = try await self.protection(of: job.url, for: job.id)
             try Task.checkCancellation()
-            if protection != nil, !verbs.compress { throw TextOnLockedFileError() }
+            if let protection, !verbs.compress {
+                throw TextOnLockedFileError(isLimitsOnly: protection.password == nil)
+            }
         } catch {
             // As when a read fails: a row that will deliver nothing holds no name.
             if !(error is CancellationError) {
@@ -4408,6 +4410,7 @@ final class QueueViewModel: ObservableObject {
         let original = job.url.canonical
         do {
             try await offloadBlocking {
+                RunnerUpStore.makeFolder(parked.url.deletingLastPathComponent())
                 try FileManager.default.copyItem(at: original, to: parked.url)
                 FileManager.default.unlockCopy(at: parked.url)
             }

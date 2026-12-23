@@ -221,7 +221,7 @@ struct CompressEstimator {
         switch sample(of: document, size: size, isRebuilt: false) {
         case nil: return nil
         case .whole:
-            guard (try? FileManager.default.copyItem(at: input, to: copy)) != nil else { return nil }
+            guard (try? FileManager.default.copyItem(at: input.canonical, to: copy)) != nil else { return nil }
             FileManager.default.unlockCopy(at: copy)
         case .pages(let sample):
             var lock: [PDFDocumentWriteOption: Any] = [.ownerPasswordOption: UUID().uuidString]

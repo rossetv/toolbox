@@ -36,7 +36,13 @@ final class RunnerUpStore {
         root = rootOverride ?? Self.ownRoot
         shared = sharedOverride ?? rootOverride ?? Self.sharedRoot
         self.afterStep = afterStep
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        Self.makeFolder(root)
+    }
+
+    /// Before each use, not once: an older version quitting beside this one empties the cache both
+    /// share, this copy's folder with it.
+    nonisolated static func makeFolder(_ folder: URL) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
 
     /// Empty the cache directory without needing an instance — quit must not depend on which
@@ -65,7 +71,8 @@ final class RunnerUpStore {
     /// the add-time ledger and the recompress phase's plan pass — never from a concurrent body.
     func reserveURL(for input: URL, suffix: String = "runner-up",
                     reserving reserved: inout Set<String>) -> URL {
-        FileNaming.output(for: input, suffix: suffix, folder: root, reserving: &reserved)
+        Self.makeFolder(root)
+        return FileNaming.output(for: input, suffix: suffix, folder: root, reserving: &reserved)
     }
 
     /// Why `replace` refused. The delivered file is as it was.
@@ -143,6 +150,7 @@ final class RunnerUpStore {
                 .appendingPathComponent("\(UUID().uuidString).part")
             defer { try? fm.removeItem(at: part) }
             var copyFailure: Error?
+            Self.makeFolder(slot.deletingLastPathComponent())
             do {
                 try fm.copyItem(at: delivered, to: part)
                 fm.unlockCopy(at: part)

@@ -9,7 +9,20 @@ import Foundation
 
 /// Text cannot be added to a locked file, and nothing else was asked for.
 struct TextOnLockedFileError: LocalizedError {
-    var errorDescription: String? { "Toolbox can't add text to a locked file. This file hasn't been changed." }
+    /// The file opens for anyone and only limits what may be done with it.
+    let isLimitsOnly: Bool
+
+    var errorDescription: String? { Self.message(isLimitsOnly: isLimitsOnly) }
+
+    private static func message(isLimitsOnly: Bool) -> String {
+        "Toolbox can't add text to a \(isLimitsOnly ? "file that limits changes" : "locked file"). "
+            + "This file hasn't been changed."
+    }
+
+    /// Whether a failed row's message is this one.
+    static func isMessage(_ text: String) -> Bool {
+        [true, false].contains { message(isLimitsOnly: $0) == text }
+    }
 }
 
 /// Compresses a protected PDF, one with a password or only with limits, into a new one that is
@@ -64,7 +77,7 @@ struct LockedRun {
              to output: URL,
              keepingOriginalAt original: URL? = nil,
              progress: @escaping (Double) -> Void) async throws -> Finished {
-        guard let preset else { throw TextOnLockedFileError() }
+        guard let preset else { throw TextOnLockedFileError(isLimitsOnly: password == nil) }
         try Task.checkCancellation()
         let fm = FileManager.default
         let work = temporary.appendingPathComponent("Toolbox/\(UUID().uuidString)", isDirectory: true).canonical
@@ -75,7 +88,8 @@ struct LockedRun {
             if try OpenGuard.inspect(source) == .corrupt { throw CompressError.corrupt }
             try CompressEngine.namingAFullStartupDisk {
                 try WorkFiles.shared.makeFolder(work, attributes: [.posixPermissions: 0o700])
-                try fm.copyItem(at: source, to: copy)
+                // A link would be copied as a link.
+                try fm.copyItem(at: source.canonical, to: copy)
             }
             // A lock set in Finder comes with the copy, and would keep the folder from removal.
             fm.unlockCopy(at: copy)

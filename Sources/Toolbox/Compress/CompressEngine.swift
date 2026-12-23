@@ -499,6 +499,7 @@ struct CompressEngine {
         let fm = FileManager.default
         let part = slot.deletingLastPathComponent().appendingPathComponent("\(UUID().uuidString).part")
         defer { try? fm.removeItem(at: part) }
+        RunnerUpStore.makeFolder(slot.deletingLastPathComponent())
         try? copyVersion(version, part)
         // A locked original's lock comes with the copy, and a slot must stay removable.
         fm.unlockCopy(at: part)

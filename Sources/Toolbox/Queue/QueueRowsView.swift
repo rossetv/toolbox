@@ -957,7 +957,10 @@ struct QueueRowsView: View {
         if model.effectiveVerbs(for: job.id).compress, let line = inspection?.metaLine, !line.isEmpty {
             if model.password(for: job.id) != nil {
                 let isKept = inspection?.lock?.resultIsWeaker == false
-                descriptor.meta = "\(line). The new file will have the same password"
+                let promise = inspection?.isOpenedByOwner == true
+                    ? "The new file opens only with the password you typed"
+                    : "The new file will have the same password"
+                descriptor.meta = "\(line). \(promise)"
                     + (isKept ? "." : ", with a weaker lock than the original.")
             } else if inspection?.keepsLimits == true {
                 descriptor.meta = "\(line). The new file keeps its printing and copying limits."
@@ -1283,7 +1286,9 @@ struct QueueRowsView: View {
         // A switch that lost its file: the message says where the file is, so it is never cut, and
         // starting again would discard what it points to.
         let isLost = model.switchFailures[job.id] != nil
-        let retry = isLost ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
+        // With text alone asked for, another try could only be refused again.
+        let isFutile = TextOnLockedFileError.isMessage(message) && !model.effectiveVerbs(for: job.id).compress
+        let retry = isLost || isFutile ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
         return RowDescriptor(meta: message, metaLineLimit: isLost ? nil : 3, emphasis: .problemDanger,
                              trailing: .problem(button: retry, link: skip(job, model: model)),
                              canRemove: isRemovable(job, model: model), controls: .none)

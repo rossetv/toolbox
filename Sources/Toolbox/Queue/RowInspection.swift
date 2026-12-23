@@ -55,6 +55,8 @@ struct RowInspection: Equatable {
     var lock: LockedPDF.Lock?
     /// The file opens for anyone and still limits what may be done with it.
     var keepsLimits = false
+    /// The password typed was the owner's, so another the file opens with will not open a new one.
+    var isOpenedByOwner = false
 
     /// What a file is, or what keeps it from being opened. It blocks while it reads the file.
     static func of(_ url: URL, password: FilePassword?) -> RowInspection {
@@ -132,6 +134,7 @@ extension RowInspection {
         hasTextLayer = file.document.page(at: 0).map(PDFService().pageHasText)
         // The rebuilds write plain files, so a locked one is never rebuilt.
         rebuildable = []
+        isOpenedByOwner = file.isOpenedByOwner
         if case .needsPassword(let lock) = LockedPDF.protection(of: file.url) { self.lock = lock }
     }
 }

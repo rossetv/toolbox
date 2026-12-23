@@ -54,7 +54,8 @@ final class LockedQueueTests: XCTestCase {
 
             try await env.run()
 
-            XCTAssertEqual(env.failure(id)?.contains("can't add text to a locked file"), true, kind.rawValue)
+            let words = kind == .password ? "a locked file" : "a file that limits changes"
+            XCTAssertEqual(env.failure(id)?.contains("can't add text to \(words)"), true, kind.rawValue)
             XCTAssertNil(env.model.reservedDelivery(for: id), kind.rawValue)
             XCTAssertEqual(env.ocr.recogniseCallCount, 0, kind.rawValue)
             try env.assertEverythingIsLocked(kind, files: 0)
@@ -168,6 +169,44 @@ final class LockedQueueTests: XCTestCase {
             await env.model.useCard(.runnerUp, for: try env.job(id))
             XCTAssertEqual(try env.delivered(id), try env.source(id), kind.rawValue)
             try env.assertEverythingIsLocked(kind, files: 2)
+        }
+    }
+
+    func testVersionsAreKeptAndPutBackAfterTheCacheFolderWasRemoved() async throws {
+        for kind in Kind.allCases {
+            let env = try Env()
+            try FileManager.default.removeItem(at: env.cache)
+            let id = try await env.finish(kind)
+            XCTAssertEqual(env.row(id)?.runnerUp?.variant, .original, kind.rawValue)
+            let first = try env.delivered(id)
+
+            try FileManager.default.removeItem(at: env.cache)
+            await env.model.useCard(.runnerUp, for: try env.job(id))
+            XCTAssertEqual(try env.delivered(id), try env.source(id), kind.rawValue)
+            await env.model.useCard(.runnerUp, for: try env.job(id))
+            XCTAssertEqual(try env.delivered(id), first, kind.rawValue)
+        }
+    }
+
+    func testAProtectedFileAddedThroughALinkLandsWhereAnOrdinaryOneDoes() async throws {
+        let env = try Env()
+        env.model.outputFolder = nil
+        let links = env.folder.appendingPathComponent("links", isDirectory: true)
+        try FileManager.default.createDirectory(at: links, withIntermediateDirectories: true)
+        var ids: [ToolJob.ID] = []
+        for (name, file) in [("ordinary.pdf", try env.ordinary()), ("password.pdf", try Kind.password.file()),
+                             ("limits.pdf", try Kind.limits.file())] {
+            let link = links.appendingPathComponent(name)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+            ids.append(try await env.addRow(link))
+        }
+        _ = await env.model.unlock(ids[1], with: LockedFixtures.password)
+
+        try await env.run()
+
+        for id in ids {
+            let delivered = try XCTUnwrap(env.row(id)?.shipped, env.failure(id) ?? "no result").url
+            XCTAssertEqual(delivered.deletingLastPathComponent().canonical, links.canonical, delivered.lastPathComponent)
         }
     }
 

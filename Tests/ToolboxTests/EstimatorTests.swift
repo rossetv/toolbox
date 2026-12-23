@@ -992,6 +992,21 @@ final class EstimatorTests: XCTestCase {
         }
     }
 
+    func testAProtectedFileReachedThroughALinkIsMeasured() async throws {
+        for password in [LockedFixtures.password, nil] {
+            let source = try LockedFixtures.pdf(user: password ?? "", hasImage: true)
+            let link = source.deletingLastPathComponent().appendingPathComponent("link.pdf")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+
+            var last = CompressEstimator.Analysis()
+            for await analysis in CompressEstimator().analyse(
+                link, mrcEligible: true, keeps: nil, first: .balanced,
+                password: password.map { FilePassword(text: $0) }) { last = analysis }
+
+            XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count, password == nil ? "limits" : "locked")
+        }
+    }
+
     /// Three pages, too large to run whole, that only limit what may be done with them.
     func testAFileThatGetsLimitsBeforeItIsSampledIsNotMeasured() async throws {
         let filler = String(repeating: "x", count: 600_000)
