@@ -956,6 +956,53 @@ final class EstimatorTests: XCTestCase {
         ], root: 1, name: "attached.pdf")
     }
 
+    // MARK: locked files
+
+    /// Three pages of which two are sampled, the file being too large to run whole.
+    func testALockedFileIsMeasuredWithoutWritingAnUnlockedSample() async throws {
+        let filler = String(repeating: "x", count: 600_000)
+        let input = try LockedFixtures.adding([(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
+                                              to: LockedFixtures.pdf(.aes(bits: 256), pages: 3, hasImage: true))
+        let runner = WatchingRunner(real: try GhostscriptRunner())
+        let before = temporaryFolders()
+
+        var last = CompressEstimator.Analysis()
+        for await analysis in CompressEstimator(engine: CompressEngine(runner: runner)).analyse(
+            input, mrcEligible: true, keeps: nil, first: .balanced,
+            password: FilePassword(text: LockedFixtures.password)) { last = analysis }
+
+        XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count)
+        XCTAssertEqual(runner.samples.map(\.pages), [2, 2, 2])
+        XCTAssertTrue(runner.samples.allSatisfy(\.isLocked), "an unlocked file was written")
+        XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
+        XCTAssertTrue(temporaryFolders().subtracting(before).isEmpty)
+    }
+
+    /// Runs the real Ghostscript, noting what it is given.
+    private final class WatchingRunner: GhostscriptRunning, @unchecked Sendable {
+        private let real: GhostscriptRunner
+        private(set) var samples: [(pages: Int, isLocked: Bool)] = []
+        private(set) var arguments: [String] = []
+
+        init(real: GhostscriptRunner) { self.real = real }
+
+        func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                 onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+            throw GhostscriptError.launchFailed("no script")
+        }
+
+        func run(arguments: [String], script: Data, readPaths: [URL], writePaths: [URL],
+                 onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+            self.arguments += arguments
+            let files = try FileManager.default.contentsOfDirectory(at: writePaths[0], includingPropertiesForKeys: nil)
+            let isLocked = files.allSatisfy { PDFDocument(url: $0)?.isLocked == true }
+            let sample = try LockedPDF(opening: readPaths[0], password: LockedFixtures.password).document
+            samples.append((sample.pageCount, isLocked))
+            return try await real.run(arguments: arguments, script: script, readPaths: readPaths,
+                                      writePaths: writePaths, onProgress: onProgress)
+        }
+    }
+
     private func temporaryFolders() -> Set<String> {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Toolbox")
         return Set((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])

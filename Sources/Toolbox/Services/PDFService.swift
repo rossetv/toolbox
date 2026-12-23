@@ -55,6 +55,11 @@ struct PDFService {
         guard let doc = PDFDocument.inPageOrder(url, sample: Self.classifySample) else {
             throw PDFServiceError.cannotOpen
         }
+        return classify(doc)
+    }
+
+    /// - Parameter doc: open, with the sampled pages at their own indices.
+    func classify(_ doc: PDFDocument) -> PDFContentType {
         let count = doc.pageCount
         guard count > 0 else { return .bornDigital }
 

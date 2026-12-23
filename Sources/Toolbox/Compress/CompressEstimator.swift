@@ -86,23 +86,24 @@ struct CompressEstimator {
     ///     call site states it.
     ///   - keeps: the version of a scan delivered even when the other is smaller; nil for the smaller.
     ///   - onlyFirst: measure `first` and no other.
+    ///   - password: what opens the file, when it is locked. What is written to disk is then locked too.
     func analyse(_ input: URL, mrcEligible: Bool, keeps: EngineVariant?,
-                 first: CompressPreset, onlyFirst: Bool = false) -> AsyncStream<Analysis> {
+                 first: CompressPreset, onlyFirst: Bool = false, password: FilePassword? = nil) -> AsyncStream<Analysis> {
         AsyncStream { continuation in
             let work = Task.detached(priority: .utility) {
                 var spent: TimeInterval = 0
                 let inspected = await inspections.hold(grace: Self.stoppingGrace, timer: timer) {
                     let start = DispatchTime.now()
                     defer { spent = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9 }
-                    return await within(timeBudget, of: continuation) { await inspect(input) }
+                    return await within(timeBudget, of: continuation) { await inspect(input, password: password) }
                 }
                 if let (pages, type) = inspected ?? nil {
                     continuation.yield(Analysis(contentType: type))
                     _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
-                                          keeps: keeps, first: first,
-                                          onlyFirst: onlyFirst) { continuation.yield($0) }
+                                          keeps: keeps, first: first, onlyFirst: onlyFirst,
+                                          password: password) { continuation.yield($0) }
                         }
                     }
                 }
@@ -121,9 +122,13 @@ struct CompressEstimator {
         return await work()
     }
 
-    private func inspect(_ input: URL) async -> (pages: Int, type: PDFContentType)? {
+    private func inspect(_ input: URL, password: FilePassword?) async -> (pages: Int, type: PDFContentType)? {
         let analyser = self.analyser
         return await Self.offPool { () -> (pages: Int, type: PDFContentType)? in
+            if let password {
+                guard let document = try? LockedPDF(opening: input, password: password.text).document else { return nil }
+                return (document.pageCount, PDFService().classify(document))
+            }
             guard Self.fileSize(input) > 0, let pages = try? analyser.pageCount(input),
                   let type = try? analyser.classify(input) else { return nil }
             return (pages, type)
@@ -133,7 +138,7 @@ struct CompressEstimator {
     /// Reports after each preset. The engine is never started once the task is cancelled.
     private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
                          keeps: EngineVariant?, first: CompressPreset, onlyFirst: Bool,
-                         report: (Analysis) -> Void) async {
+                         password: FilePassword?, report: (Analysis) -> Void) async {
         guard let engine else { return }
         let inputSize = Self.fileSize(input)
         let fm = FileManager.default
@@ -143,27 +148,40 @@ struct CompressEstimator {
         do {
             try fm.createDirectory(at: work, withIntermediateDirectories: true,
                                    attributes: [.posixPermissions: 0o700])
-            var sample = input
-            if pageCount > 1 {
-                guard let written = await Self.offPool({
-                    Self.sample(of: input, size: inputSize, type: type, mrcEligible: mrcEligible, in: work)
+            let compress: (CompressPreset) async throws -> Double
+            if let password {
+                guard let engine = engine as? CompressEngine, let sample = await Self.offPool({
+                    Self.lockedSample(of: input, size: inputSize, password: password, in: work)
                 }) else { return }
-                sample = written
+                let before = Double(Self.fileSize(sample.url))
+                compress = { preset in
+                    let result = try await engine.compress(sample, preset: preset, in: work) { _ in }
+                    return Double(Self.fileSize(result)) / before
+                }
+            } else {
+                var sample = input
+                if pageCount > 1 {
+                    guard let written = await Self.offPool({
+                        Self.sample(of: input, size: inputSize, type: type, mrcEligible: mrcEligible, in: work)
+                    }) else { return }
+                    sample = written
+                }
+                compress = { [sample] preset in
+                    let outcome = try await engine.compress(
+                        sample, preset: preset, to: work.appendingPathComponent("\(preset.rawValue).pdf"),
+                        alternateOutput: nil, rebuildScan: mrcEligible ? nil : false,
+                        mrcReport: nil) { _ in }
+                    var delivered = outcome.finalBytes
+                    if let keeps, let other = outcome.runnerUp, other.kind == keeps { delivered = other.bytes }
+                    return Double(delivered) / Double(outcome.originalBytes)
+                }
             }
             var analysis = Analysis(contentType: type)
             let others = onlyFirst ? [] : CompressPreset.allCases.filter { $0 != first }
             for preset in [first] + others {
                 try Task.checkCancellation()
                 // Nobody is waiting on an estimate, so it must not crowd out what they are doing.
-                let outcome = try await EngineWork.$qos.withValue(.utility) {
-                    try await engine.compress(
-                        sample, preset: preset, to: work.appendingPathComponent("\(preset.rawValue).pdf"),
-                        alternateOutput: nil, rebuildScan: mrcEligible ? nil : false,
-                        mrcReport: nil) { _ in }
-                }
-                var delivered = outcome.finalBytes
-                if let keeps, let other = outcome.runnerUp, other.kind == keeps { delivered = other.bytes }
-                let ratio = Double(delivered) / Double(outcome.originalBytes)
+                let ratio = try await EngineWork.$qos.withValue(.utility) { try await compress(preset) }
                 let predicted = max(1, min(inputSize, Int((Double(inputSize) * ratio).rounded())))
                 analysis.estimates[preset] = SizeEstimate(predictedBytes: predicted, isFallback: false)
                 report(analysis)
@@ -183,16 +201,49 @@ struct CompressEstimator {
                                in folder: URL) -> URL? {
         guard let document = PDFDocument(url: input), !document.isLocked else { return nil }
         let isRebuilt = mayRebuild(document, type: type, mrcEligible: mrcEligible)
+        switch sample(of: document, size: size, isRebuilt: isRebuilt) {
+        case nil: return nil
+        case .whole: return input
+        case .pages(let sample):
+            let output = folder.appendingPathComponent("sample.pdf")
+            return sample.write(to: output) ? output : nil
+        }
+    }
+
+    /// The same for a file opened with its password. It is locked before it is written.
+    private static func lockedSample(of input: URL, size: Int, password: FilePassword, in folder: URL) -> LockedPDF? {
+        let copy = folder.appendingPathComponent(LockedPDF.copyName)
+        guard let document = try? LockedPDF(opening: input, password: password.text).document else { return nil }
+        switch sample(of: document, size: size, isRebuilt: false) {
+        case nil: return nil
+        case .whole:
+            guard (try? FileManager.default.copyItem(at: input, to: copy)) != nil else { return nil }
+            FileManager.default.unlockCopy(at: copy)
+        case .pages(let sample):
+            let lock: [PDFDocumentWriteOption: Any] = [.userPasswordOption: password.text,
+                                                       .ownerPasswordOption: UUID().uuidString]
+            guard let data = sample.dataRepresentation(options: lock), PDFDocument(data: data)?.isLocked == true,
+                  (try? data.write(to: copy)) != nil else { return nil }
+        }
+        return try? LockedPDF(opening: copy, password: password.text)
+    }
+
+    private enum Sample {
+        case whole
+        case pages(PDFDocument)
+    }
+
+    private static func sample(of document: PDFDocument, size: Int, isRebuilt: Bool) -> Sample? {
         // Rebuilding a page takes seconds, and the pages of a scan are much alike.
         let count = isRebuilt ? 1 : 2
-        guard document.pageCount > count else { return input }
+        guard document.pageCount > count else { return .whole }
         // A small file is cheap to run whole, and a sample's fixed overhead would skew it.
-        if size < smallFileBytes, !isRebuilt { return input }
+        if size < smallFileBytes, !isRebuilt { return .whole }
 
         let pages = (0..<document.pageCount).compactMap { document.page(at: $0) }
         guard pages.count == document.pageCount, !document.holdsUncountedPages else { return nil }
         // Attached files belong to no page, so a sample's ratio says nothing about them.
-        if hasAttachments(document, pages: pages) { return size < smallFileBytes ? input : nil }
+        if hasAttachments(document, pages: pages) { return size < smallFileBytes ? .whole : nil }
 
         let sample = PDFDocument()
         for index in sampleIndices(weights: pages.map(weight(of:)), count: count) {
@@ -209,8 +260,7 @@ struct CompressEstimator {
             root.insertChild(child, at: 0)
             sample.outlineRoot = root
         }
-        let output = folder.appendingPathComponent("sample.pdf")
-        return sample.write(to: output) ? output : nil
+        return .pages(sample)
     }
 
     /// The pages at the middle of each of `count` equal shares of the document's weight, so that
