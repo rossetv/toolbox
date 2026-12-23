@@ -582,6 +582,23 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.settled.nextStep, .rowHasIt)
     }
 
+    func testARowThatTimedOutSaysSoWhateverTheReadFound() async throws {
+        for (document, found) in [(alreadySearchable, "already searchable"), (tooFaint, "too faint to read")] {
+            let (setup, _) = try env(document)
+            setup.stub.throwOnCall = 1
+            setup.stub.errorToThrow = CompressError.ghostscriptFailed("timed out after 300 seconds")
+            let model = setup.model
+            let id = try await setup.addRow()
+
+            model.compress()
+            try await waitUntil(timeout: 15) { !model.isRunning }
+
+            let row = QueueRowsView.describe(job: try job(model, id), model: model, state: .finished)
+            XCTAssertTrue(row.meta.contains("took too long"), row.meta)
+            XCTAssertTrue(row.meta.contains(found), row.meta)
+        }
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {
