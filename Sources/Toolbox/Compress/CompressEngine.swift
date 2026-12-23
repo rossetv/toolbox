@@ -225,9 +225,10 @@ struct CompressEngine {
         //    a greyscale scan that merely looks black-and-white can come out LARGER here, and
         //    binarising + CCITT G4 usually wins; but on a noisy or already-OCR'd scan gs's mono
         //    downsampling can beat CCITT, and racing the two is what keeps the smaller of them.
+        let details = PDFDocument(url: workIn).flatMap(SourceDetails.postScript)
         let result = try await Self.inPlainWords {
             try await runner.allowing(pages: pageCount).run(
-                arguments: Self.arguments(preset, output: workOut, input: workIn.path),
+                arguments: Self.arguments(preset, output: workOut, input: workIn.path, details: details),
                 readPaths: [workIn],
                 writePaths: [work],
                 onProgress: { page in
@@ -442,14 +443,18 @@ struct CompressEngine {
                                                   summary: CompressError.validationFailed.errorDescription)
         }
         try await offloadBlocking { try Self.refuseWhatWouldBeLost(of: source.document) }
-        let script = try source.script()
+        // Sent with the password, as the arguments of a process are there for others to read.
+        let details = SourceDetails.postScript(for: source.document) ?? ""
+        let script = try source.script() + Data(details.utf8)
         let folder = folder.canonical
         let output = folder.appendingPathComponent("\(UUID().uuidString).pdf")
+        // Ghostscript encrypts a language set from outside twice when it packs it into an object stream.
+        let unpacked = details.contains("/Lang ") ? ["-dWriteObjStms=false"] : []
         let pageCount = source.document.pageCount
         do {
             let result = try await Self.inPlainWords {
                 try await runner.allowing(pages: pageCount).run(
-                    arguments: Self.arguments(preset, output: output, input: "-"),
+                    arguments: unpacked + Self.arguments(preset, output: output, input: "-"),
                     script: script,
                     // gs opens its output again to set the lock, which takes reading it.
                     readPaths: [source.url, output],
@@ -479,8 +484,10 @@ struct CompressEngine {
         }
     }
 
-    private static func arguments(_ preset: CompressPreset, output: URL, input: String) -> [String] {
-        preset.gsArguments() + ["-sOutputFile=\(output.path)", "-c", preset.gsDistillerParams(), "-f", input]
+    private static func arguments(_ preset: CompressPreset, output: URL, input: String,
+                                  details: String? = nil) -> [String] {
+        let setup = [preset.gsDistillerParams(), details].compactMap { $0 }.joined(separator: " ")
+        return preset.gsArguments() + ["-sOutputFile=\(output.path)", "-c", setup, "-f", input]
     }
 
     private static func inPlainWords(_ run: () async throws -> ProcessResult) async throws -> ProcessResult {

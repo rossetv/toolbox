@@ -176,6 +176,23 @@ final class GhostscriptRunnerTests: XCTestCase {
         XCTAssertEqual(unreadInPipes().filter { $0 == size || $0 >= 16_384 }, [])
     }
 
+    func testARunAfterGhostscriptHasGoneSaysToReopenTheApp() async throws {
+        let gs = FileManager.default.temporaryDirectory.appendingPathComponent("gs-\(UUID().uuidString)")
+        XCTAssertTrue(FileManager.default.createFile(atPath: gs.path, contents: Data(),
+                                                     attributes: [.posixPermissions: 0o755]))
+        defer { try? FileManager.default.removeItem(at: gs) }
+        let runner = try GhostscriptRunner(gsURL: gs)
+        try FileManager.default.removeItem(at: gs)
+
+        do {
+            _ = try await runner.run(arguments: [], readPaths: [], writePaths: [])
+            XCTFail("expected the run to be refused")
+        } catch GhostscriptError.binaryNotFound {
+            let words = GhostscriptError.binaryNotFound.localizedDescription
+            XCTAssertTrue(words.contains("Quit and reopen"), words)
+        }
+    }
+
     func testTheChildIsGivenThePriorityOfTheRun() throws {
         let runner = try GhostscriptRunner()
         func priority(_ qos: DispatchQoS.QoSClass) -> QualityOfService {

@@ -768,6 +768,22 @@ extension CompressEngineTests {
         XCTAssertEqual(Fixtures.attachedText(in: output), contents)
     }
 
+    /// Ghostscript drops the catalogue's `/AF`, and with it a file listed nowhere else.
+    func testAFileAttachedOnlyAsAnAssociatedFileIsNeverLost() async throws {
+        try await assertLeftForItsAttachedFiles(PageOrderTests.associating("/AF [6 0 R]"), engine: makeEngine())
+    }
+
+    /// As in an electronic invoice, whose one file is listed both ways.
+    func testAnAssociatedFileThatIsAlsoListedIsDelivered() async throws {
+        let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)")
+        let output = input.deletingLastPathComponent().appendingPathComponent("invoice-out.pdf")
+
+        let outcome = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }
+
+        guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+        XCTAssertEqual(Fixtures.attachedText(in: output), "kept")
+    }
+
     /// A copy cut short, as on a full disk, must not be offered to the person. A large Ghostscript
     /// result loses to the rebuild and parks the original; a tiny one wins and parks the rebuild.
     func testAVersionCopiedShortIsNotOffered() async throws {

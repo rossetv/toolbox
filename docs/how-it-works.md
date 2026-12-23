@@ -25,6 +25,8 @@ Everything is under `Sources/Toolbox/`.
 
 **Ghostscript gets a copy, never your file.** A PDF from a stranger can be hostile, so Ghostscript runs with no network and can reach only a temporary folder.
 
+**A result is checked before you get it.** A compressed copy must have the same number of pages and every file attached to the document, byte for byte. A few sample pages of it, or of an OCR result, must not come back flooded, and those with something on them must keep at least 30% of their ink. A result that fails is thrown away.
+
 **OCR only adds.** The words go after the last byte of the file, and the save is refused if any earlier byte changed.
 
 **Updates rely on HTTPS to GitHub.** Builds have no Apple developer signature, so a checksum shows the download is whole, not who made it.

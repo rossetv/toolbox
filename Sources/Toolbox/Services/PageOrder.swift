@@ -75,7 +75,11 @@ extension PDFDocument {
 
     /// How many files are attached to the document as a whole (not through an annotation on a page).
     var attachedFileCount: Int {
-        fileSpecifications.filter { !Self.fileStreams(of: $0).isEmpty }.count
+        Self.holdingFiles(fileSpecifications)
+    }
+
+    private static func holdingFiles(_ specifications: [CGPDFDictionaryRef]) -> Int {
+        specifications.filter { !fileStreams(of: $0).isEmpty }.count
     }
 
     /// False when an attached file is larger than `keepsAttachedFiles` will compare.
@@ -91,7 +95,9 @@ extension PDFDocument {
     /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
     ///   bytes than this counts as not kept.
     func keepsAttachedFiles(of source: PDFDocument, largest: Int = largestComparedFile) -> Bool {
-        guard attachedFileCount >= source.attachedFileCount,
+        // Only the listed ones are counted: a file can be associated as well, by an entry of its own, and
+        // is whole when its contents are here.
+        guard Self.holdingFiles(listedSpecifications) >= Self.holdingFiles(source.listedSpecifications),
               let expected = source.attachedFileDigests(largest: largest) else { return false }
         return expected.isEmpty
             || attachedFileDigests(largest: largest).map(expected.isSubset) == true
@@ -133,8 +139,28 @@ extension PDFDocument {
         return digests
     }
 
-    /// The file specifications listed for the document as a whole.
+    /// The file specifications of the document as a whole, each once.
     private var fileSpecifications: [CGPDFDictionaryRef] {
+        let listed = listedSpecifications
+        var seen = Set(listed)
+        return listed + associatedSpecifications.filter { seen.insert($0).inserted }
+    }
+
+    /// Those the catalogue associates with the document. They need not be listed among its attached files.
+    private var associatedSpecifications: [CGPDFDictionaryRef] {
+        guard let catalog = documentRef?.catalog else { return [] }
+        var single: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(catalog, "AF", &single), let single { return [single] }
+        var several: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(catalog, "AF", &several), let several else { return [] }
+        return (0..<CGPDFArrayGetCount(several)).compactMap { index in
+            var specification: CGPDFDictionaryRef?
+            return CGPDFArrayGetDictionary(several, index, &specification) ? specification : nil
+        }
+    }
+
+    /// Those in the list of attached files.
+    private var listedSpecifications: [CGPDFDictionaryRef] {
         var names: CGPDFDictionaryRef?
         var files: CGPDFDictionaryRef?
         guard let catalog = documentRef?.catalog,

@@ -9,7 +9,8 @@ import CoreGraphics
 import PDFKit
 
 /// What a document says about itself beside its pages' pictures, for a file rebuilt from it: its
-/// title and other information, page labels, opening view, and trim, bleed and art boxes.
+/// title and other information, language, page labels, opening view, viewer preferences, and trim,
+/// bleed and art boxes.
 ///
 /// Only names, numbers and strings are copied, never an object of the old file. Of the actions a file
 /// can run when it is opened, only going to a page is kept.
@@ -27,7 +28,7 @@ struct SourceDetails {
         pageEntries = pages.map { $0.map(Self.boxes) ?? "" }
         information = source?.info.flatMap(Self.information)
         let catalog = source?.catalog
-        catalogEntries = catalog.map { Self.labels($0, pageCount: pages.count) + Self.view($0) } ?? ""
+        catalogEntries = catalog.map { Self.labels($0, pageCount: pages.count) + Self.view($0) + Self.declarations($0) } ?? ""
         opening = catalog.flatMap { Self.opening($0, pages: pages) }
     }
 
@@ -35,6 +36,13 @@ struct SourceDetails {
     func catalog(pageObjects: [Int]) -> String {
         guard let opening, pageObjects.indices.contains(opening.page) else { return catalogEntries }
         return catalogEntries + " /OpenAction [\(pageObjects[opening.page]) 0 R \(opening.view)]"
+    }
+
+    /// The PostScript that gives Ghostscript's result what Ghostscript itself drops: the language and the
+    /// viewer preferences. Nil when `document` has neither.
+    static func postScript(for document: PDFDocument) -> String? {
+        let entries = document.documentRef?.catalog.map(declarations) ?? ""
+        return entries.isEmpty ? nil : "[{Catalog} <<\(entries) >> /PUT pdfmark"
     }
 
     // MARK: - Pages
@@ -121,6 +129,40 @@ struct SourceDetails {
             entries += " /PageLayout /\(layout)"
         }
         return entries
+    }
+
+    // MARK: - Language and viewer preferences
+
+    /// Longer than any real language tag, also in two-byte characters.
+    private static let longestLanguage = 100
+
+    /// This text also goes into a PostScript program, so nothing of the file is in it but the language in
+    /// hexadecimal, and words from the lists here.
+    private static func declarations(_ catalog: CGPDFDictionaryRef) -> String {
+        var entries = ""
+        var language: CGPDFStringRef?
+        if CGPDFDictionaryGetString(catalog, "Lang", &language), let language,
+           (1...longestLanguage).contains(CGPDFStringGetLength(language)) {
+            entries += " /Lang \(string(language))"
+        }
+        var preferences: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(catalog, "ViewerPreferences", &preferences), let preferences else { return entries }
+        var kept = ""
+        for key in ["HideToolbar", "HideMenubar", "HideWindowUI", "FitWindow", "CenterWindow", "DisplayDocTitle",
+                    "PickTrayByPDFSize"] {
+            var isOn: CGPDFBoolean = 0
+            if CGPDFDictionaryGetBoolean(preferences, key, &isOn) { kept += " /\(key) \(isOn != 0)" }
+        }
+        let words: [(key: String, allowed: Set<String>)] = [
+            ("NonFullScreenPageMode", ["UseNone", "UseOutlines", "UseThumbs", "UseOC"]),
+            ("Direction", ["L2R", "R2L"]),
+            ("PrintScaling", ["None", "AppDefault"]),
+            ("Duplex", ["Simplex", "DuplexFlipShortEdge", "DuplexFlipLongEdge"]),
+        ]
+        for (key, allowed) in words {
+            if let word = word(preferences, key, of: allowed) { kept += " /\(key) /\(word)" }
+        }
+        return kept.isEmpty ? entries : entries + " /ViewerPreferences <<\(kept) >>"
     }
 
     private static func opening(_ catalog: CGPDFDictionaryRef, pages: [CGPDFPage?]) -> (page: Int, view: String)? {
