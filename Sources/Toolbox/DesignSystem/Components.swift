@@ -97,7 +97,7 @@ struct MotionButtonStyle: ButtonStyle {
 
 // MARK: - PrimaryButton
 
-/// The primary call-to-action. Filled with `Theme.Colors.accent`, white label, disabled/hover
+/// The primary call-to-action. Filled with `Theme.Colors.accentFill`, white label, disabled/hover
 /// states.
 ///
 /// Radius is DESIGN.md §5's `control` token (8px), not the `pill` token (980px): pill radius
@@ -122,14 +122,10 @@ struct PrimaryButton: View {
                 .foregroundStyle(.white)
                 .padding(.vertical, compact ? 6 : 10)
                 .padding(.horizontal, compact ? 16 : 22)
-                // Solid `accent`, no shadow: DESIGN.md §7 forbids gradient backgrounds, §2's
-                // `accent` token is a flat #0071e3 fill, and §6 puts buttons at Flat (Level 0) —
-                // the one system shadow is the card's. The gradient (with its raw #0A84FF
-                // literal) and the accent-tinted glow this replaces were an unrecorded
-                // divergence: DECISIONS.md holds no entry for either. Drawn inside the label so
+                // Flat fill, no shadow or gradient (DESIGN.md §6, §7). Drawn inside the label so
                 // `MotionButtonStyle`'s press scale carries the pill, not just the text.
                 .background(
-                    Theme.Colors.accent,
+                    Theme.Colors.accentFill,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                 )
                 // A plain-rendering style hit-tests only opaque content, so without an explicit
