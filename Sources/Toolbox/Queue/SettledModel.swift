@@ -100,6 +100,7 @@ extension QueueViewModel {
         switch job.state {
         case .queued, .analysing:
             file.problem = inspections[job.id]?.problem
+            file.awaitsPassword = file.problem == .locked
             file.originalBytes = QueueByteFormat.size(of: job)
             if file.standing == .ready || file.standing == .notStarted {
                 file.estimatedBytes = effectiveVerbs(for: job.id).compress ? job.estimate?.predictedBytes : nil

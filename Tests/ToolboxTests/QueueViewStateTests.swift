@@ -1584,6 +1584,27 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(model.settled.details.first?.text, QueueByteFormat.string(bytes))
     }
 
+    func testALockedFileWaitingForItsPasswordReadsAsAQueueNotAsAFailure() async throws {
+        let model = try lockedModel()
+        let locked = try await add(LockedFixtures.pdf(), to: model)
+        let size = try QueueByteFormat.string(XCTUnwrap(QueueByteFormat.size(of: locked)))
+
+        XCTAssertEqual(model.settled.headline, "1 file")
+        XCTAssertEqual(model.settled.details.map(\.text), [size, "needs a password"])
+        XCTAssertEqual(model.settled.mark, .same)
+        let words = QueueFooterView.words(model: model)
+        XCTAssertEqual(words.title, "1 file needs a password")
+        XCTAssertEqual(words.detail, "Type its password to start.")
+        XCTAssertEqual(model.settled.nextStep, .start(title: "Start"))
+        XCTAssertFalse(model.canStart)
+
+        try await add(LockedFixtures.pdf(), to: model)
+
+        XCTAssertEqual(model.settled.headline, "2 files")
+        XCTAssertEqual(model.settled.details.last?.text, "2 need a password")
+        XCTAssertEqual(QueueFooterView.words(model: model).title, "2 files need a password")
+    }
+
     func testAFinishedFileWithLimitsIsNotCalledLocked() async throws {
         let model = try lockedModel(engine: CompressEngine(runner: SmallLockedRunner(user: "", flags: -3900)))
         model.ocrOn = true

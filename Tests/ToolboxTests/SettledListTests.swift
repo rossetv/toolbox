@@ -239,6 +239,29 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(SettledList(files: [blocked("a", .unreadable)]).nextStep, .addFiles)
     }
 
+    private func waiting(_ name: String) -> SettledList.File {
+        var file = blocked(name, .locked)
+        file.awaitsPassword = true
+        return file
+    }
+
+    func testOnlyFilesWaitingForAPasswordOrSkippedAreStillAQueue() {
+        let list = SettledList(files: [waiting("a"), row("b", .skipped)], canStart: false)
+
+        XCTAssertEqual(list.headline, "2 files")
+        XCTAssertEqual(texts(list), ["2 MB", "1 needs a password", "1 skipped"])
+        XCTAssertEqual(list.place, "1 file needs a password")
+        XCTAssertEqual(list.nextStep, .start(title: "Start"))
+    }
+
+    func testALockedFileLeftByARunIsStillCountedAsNotDone() {
+        let list = SettledList(files: [done("a", 3_000, 1_000), waiting("b")])
+
+        XCTAssertFalse(list.waitsForPassword)
+        XCTAssertEqual(list.headline, "1 of 2 files done")
+        XCTAssertEqual(texts(list).last, "1 file needs a look")
+    }
+
     func testALostSwitchClaimsNothingAboutWhatIsOnTheMac() {
         var file = blocked("a", nil)
         file.lost = true
