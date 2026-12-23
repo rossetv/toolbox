@@ -191,6 +191,8 @@ struct CompareViewer: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
             .background(Color(hex: 0x1D1D1F, alpha: 0.86), in: Capsule())
+            // The edge that keeps it from vanishing into the dark backdrop.
+            .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 1))
     }
 
     // MARK: the line
