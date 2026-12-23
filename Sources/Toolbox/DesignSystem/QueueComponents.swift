@@ -1147,11 +1147,13 @@ struct BatchCard: View {
     var trailingValue: (text: String, isMuted: Bool)? = nil
     let action: () -> Void
 
-    /// Lets a line of facts wrap only after a "·", so that none of them is broken in two.
+    /// Lets a line of facts wrap only after a "·" or a comma, so that none of them is broken in two.
     static func unbroken(_ subtitle: String) -> String {
         subtitle.components(separatedBy: " \u{00B7} ")
-            .map { $0.replacingOccurrences(of: " ", with: "\u{00A0}")
-                .replacingOccurrences(of: "-", with: "\u{2011}") }
+            .map { $0.components(separatedBy: ", ")
+                .map { $0.replacingOccurrences(of: " ", with: "\u{00A0}")
+                    .replacingOccurrences(of: "-", with: "\u{2011}") }
+                .joined(separator: ", ") }
             .joined(separator: "\u{00A0}\u{00B7} ")
     }
 
