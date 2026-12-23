@@ -23,7 +23,7 @@ final class SourceDetailsTests: XCTestCase {
     """
 
     /// Two pages of 612 by 792 whose corner is at 30, -40. The pages are objects 3 and 4.
-    private func source(catalog: String, rotation: Int = 0) throws -> URL {
+    private func source(catalog: String, rotation: Int = 0, extra: [(num: Int, body: Data)] = []) throws -> URL {
         func page(_ number: Int) -> (num: Int, body: Data) {
             Fixtures.rawObject(number, "<< /Type /Page /Parent 2 0 R /MediaBox [30 -40 642 752] /Rotate \(rotation) "
                 + "/TrimBox [70 100 400 500] /BleedBox [60 90 410 510] /ArtBox [80 110 300 400] "
@@ -35,7 +35,7 @@ final class SourceDetailsTests: XCTestCase {
             page(3), page(4),
             Fixtures.rawStream(5, body: Data("0 g 100 150 50 50 re f".utf8)),
             Fixtures.rawObject(6, Self.information),
-        ], root: 1, name: "details-\(UUID().uuidString).pdf")
+        ] + extra, root: 1, name: "details-\(UUID().uuidString).pdf")
         var data = try Data(contentsOf: url)
         data.replaceSubrange(try XCTUnwrap(data.range(of: Data("/Root 1 0 R".utf8), options: .backwards)),
                              with: Data("/Root 1 0 R /Info 6 0 R".utf8))
@@ -86,12 +86,14 @@ final class SourceDetailsTests: XCTestCase {
         // Measured by hand from the page's corner, as the reader sees the page.
         let trim = [0: CGRect(x: 40, y: 140, width: 330, height: 400), 90: CGRect(x: 140, y: 242, width: 400, height: 330),
                     180: CGRect(x: 242, y: 252, width: 330, height: 400), 270: CGRect(x: 252, y: 40, width: 400, height: 330)]
+        let art = [0: CGRect(x: 50, y: 150, width: 220, height: 290), 90: CGRect(x: 150, y: 342, width: 290, height: 220),
+                   180: CGRect(x: 342, y: 352, width: 220, height: 290), 270: CGRect(x: 352, y: 50, width: 290, height: 220)]
         for (rotation, expected) in trim {
             for (name, _, data) in try rebuilds(of: source(catalog: "", rotation: rotation)) {
                 let page = try XCTUnwrap(PDFDocument(data: data)?.page(at: 1)?.pageRef)
                 XCTAssertEqual(page.getBoxRect(.trimBox), expected, "\(name), rotation \(rotation)")
                 XCTAssertEqual(page.getBoxRect(.bleedBox), expected.insetBy(dx: -10, dy: -10), "\(name), rotation \(rotation)")
-                XCTAssertEqual(page.getBoxRect(.artBox).width * page.getBoxRect(.artBox).height, 220 * 290, accuracy: 1)
+                XCTAssertEqual(page.getBoxRect(.artBox), art[rotation], "\(name), rotation \(rotation)")
             }
         }
     }
@@ -113,6 +115,32 @@ final class SourceDetailsTests: XCTestCase {
                 XCTAssertNotNil(data.range(of: Data("/OpenAction [\(pages[1]) 0 R \(view)]".utf8)),
                                 "\(name), rotation \(rotation): \(catalog)")
             }
+        }
+    }
+
+    func testATreeThatHoldsItselfIsReadOnce() throws {
+        let trees = [
+            (catalog: "/PageLabels 7 0 R", key: "Nums", entries: "[0 << /S /r >>]",
+             copied: "/PageLabels << /Nums [0 << /S /r >>] >>"),
+            // The name asked for is not in the tree, so the whole of it is searched.
+            (catalog: "/Names << /Dests 7 0 R >> /OpenAction (nowhere)", key: "Names",
+             entries: "[(here) [3 0 R /Fit]]", copied: ""),
+        ]
+        for (catalog, key, entries, copied) in trees {
+            let url = try source(catalog: catalog, extra: [
+                Fixtures.rawObject(7, "<< /\(key) \(entries) /Kids [7 0 R 7 0 R] >>"),
+            ])
+            let file = try XCTUnwrap(CGPDFDocument(url as CFURL))
+            var names: CGPDFDictionaryRef?, tree: CGPDFDictionaryRef?
+            let root = try XCTUnwrap(file.catalog)
+            if key == "Nums" {
+                CGPDFDictionaryGetDictionary(root, "PageLabels", &tree)
+            } else if CGPDFDictionaryGetDictionary(root, "Names", &names), let names {
+                CGPDFDictionaryGetDictionary(names, "Dests", &tree)
+            }
+            XCTAssertEqual(SourceDetails.leaves(of: try XCTUnwrap(tree), key: key).count, 1, key)
+            let details = SourceDetails(of: try XCTUnwrap(PDFDocument(url: url)))
+            XCTAssertEqual(details.catalog(pageObjects: [3, 4]).trimmingCharacters(in: .whitespaces), copied, key)
         }
     }
 

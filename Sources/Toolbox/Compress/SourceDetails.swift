@@ -224,11 +224,14 @@ struct SourceDetails {
 
     // MARK: - Reading and writing
 
-    /// The arrays a name or number tree holds under `key`. A tree that runs in a circle ends at the limit.
-    private static func leaves(of tree: CGPDFDictionaryRef, key: String) -> [CGPDFArrayRef] {
+    /// The arrays a name or number tree holds under `key`.
+    static func leaves(of tree: CGPDFDictionaryRef, key: String) -> [CGPDFArrayRef] {
         var found: [CGPDFArrayRef] = []
+        var seen: Set<CGPDFDictionaryRef> = []   // a damaged tree may hold itself
+        // Nodes can share one long list of kids, so the walk has a limit too.
         var pending = [tree], visitsLeft = 10_000
         while let node = pending.popLast(), visitsLeft > 0 {
+            guard seen.insert(node).inserted else { continue }
             visitsLeft -= 1
             var leaf: CGPDFArrayRef?
             if CGPDFDictionaryGetArray(node, key, &leaf), let leaf { found.append(leaf) }
