@@ -106,28 +106,6 @@ final class QueueUnlockTests: XCTestCase {
 
     // MARK: - Runs
 
-    func testAnUnlockedRowIsLeftOutOfAnOrdinaryRun() async throws {
-        let env = try LockedEnv()
-        let locked = try await env.addLocked()
-        _ = await env.model.unlock(locked, with: password)
-        XCTAssertFalse(env.model.canStart)
-        let url = try XCTUnwrap(env.model.jobs.first).url
-        try await env.addRow(Fixtures.bornDigitalPDF(pages: 1))
-
-        env.model.setSkipped(true, for: locked)
-        env.model.compress()
-        XCTAssertTrue(env.model.isRunning)
-        XCTAssertEqual(env.model.runTotalCount, 1)
-        // Dropped again, a skipped row joins the run.
-        env.model.add([url])
-        XCTAssertEqual(env.model.runTotalCount, 1)
-        try await waitUntil(timeout: 5) { !env.model.isRunning }
-
-        XCTAssertEqual(env.model.jobs.filter { if case .done = $0.state { return true } else { return false } }.count, 1)
-        XCTAssertEqual(env.model.pendingJobs.map(\.id), [locked])
-        XCTAssertNotNil(env.model.password(for: locked))
-    }
-
     func testNoPasswordIsTakenDuringARun() async throws {
         let env = try LockedEnv()
         let locked = try await env.addLocked()

@@ -23,10 +23,12 @@ enum LockedFixtures {
     ///
     /// - Parameter user: empty for a file that opens for anyone, with limits.
     /// - Parameter flags: the `/P` entry.
+    /// - Parameter hasPackedForm: whether it has a form with one field, in an object stream, where only
+    ///   the password reaches it. It takes a cross-reference stream.
     /// - Parameter preamble: written between the header and the first object.
     static func pdf(_ cipher: LockedPDF.Lock.Cipher = .rc4(bits: 128), user: String = password,
                     owner: String = ownerPassword, flags: Int32 = -4, pages: Int = 2, hasImage: Bool = false,
-                    crossReferenceStream: Bool = false, rows: StreamRows = StreamRows(),
+                    crossReferenceStream: Bool = false, hasPackedForm: Bool = false, rows: StreamRows = StreamRows(),
                     preamble: String = "") throws -> URL {
         let lock: FixtureLock
         switch cipher {
@@ -55,7 +57,16 @@ enum LockedFixtures {
                 .stream(Data("\(image)BT /F 24 Tf 40 300 Td (Page \(page + 1)) Tj ET".utf8), entries: ""),
             ]
         }
-        return try file(objects, lock: lock, crossReferenceStream: crossReferenceStream, rows: rows, preamble: preamble)
+        if hasPackedForm {
+            // The lock and the cross-reference stream come between the two.
+            let number = objects.count + 4
+            objects[0] = .plain("<< /Type /Catalog /Pages 2 0 R /AcroForm \(number) 0 R >>")
+            let header = "\(number) 0 "
+            objects.append(.stream(Data("\(header)<< /Fields [<< /FT /Tx /Rect [10 10 90 30] >>] >>".utf8),
+                                   entries: "/Type /ObjStm /N 1 /First \(header.utf8.count)"))
+        }
+        return try file(objects, lock: lock, crossReferenceStream: crossReferenceStream,
+                        packedIn: hasPackedForm ? objects.count : nil, rows: rows, preamble: preamble)
     }
 
     /// One empty page whose lock is described by `encryption`. No password opens it.
@@ -118,7 +129,9 @@ enum LockedFixtures {
     fileprivate static let id = Data((0..<16).map { UInt8($0 * 17) })
 
     /// The objects in order from number 1, then the encryption dictionary as the last of them.
-    private static func file(_ objects: [Object], lock: FixtureLock, crossReferenceStream: Bool,
+    ///
+    /// - Parameter packedIn: the object stream that holds one more object, numbered after all others.
+    private static func file(_ objects: [Object], lock: FixtureLock, crossReferenceStream: Bool, packedIn: Int? = nil,
                              rows: StreamRows = StreamRows(), preamble: String = "") throws -> URL {
         var out = Data("%PDF-2.0\n\(preamble)".utf8)
         var offsets: [Int] = []
@@ -141,7 +154,9 @@ enum LockedFixtures {
             let width = rows.widths.reduce(0, +)
             var entries = Data()
             var above = [UInt8](repeating: 0, count: width)
-            for fields in [[0, 0, 0]] + places.map({ [1, $0, 0] }) {
+            var listed: [[UInt64]] = [[0, 0, 0]] + places.map { [1, $0, 0] }
+            if let packedIn { listed.append([2, UInt64(packedIn), 0]) }
+            for fields in listed {
                 let row = zip(fields, rows.widths).flatMap { value, width in
                     withUnsafeBytes(of: value.bigEndian) { Array($0.suffix(width)) }
                 }
@@ -152,7 +167,7 @@ enum LockedFixtures {
             let count = offsets.count + 2
             let filter = rows.parametersInArray ? "[/FlateDecode]" : "/FlateDecode"
             let parameters = "<< /Predictor 12 /Columns \(width) >>"
-            out += Data(("\(count - 1) 0 obj\n<< /Type /XRef /Size \(count) "
+            out += Data(("\(count - 1) 0 obj\n<< /Type /XRef /Size \(listed.count) "
                 + "/W [\(rows.widths.map(String.init).joined(separator: " "))] \(trailer) /Filter \(filter) "
                 + "/DecodeParms \(rows.parametersInArray ? "[ \(parameters) ]" : parameters) "
                 + "/Length \(entries.count) >>\nstream\n").utf8)
