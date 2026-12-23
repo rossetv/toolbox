@@ -495,6 +495,52 @@ final class QueuePassTests: XCTestCase {
         }
     }
 
+    func testOneFolderChoiceTriesAgainEveryFileThatFolderRefusedAndNoOther() async throws {
+        let env = try HeavyEnv(lanes: 3)
+        let model = env.model
+        let refusing = try XCTUnwrap(model.outputFolder)
+        let gone = refusing.deletingLastPathComponent().appendingPathComponent("gone", isDirectory: true)
+        let other = refusing.deletingLastPathComponent().appendingPathComponent("other", isDirectory: true)
+        for folder in [gone, other] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let files = try copies(of: env.input, count: 6)
+        let finished = try await env.addRow(files[0])
+        try await run(env, files: 1)
+        env.stub.throwOnCall = env.stub.callCount + 1
+        let broken = try await env.addRow(files[1])
+        try await run(env, files: 1)
+        model.outputFolder = gone
+        let elsewhere = try await env.addRow(files[2])
+        try await run(env, files: 1) { try FileManager.default.removeItem(at: gone) }
+        model.outputFolder = refusing
+        let first = try await env.addRow(files[3])
+        let second = try await env.addRow(files[4])
+        let leftOut = try await env.addRow(files[5])
+        defer { try? Fixtures.denyingNewEntries(false, at: refusing) }
+        try await run(env, files: 3) { try Fixtures.denyingNewEntries(true, at: refusing) }
+        model.setSkipped(true, for: leftOut)
+        let kept = try XCTUnwrap(try job(model, finished).resultURL)
+        let untouched = try [broken, elsewhere, leftOut].map { try job(model, $0).state }
+        // A file of the person's own under the name the first would take.
+        let name = files[3].deletingPathExtension().lastPathComponent + "-compressed.pdf"
+        let theirs = other.appendingPathComponent(name)
+        try Data("theirs".utf8).write(to: theirs)
+        let calls = env.stub.callCount
+
+        model.tryAgain(first, savingIn: other)
+        try await waitUntil(timeout: 10) { !model.isRunning && self.outcome(model, first) != nil }
+
+        for id in [first, second] {
+            XCTAssertEqual(try job(model, id).resultURL?.deletingLastPathComponent().lastPathComponent, "other")
+        }
+        XCTAssertEqual(try Data(contentsOf: theirs), Data("theirs".utf8))
+        XCTAssertEqual(try job(model, finished).resultURL, kept)
+        XCTAssertTrue(exists(kept))
+        XCTAssertEqual(try [broken, elsewhere, leftOut].map { try job(model, $0).state }, untouched)
+        XCTAssertEqual(env.stub.callCount, calls + 2)
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {

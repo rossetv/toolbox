@@ -41,7 +41,13 @@ extension QueueViewModel {
     }
 
     func locate(_ id: ToolJob.ID, at url: URL) {
-        guard !isRunning, jobs.contains(where: { $0.id == id }) else { return }
+        guard jobs.contains(where: { $0.id == id }) else { return }
+        startAgain([(id, url)])
+    }
+
+    /// Begins each row afresh on its file.
+    func startAgain(_ rows: [(id: ToolJob.ID, url: URL)]) {
+        guard !isRunning, !rows.isEmpty else { return }
         // In a list that has not run yet, the run is the person's to start.
         let hasRun = jobs.contains {
             switch $0.state {
@@ -49,10 +55,12 @@ extension QueueViewModel {
             case .queued, .analysing, .running: false
             }
         }
-        QueueByteFormat.forgetSize(of: id)
-        rebind(id, to: url)
+        for row in rows {
+            QueueByteFormat.forgetSize(of: row.id)
+            rebind(row.id, to: row.url)
+        }
         // Start runs everything that waits, so it is pressed here only when this is all there is.
-        if hasRun, healthyQueuedCount == 1, armedCount == 0, !jobs.contains(where: isUnread) {
+        if hasRun, healthyQueuedCount == rows.count, armedCount == 0, !jobs.contains(where: isUnread) {
             compress()
         }
     }

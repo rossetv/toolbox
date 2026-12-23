@@ -152,8 +152,8 @@ final class QueueViewModel: ObservableObject {
     private var noticeTask: Task<Void, Never>?
     /// Asks the person for a folder. Tests replace it, as they must show no panel.
     var pickFolder: @MainActor (_ message: String, _ prompt: String) -> URL? = FilePicker.chooseFolder
-    /// Rows whose new file was refused by the folder it was meant for.
-    private var refusedByFolder: Set<ToolJob.ID> = []
+    /// Rows whose new file was refused by the folder it was meant for, and which folder that was.
+    private var refusedByFolder: [ToolJob.ID: String] = [:]
     /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run
     /// and every plain instant swap), a read added later, a re-run's commit. Membership is
     /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearList`); only
@@ -1915,14 +1915,18 @@ final class QueueViewModel: ObservableObject {
     /// Whether this row failed because of the folder it was saving to, so that another would do.
     func offersAnotherFolder(for job: ToolJob) -> Bool {
         guard case .failed = job.state, switchFailures[job.id] == nil else { return false }
-        return refusedByFolder.contains(job.id)
+        return refusedByFolder[job.id] != nil
     }
 
-    /// Saves in `folder` from now on, and tries this file again.
+    /// Saves in `folder` from now on, and tries again every file refused by the folder that
+    /// refused this one.
     func tryAgain(_ id: ToolJob.ID, savingIn folder: URL) {
-        guard !isRunning else { return }
+        guard !isRunning, let refusing = refusedByFolder[id] else { return }
+        let again = jobs.filter {
+            refusedByFolder[$0.id] == refusing && offersAnotherFolder(for: $0) && !skippedRows.contains($0.id)
+        }
         outputFolder = folder
-        tryAgain(id)
+        startAgain(again.map { ($0.id, $0.url) })
     }
 
     // MARK: add-time inspection (spec §6.6)
@@ -2352,12 +2356,13 @@ final class QueueViewModel: ObservableObject {
         Task {
             // Phase 1 — the queued rows, through the shared queue: one pass per file, both legs.
             let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = { job, report in
-                self.refusedByFolder.remove(job.id)
+                self.refusedByFolder[job.id] = nil
                 do {
                     return try await self.runPass(job, engine: engine, report: report)
                 } catch let failure as SaveFailure
                     where failure.reason == .noPermission || failure.reason == .folderGone {
-                    self.refusedByFolder.insert(job.id)
+                    let folder = self.activeSettings.folder ?? job.url.deletingLastPathComponent()
+                    self.refusedByFolder[job.id] = folder.canonicalPath
                     throw failure
                 }
             }
