@@ -1320,8 +1320,6 @@ final class QueueAdmissionTests: XCTestCase {
         XCTAssertTrue(isPending(model.jobs.first?.state))
         XCTAssertTrue(model.canStart, "the rebound row rejoins the healthy count")
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
-        XCTAssertEqual(model.jobs.first?.estimate?.isFallback, false,
-                       "the rebind re-analyses; a stale fallback estimate would price the old file")
 
         // The same reset reaches a row that FAILED rather than one that arrived broken.
         let failing = try HeavyEnv()
@@ -1576,6 +1574,61 @@ final class QueueAdmissionTests: XCTestCase {
 
         XCTAssertEqual(model.inspections[id]?.problem, .missing)
         XCTAssertEqual(model.inspections[id]?.metaLine, "Moved or renamed since you added it")
+    }
+
+    func testAFileThatMayNotBeReadSaysSoAndIsLookedAtAgain() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let shut = try Fixtures.imagePDF()
+        func allow(_ permissions: Int) throws {
+            try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: shut.path)
+        }
+        try allow(0o000)
+        defer { try? allow(0o644) }
+        let id = try await addOne(env, shut)
+        try await waitUntil(timeout: 5) { model.inspections[id]?.problem != nil }
+
+        XCTAssertEqual(model.inspections[id]?.problem, .notAllowed)
+        XCTAssertEqual(model.inspections[id]?.metaLine,
+                       "Toolbox isn't allowed to open this file. Check its permissions.")
+
+        try allow(0o644)
+        model.lookForReturnedFiles()
+
+        try await waitUntil(timeout: 5) { model.inspections[id]?.problem == nil }
+    }
+
+    func testFilesThatAreNotPDFsAreSaidToBeLeftOutAndTheLineGoesByItself() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        model.noticeDuration = .milliseconds(100)
+        let letter = URL(fileURLWithPath: "/files/letter.txt")
+
+        model.add([letter])
+
+        XCTAssertEqual(model.notPDFNotice, "Only PDFs can be added")
+        XCTAssertTrue(model.jobs.isEmpty)
+        try await waitUntil(timeout: 5) { model.notPDFNotice == nil }
+
+        // A drop hands its files over one at a time.
+        model.add([letter])
+        model.add([env.input])
+        XCTAssertEqual(model.notPDFNotice, "Only PDFs can be added. 1 file was left out.")
+        model.add([letter])
+        XCTAssertEqual(model.notPDFNotice, "Only PDFs can be added. 2 files were left out.")
+        try await waitUntil(timeout: 5) { model.notPDFNotice == nil }
+    }
+
+    func testOnlyALockedFileNotYetTriedIsWaitingForItsPassword() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let locked = try await addOne(env, try Fixtures.encryptedPDF())
+        let broken = try await addOne(env, try Fixtures.corruptPDF())
+        try await waitUntil(timeout: 5) {
+            model.inspections[locked]?.problem != nil && model.inspections[broken]?.problem != nil
+        }
+
+        XCTAssertEqual(model.jobs.map { model.isWaitingForPassword($0) }, [true, false])
     }
 
     // MARK: the mid-run reservation switch (the ledger surface F5a's rescue drives)

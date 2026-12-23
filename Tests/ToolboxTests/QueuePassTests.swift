@@ -383,6 +383,76 @@ final class QueuePassTests: XCTestCase {
         XCTAssertFalse(exists(compressedName), "nothing was ever written under the compressed name")
     }
 
+    func testARescuedRowKeepsThatCompressingRanOutOfTime() async throws {
+        struct TimingOutRunner: GhostscriptRunning {
+            func run(arguments: [String], readPaths: [URL], writePaths: [URL],
+                     onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
+                throw GhostscriptError.timedOut(seconds: 300)
+            }
+        }
+        let (env, _) = try env(added)
+        // The engine's own error, so a change to how it words one is caught here.
+        let scratch = try Fixtures.bornDigitalPDF(pages: 1)
+        do {
+            _ = try await CompressEngine(runner: TimingOutRunner()).compress(
+                scratch, preset: .balanced,
+                to: scratch.deletingLastPathComponent().appendingPathComponent("out.pdf")) { _ in }
+            XCTFail("expected a timeout")
+        } catch {
+            env.stub.errorToThrow = error
+        }
+        env.stub.throwOnCall = 1
+        let model = env.model
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        let result = try XCTUnwrap(outcome(model, id))
+        XCTAssertEqual(result.compress, .skipped(problem: .compressTimedOut))
+        XCTAssertEqual(result.ocr, .added(pages: 1, skipped: 0))
+    }
+
+    func testARowItsFolderRefusedOffersAnotherAndIsDoneThere() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let gate = Gate()
+        env.stub.gate = gate
+        let id = try await env.addRow()
+        let refusing = try XCTUnwrap(model.outputFolder)
+        let other = refusing.deletingLastPathComponent().appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+
+        model.compress()
+        try await waitUntil(timeout: 10) { env.stub.callCount == 1 }
+        try Fixtures.denyingNewEntries(true, at: refusing)
+        defer { try? Fixtures.denyingNewEntries(false, at: refusing) }
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        XCTAssertTrue(model.offersAnotherFolder(for: try job(model, id)))
+
+        env.stub.gate = nil
+        model.tryAgain(id, savingIn: other)
+        try await waitUntil(timeout: 15) { !model.isRunning && self.outcome(model, id) != nil }
+
+        XCTAssertEqual(try job(model, id).resultURL?.deletingLastPathComponent().lastPathComponent, "other")
+        XCTAssertFalse(model.offersAnotherFolder(for: try job(model, id)))
+    }
+
+    func testAFailureThatAnotherFolderWouldNotMendOffersNone() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        env.stub.throwOnCall = 1
+        let id = try await env.addRow()
+
+        model.compress()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+
+        guard case .failed = try job(model, id).state else { return XCTFail("expected a failed row") }
+        XCTAssertFalse(model.offersAnotherFolder(for: try job(model, id)))
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {
