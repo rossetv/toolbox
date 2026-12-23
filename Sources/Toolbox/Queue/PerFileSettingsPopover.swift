@@ -60,7 +60,8 @@ struct PerFileSettingsPopover: View {
     private var hasOverride: Bool { model.differsFromBatch(jobID) }
 
     private func header(_ job: ToolJob) -> some View {
-        PopoverFileHeader(job: job, caption: "Overrides just this file") { dismiss() }
+        PopoverFileHeader(job: job, password: model.password(for: job.id),
+                          caption: "Overrides just this file") { dismiss() }
     }
 
     // MARK: rebuild-scan toggle domain (spec §7's UI half)
@@ -174,12 +175,13 @@ struct PerFileSettingsPopover: View {
 /// apart from the caption text.
 struct PopoverFileHeader: View {
     let job: ToolJob
+    var password: FilePassword? = nil
     let caption: String
     let onClose: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            PDFThumbnail(url: job.url, width: 26)
+            PDFThumbnail(url: job.url, width: 26, password: password)
             VStack(alignment: .leading, spacing: 1) {
                 Text(job.url.lastPathComponent).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
                     .lineLimit(1).truncationMode(.middle)

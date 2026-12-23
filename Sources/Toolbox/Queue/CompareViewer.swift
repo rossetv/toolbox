@@ -30,6 +30,8 @@ struct CompareViewer: View {
     let right: Source
     let page: Int
     let lineLabel: String
+    /// Opens both versions when they are locked.
+    var password: FilePassword? = nil
     @Binding var geometry: CompareGeometry
     @Binding var pageCount: Int
     @Binding var stage: Stage
@@ -103,11 +105,11 @@ struct CompareViewer: View {
         // Before drawing, so that no more than two pictures are ever held.
         drawn.wrappedValue = nil
         guard request.source.problem == nil else { return }
-        let count = await renderer.pageCount(of: request.source.url)
+        let count = await renderer.pageCount(of: request.source.url, password: password?.text)
         guard !Task.isCancelled else { return }
         if let count { counts[request.source.url] = count }
         pageCount = max(counts[left.url] ?? 1, counts[right.url] ?? 1)
-        let image = await renderer.image(page: request.page, of: request.source.url)
+        let image = await renderer.image(page: request.page, of: request.source.url, password: password?.text)
         guard !Task.isCancelled else { return }
         drawn.wrappedValue = Drawn(request: request, count: count, image: image)
     }

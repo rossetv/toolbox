@@ -42,7 +42,7 @@ carry every screen:
 4. **Versions, not regret.** Every produced variant stays on disk until quit and can be
    swapped instantly.
 5. **Problems are rows, not alerts.** A locked, missing or unreadable file shows inline
-   with its fix beside it; the rest of the batch completes.
+   with its fix beside it (a locked one, its password field); the rest of the batch completes.
 
 Visual character: a light neutral canvas (`background`/`surface`) carries **one**
 chromatic accent (system blue) reserved exclusively for interactive elements — semantic
@@ -159,6 +159,11 @@ All defined in `Sources/Toolbox/DesignSystem/QueueComponents.swift`.
   about what happened gets up to three lines of its own under the meta, the whole text on
   hover: neutral when it only says where the new file went, `danger` when something failed.
   In a very wide window the buttons stay beside the words.
+- **`PasswordEntry`** — the secure field and "Unlock" on a locked row, 250pt, beside "Skip",
+  styled as the Change quality search box. Return tries the password and never starts a run;
+  Escape empties the field and returns to the row; Space and Delete stay in the field. The
+  field empties as soon as its text is sent. Why a password was refused sits under it in
+  `danger`, and the row grows with the standard curve (at once under Reduce Motion).
 - **`BatchCard`** — a recent-batch summary tile: the empty-state history strip
   (`trailingLink`, e.g. "Open folder") and the Recent-batches sheet's rows
   (`trailingValue`, a plain savings figure) — the two trailing shapes are mutually
@@ -578,8 +583,12 @@ the tick box of 08 or the `⋯` menu (§9 06).
 
 Not a screen of its own: files that need a look rise to the top of 06, under "{n} need a
 look", each tinted `danger` 7% with its reason and its way out. "Needs a password to open"
-and a file that cannot be read offer "Skip"; a moved file offers "Locate…" and "Skip"; any
-other failure offers "Try Again" and "Skip" (not a lost version switch, whose
+offers a `PasswordEntry` and "Skip", and reads "Opening…" while the password is tried. The
+right one turns the row ordinary, along with any other row it opens, and the row says the new
+file will have the same password (a weaker lock for an AES original). A file that opens for
+anyone but limits printing or copying has no field, and says the new file keeps those limits.
+No password is taken during a run. A file that cannot be read offers "Skip"; a moved file
+offers "Locate…" and "Skip"; any other failure offers "Try Again" and "Skip" (not a lost version switch, whose
 message says where the file is). "Locate…" and "Try Again" run the file at once
 when nothing else is waiting in a list that has run; otherwise it joins "ready to start".
 A skipped row reads "Skipped. The original hasn't been changed." with "Undo". Any row can be
@@ -679,7 +688,11 @@ stands for.
 | Compare — footer | "Do this for every colour scan from now on" / "Other versions are kept until you quit Toolbox." / "Open both in Preview" |
 | Scan banner | "One scan came out two ways" / "{n} scans came out two ways" / "Have a look and pick the one you like." / "Choose" |
 | Footer — every scan settled | "Colour scans now keep {sharp text or real paper}, without asking" / "Also used for the {n} that were waiting." / "Ask me each time instead" |
-| Problems — locked | "Needs a password to open" |
+| Problems — locked | "Needs a password to open" / "Opening…" / "Needs a password to open. You can type it when this run finishes." |
+| Password field | "Password" / "Unlock" (spoken "Password for {name}", row action "Enter password") |
+| Unlocked | "{n} pages, {kind}. The new file will have the same password." / "…, with a weaker lock than the original." (spoken "{name} unlocked", "{n} files unlocked") |
+| Limits only | "{n} pages, {kind}. The new file keeps its printing and copying limits." |
+| Finished — locked | "Same password." / "Weaker lock than the original." / "Locked with the password you typed." / "No text could be added to a locked file." |
 | Problems — moved/renamed | "Moved or renamed since you added it" |
 | Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
 | Row menu — remove | "Remove from List" / "Files on your Mac stay where they are." |

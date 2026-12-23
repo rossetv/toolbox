@@ -36,6 +36,21 @@ final class QueueRowSpeechTests: XCTestCase {
         XCTAssertTrue(removed, "removing is still offered, by name")
     }
 
+    func testALockedRowOffersItsPasswordFieldAndSaysWhyOneWasRefused() {
+        var entered = false
+        var descriptor = Descriptor(meta: "", trailing: .problem(button: nil, link: action("Skip")))
+        descriptor.password = .init(refusal: "That password didn’t open this file.")
+
+        let speech = QueueRowsView.speech(for: descriptor, hasResult: false, remove: {},
+                                          enterPassword: { entered = true })
+
+        XCTAssertNil(speech.open)
+        XCTAssertEqual(speech.actions.map(\.title), ["Enter password", "Skip", "Remove"])
+        XCTAssertTrue(speech.value.contains("didn’t open this file"), speech.value)
+        speech.actions.first?.run()
+        XCTAssertTrue(entered)
+    }
+
     func testPressingAFinishedRowOpensItsResult() {
         var opened = false
         let done = QueueRowsView.speech(
