@@ -27,8 +27,8 @@ enum ScanTextLayer {
     }
 
     /// The page's text for the upright page that is rebuilt from it. Empty when the page has none.
-    /// Nil when it cannot be carried over faithfully: a character the WinAnsi layer would lose, or a
-    /// word without a place.
+    /// Nil when it cannot be carried over faithfully: a character that is unreadable or reads from
+    /// right to left, or a word without a place.
     ///
     /// Leaves `page` with a crop box as large as its media box: PDFKit's copy of a page shares it.
     static func text(on page: PDFPage) -> [TurnedText]? {
@@ -86,7 +86,7 @@ enum ScanTextLayer {
             var words: [Word] = []
             for range in ranges {
                 let word = all.substring(with: range)
-                guard !PDFWriter.winAnsiWouldLose(word), let place = box(range) else { return nil }
+                guard canBeWritten(word), let place = box(range) else { return nil }
                 // Some files hold their text twice. Set twice again, readers would run the two together.
                 if places[word, default: []].contains(where: { isSamePlace($0, place) }) { continue }
                 places[word, default: []].append(place)
@@ -100,7 +100,7 @@ enum ScanTextLayer {
                              angle: firstWord.angle)
             // One run a line is smaller, and it is exact for a line set in one stretch of Helvetica,
             // as this app writes them. Other layers are carried word by word.
-            let pieces = holds(words, in: whole) ? [whole] : words
+            let pieces = !BlankFont.needs(whole.text) && holds(words, in: whole) ? [whole] : words
             for (index, piece) in pieces.enumerated() {
                 // Without the space, readers join words that lie close together.
                 let run = run(piece, trailing: index < pieces.count - 1 ? " " : "",
@@ -114,6 +114,18 @@ enum ScanTextLayer {
             }
         }
         return text.isEmpty ? nil : text
+    }
+
+    /// False for what stands in for letters that could not be read, and for scripts written from right
+    /// to left: readers give those in reading order, against the direction they are set in.
+    private static func canBeWritten(_ word: String) -> Bool {
+        !word.contains("\u{2022}\u{2022}") && word.unicodeScalars.allSatisfy {
+            switch $0.value {
+            case 0..<0x20, 0xFFFD, 0x590...0x8FF, 0x200F, 0xFB1D...0xFDFF, 0xFE70...0xFEFF,
+                 0x10800...0x10FFF, 0x1E800...0x1EFFF: return false
+            default: return true
+            }
+        }
     }
 
     private static func isSamePlace(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -159,21 +171,23 @@ enum ScanTextLayer {
     /// at half its size a character.
     private static func run(_ word: Word, trailing: String, on page: CGSize) -> PositionedText {
         let natural = max(naturalWidth(word.text), .leastNormalMagnitude)
-        let size = word.box.height / (CTFontGetAscent(helvetica) + CTFontGetDescent(helvetica))
+        let size = word.box.height / (ascent + descent)
         let text = word.text + trailing
         let guessed = CGFloat(text.count) * 0.5 * (word.box.width / natural)
         return PositionedText(text: text, boundingBox: CGRect(
             x: word.box.minX / page.width,
-            y: (word.box.minY + size * CTFontGetDescent(helvetica)) / page.height,
+            y: (word.box.minY + size * descent) / page.height,
             width: guessed / page.width,
             height: size / page.height))
     }
 
     /// One point tall, so that its measures are fractions of the font size.
     private static let helvetica = CTFontCreateWithName("Helvetica" as CFString, 1, nil)
+    static let ascent = CTFontGetAscent(helvetica), descent = CTFontGetDescent(helvetica)
 
-    /// The width of `text` in Helvetica at one point.
+    /// The width at one point of `text`, all in the font that is written for it.
     private static func naturalWidth(_ text: String) -> CGFloat {
+        guard !BlankFont.needs(text) else { return CGFloat(text.unicodeScalars.count) * BlankFont.characterWidth }
         let characters = Array(text.utf16)
         var glyphs = [CGGlyph](repeating: 0, count: characters.count)
         CTFontGetGlyphsForCharacters(helvetica, characters, &glyphs, characters.count)

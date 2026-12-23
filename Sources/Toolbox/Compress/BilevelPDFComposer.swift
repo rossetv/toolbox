@@ -48,12 +48,15 @@ enum BilevelPDFComposer {
         /// A page whose size is non-finite or not strictly positive — clamping it (the old
         /// behaviour) silently changed the geometry instead of catching the degenerate input.
         case invalidPageSize(CGSize)
-        /// A page's content stream held a scalar outside ISO Latin-1 — unreachable, since the
-        /// recompose path declines a non-WinAnsi OCR layer before it reaches the composer.
+        /// A page's content stream held a scalar outside ISO Latin-1 — unreachable, since such text
+        /// is written as codes of the blank font.
         case textNotLatin1
+        /// The text holds more different characters than one font has codes for.
+        case tooManyCharacters
     }
 
-    static func compose(pages: [Page]) throws -> Data {
+    /// - Parameter details: what the source says about itself, which the new document says too.
+    static func compose(pages: [Page], details: SourceDetails? = nil) throws -> Data {
         guard !pages.isEmpty else { throw Failure.noPages }
 
         var out = Data()
@@ -75,16 +78,22 @@ enum BilevelPDFComposer {
         let hasText = pages.contains { !$0.text.isEmpty }
         let fontObject = hasText ? firstPageObject + pages.count * 3 : 0
         let fontResource = "F0"
-        let kids = (0..<pages.count).map { "\(firstPageObject + $0 * 3) 0 R" }.joined(separator: " ")
+        // Text outside Latin-1 has a font of its own, in the objects after that one.
+        let otherText = pages.flatMap(\.text).flatMap(\.runs).map(\.text).filter(BlankFont.needs)
+        guard let blankFont = BlankFont(for: otherText) else { throw Failure.tooManyCharacters }
+        let blankFontObject = fontObject + 1
+        let blankFontResource = "F1"
+        let pageObjects = pages.indices.map { firstPageObject + $0 * 3 }
+        let kids = pageObjects.map { "\($0) 0 R" }.joined(separator: " ")
 
         beginObject(1)
-        append("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        append("<< /Type /Catalog /Pages 2 0 R\(details?.catalog(pageObjects: pageObjects) ?? "") >>\nendobj\n")
 
         beginObject(2)
         append("<< /Type /Pages /Kids [\(kids)] /Count \(pages.count) >>\nendobj\n")
 
         for (index, page) in pages.enumerated() {
-            let pageObject = firstPageObject + index * 3
+            let pageObject = pageObjects[index]
             let contentObject = pageObject + 1
             let imageObject = pageObject + 2
 
@@ -102,10 +111,14 @@ enum BilevelPDFComposer {
             let width = Self.number(page.size.width)
             let height = Self.number(page.size.height)
 
-            let fontEntry = page.text.isEmpty ? "" : " /Font << /\(fontResource) \(fontObject) 0 R >>"
+            let boxes = boxEntries(crop: page.crop, userUnit: page.userUnit) + (details?.pageEntries[index] ?? "")
+            let needsBlankFont = page.text.contains { $0.runs.contains { BlankFont.needs($0.text) } }
+            let blankFontEntry = needsBlankFont ? " /\(blankFontResource) \(blankFontObject) 0 R" : ""
+            let fontEntry = page.text.isEmpty
+                ? "" : " /Font << /\(fontResource) \(fontObject) 0 R\(blankFontEntry) >>"
             beginObject(pageObject)
             append("""
-            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxEntries(crop: page.crop, userUnit: page.userUnit)) \
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxes) \
             /Resources << /XObject << /Im0 \(imageObject) 0 R >>\(fontEntry) >> \
             /Contents \(contentObject) 0 R >>
             endobj
@@ -116,15 +129,27 @@ enum BilevelPDFComposer {
             // on top via the shared emitter.
             var content = "q\n\(width) 0 0 \(height) 0 0 cm\n/Im0 Do\nQ\n"
             for part in page.text {
-                content += "\n" + PDFWriter.contentStream(
-                    for: part.runs,
-                    geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: part.rotation),
-                    fontResource: fontResource)
+                // In the order it was read, which is the order readers give it back in.
+                var latin: [PositionedText] = []
+                func writeLatin() {
+                    guard !latin.isEmpty else { return }
+                    content += "\n" + PDFWriter.contentStream(
+                        for: latin,
+                        geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: part.rotation),
+                        fontResource: fontResource)
+                    latin = []
+                }
+                for run in part.runs {
+                    guard BlankFont.needs(run.text) else { latin.append(run); continue }
+                    writeLatin()
+                    content += "\n" + blankFont.contentStream(for: run, on: page.size, rotation: part.rotation,
+                                                              fontResource: blankFontResource)
+                }
+                writeLatin()
             }
             // WinAnsi text carries bytes 0x80…0xFF that must be emitted **one byte each**, not
             // UTF-8-encoded — the font's `/Encoding` is WinAnsi and `/Length` counts stream bytes.
-            // Every scalar is ≤ 0xFF here (`escapePDFString` drops the rest; the recompose path
-            // declines a lossy layer upstream), so ISO Latin-1 is an exact, total mapping.
+            // Every scalar is ≤ 0xFF here (the rest is written as the blank font's codes), so ISO Latin-1 is an exact, total mapping.
             guard let contentBytes = content.data(using: .isoLatin1) else {
                 throw Failure.textNotLatin1                 // unreachable: all scalars ≤ 0xFF
             }
@@ -154,6 +179,20 @@ enum BilevelPDFComposer {
             beginObject(fontObject)
             append("\(PDFWriter.helveticaFontDictBody)\nendobj\n")
         }
+        if !otherText.isEmpty {
+            for (index, body) in blankFont.objects(from: blankFontObject).enumerated() {
+                beginObject(blankFontObject + index)
+                out.append(body)
+                append("\nendobj\n")
+            }
+        }
+
+        let information = details?.information
+        if let information {
+            beginObject(offsets.count)
+            append("\(information)\nendobj\n")
+        }
+        let infoEntry = information == nil ? "" : " /Info \(offsets.count - 1) 0 R"
 
         let objectCount = offsets.count            // includes the free object 0
         let startxref = out.count
@@ -162,7 +201,7 @@ enum BilevelPDFComposer {
         for offset in offsets.dropFirst() {
             append(xrefEntry(offset: offset))
         }
-        append("trailer\n<< /Size \(objectCount) /Root 1 0 R >>\nstartxref\n\(startxref)\n%%EOF\n")
+        append("trailer\n<< /Size \(objectCount) /Root 1 0 R\(infoEntry) >>\nstartxref\n\(startxref)\n%%EOF\n")
         return out
     }
 
@@ -175,6 +214,13 @@ enum BilevelPDFComposer {
         }
         if userUnit != 1 { entries += " /UserUnit \(number(userUnit))" }
         return entries
+    }
+
+    /// A stream object's body, packed where it can be.
+    static func packedStream(_ data: Data, extraKeys: String = "") -> Data {
+        let packed = zlib(data), body = packed ?? data
+        let filter = packed == nil ? "" : " /Filter /FlateDecode"
+        return Data("<< /Length \(body.count)\(filter)\(extraKeys) >>\nstream\n".utf8) + body + Data("\nendstream".utf8)
     }
 
     /// `data` as `/FlateDecode` reads it: Apple gives bare DEFLATE, which zlib wraps in a two-byte

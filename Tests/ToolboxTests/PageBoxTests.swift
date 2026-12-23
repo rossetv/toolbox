@@ -283,7 +283,7 @@ final class PageBoxTests: XCTestCase {
         + "AAAAAAAAAAAABAA2AAMAAQQJAAEAEgAAAAMAAQQJAAIAEgAAAAMAAQQJAAQAEgAAAAMAAQQJAAYAEgAAAEcAbAB5AHAAaABMAGUA"
         + "cwBzAAMAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAA="
 
-    private static func blankFontObjects(embedded: Bool) throws -> [(num: Int, body: Data)] {
+    static func blankFontObjects(embedded: Bool) throws -> [(num: Int, body: Data)] {
         let map = """
         /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Adobe-Identity-UCS def
         /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange
@@ -306,12 +306,14 @@ final class PageBoxTests: XCTestCase {
         ]
     }
 
+    /// A word in the blank font, `width` points wide.
+    private func blank(_ word: String, width: Double, at x: Double, _ y: Double) -> String {
+        let codes = (word + " ").utf16.map { String(format: "%04X", $0) }.joined()
+        let stretch = width / (Double(word.utf16.count) * 5) * 100
+        return "BT 3 Tr 1 0 0 1 \(x) \(y) Tm /F0 10 Tf \(stretch) Tz [ <\(codes)> ] TJ ET\n"
+    }
+
     func testWordsInABlankFontStayPut() async throws {
-        func blank(_ words: String, width: Double, at x: Double, _ y: Double) -> String {
-            let codes = (words + " ").utf16.map { String(format: "%04X", $0) }.joined()
-            let stretch = width / (Double(words.count) * 5) * 100
-            return "BT 3 Tr 1 0 0 1 \(x) \(y) Tm /F0 10 Tf \(stretch) Tz [ <\(codes)> ] TJ ET\n"
-        }
         let overlay = blank("hidden", width: 40, at: 90, 700) + blank("RIVER", width: 38, at: 150, 400)
             + blank("little", width: 22, at: 194, 400) + blank("stone", width: 27, at: 150, 380)
         for embedded in [true, false] {
@@ -327,6 +329,56 @@ final class PageBoxTests: XCTestCase {
                 assertSamePlaces(before, try words(onlyPage(output)), name)
                 XCTAssertTrue(try allWords(output).allSatisfy { ["hidden", "RIVER", "little", "stone"].contains($0.text) }, name)
             }
+        }
+    }
+
+    // MARK: - Characters outside Latin-1
+
+    private static let otherWords = ["\u{201C}RIVER\u{201D}", "stone\u{2014}bridge", "\u{20AC}12\u{2026}", "na\u{EF}ve",
+                                     "\u{153}uvre\u{2019}s", "\u{17D}i\u{17E}ek", "\u{440}\u{435}\u{43A}\u{430}", "\u{6A4B}\u{6881}"]
+
+    private func scanOfOtherWords(_ words: [String] = PageBoxTests.otherWords) throws -> URL {
+        let overlay = words.enumerated().map { index, word in
+            blank(word, width: 50, at: index % 2 == 0 ? 90 : 143, 650 - Double(index / 2) * 30)
+        }.joined()
+        return try scan(overlay: overlay, fontObjects: Self.blankFontObjects(embedded: true))
+    }
+
+    func testCharactersOutsideLatinOneStayPutAndDoNotStopARebuild() async throws {
+        let input = try scanOfOtherWords()
+        XCTAssertEqual(try words(onlyPage(input)).map(\.text), Self.otherWords, "the made-up page must hold its words")
+        try await assertWordsStay(in: input, count: Self.otherWords.count, rebuilt: true)
+    }
+
+    /// Ghostscript reads the rebuilt page twice over: when it is compressed again, and as text.
+    func testOtherReadersFindCharactersOutsideLatinOne() async throws {
+        let (_, output) = try await compress(scanOfOtherWords(), .balanced, ghostscript: false)
+        let rebuilt = try XCTUnwrap(PDFDocument(url: output))
+        for word in Self.otherWords {
+            XCTAssertEqual(rebuilt.findString(word, withOptions: .literal).count, 1, word)
+        }
+
+        let folder = output.deletingLastPathComponent().canonical, source = output.canonical
+        func run(_ device: String, to name: String) async throws -> URL {
+            let result = folder.appendingPathComponent(name)
+            let end = try await GhostscriptRunner().run(
+                arguments: ["-sDEVICE=\(device)", "-sOutputFile=\(result.path)", source.path],
+                readPaths: [source], writePaths: [folder], onProgress: nil)
+            XCTAssertEqual(end.exitCode, 0, end.stderr)
+            return result
+        }
+        let rewritten = try await run("pdfwrite", to: "rewritten.pdf")
+        assertSamePlaces(try words(onlyPage(output)), try words(onlyPage(rewritten)), "Ghostscript's copy")
+        let text = try await String(contentsOf: run("txtwrite", to: "read.txt"), encoding: .utf8)
+        for word in Self.otherWords { XCTAssertTrue(text.contains(word), "\(word) in \(text)") }
+    }
+
+    /// The scan is left to Ghostscript, here a copy of it, which saves nothing.
+    func testTextThatCannotBeWrittenAgainIsNotGuessed() async throws {
+        for word in ["\u{5D2}\u{5E9}\u{5E8}", "lost\u{FFFD}letter"] {
+            let (outcome, output) = try await compress(scanOfOtherWords(["RIVER", word]), .balanced, ghostscript: false)
+            guard case .noGain = outcome.compress else { return XCTFail("\(word): \(outcome)") }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path), word)
         }
     }
 }
