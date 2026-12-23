@@ -14,7 +14,7 @@ Click the arrow on **Compress**. Each choice shows the size to expect before you
 
 A file that can't be made smaller is left alone. To treat one file differently, point at its row and click the gear.
 
-The smaller file keeps the document's language, viewer settings and attached files. If an attached file would be lost, your PDF is left alone.
+The smaller file keeps the document's language, how it opens and is shown, and the files attached to the document. If one of those files would be lost, your PDF is left alone.
 
 ## Choose how a colour scan looks
 
@@ -40,6 +40,7 @@ Only Latin letters can be added for now, so a page in Chinese, for example, stay
 | Moved or renamed since you added it | **Locate…** |
 | This file can't be read as a PDF | **Skip** |
 | This copy's form fields can't be filled in any more | Use your original to fill in the form. |
+| Has files attached that compressing would lose | To still make it searchable, turn **Compress** off and **OCR** on. |
 | Toolbox was moved or changed | Quit Toolbox and open it again. |
 
 Open a second copy of Toolbox while one is running and it passes your PDFs to the first, then quits. If it can't, it tells you.

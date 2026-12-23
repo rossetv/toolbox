@@ -70,7 +70,8 @@ output re-validation, and the hand-written PDF incremental-update writer. Both
 - `OutputValidator.validate` compares each sampled output page's ink ratio against the
   **same input page's** ink ratio (not an absolute floor) — a legitimately sparse page
   (a few lines, wide margins) would otherwise be falsely rejected; pages with no real
-  input content (`inInk < contentFloor = 0.02`) are skipped entirely.
+  input content (`inInk < contentFloor = 0.005`) skip that comparison but are still
+  checked for flooding (`floodedInkCeiling`).
 - `PDFWriter.appendTextLayer` never rewrites the original bytes — it only appends new
   objects, a new classic xref section, and a trailer with `/Prev` pointing at the
   previous `startxref`. The original page's image XObject streams are untouched, so
