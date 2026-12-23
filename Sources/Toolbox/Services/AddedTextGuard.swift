@@ -96,11 +96,12 @@ struct AddedTextGuard {
 
     private var hasRoom: Bool { seen.count + seenArrays.count <= containerLimit }
 
-    /// Call before reading an array of `count` entries from one file. False past the limit.
-    private mutating func canRead(_ count: Int) -> Bool {
+    /// Takes what reading an array of `count` entries from one file costs from `left`. Call it
+    /// before the read: false, with nothing taken, when there is not that much left.
+    static func canRead(_ count: Int, within left: inout Int) -> Bool {
         let (work, overflow) = count.multipliedReportingOverflow(by: count)
-        guard !overflow, work <= arrayWorkLeft else { return false }
-        arrayWorkLeft -= work
+        guard !overflow, work <= left else { return false }
+        left -= work
         return true
     }
 
@@ -123,7 +124,8 @@ struct AddedTextGuard {
             case let .array(before, after):
                 let count = CGPDFArrayGetCount(before)
                 // Both files' arrays are read.
-                guard CGPDFArrayGetCount(after) == count, canRead(count), canRead(count),
+                guard CGPDFArrayGetCount(after) == count, Self.canRead(count, within: &arrayWorkLeft),
+                      Self.canRead(count, within: &arrayWorkLeft),
                       compare(before, after, count: count) else { return false }
             }
         }
@@ -164,7 +166,7 @@ struct AddedTextGuard {
             var array: CGPDFArrayRef?
             if CGPDFObjectGetValue(object, .array, &array), let array {
                 let count = CGPDFArrayGetCount(array)
-                guard canRead(count) else { return false }
+                guard Self.canRead(count, within: &arrayWorkLeft) else { return false }
                 for index in 0..<count {
                     var stream: CGPDFObjectRef?
                     guard CGPDFArrayGetObject(array, index, &stream), let stream else { return false }
@@ -177,7 +179,7 @@ struct AddedTextGuard {
         var array: CGPDFArrayRef?
         guard CGPDFDictionaryGetArray(after, "Contents", &array), let array,
               CGPDFArrayGetCount(array) == streams.count + 1,
-              canRead(streams.count + 1) else { return false }
+              Self.canRead(streams.count + 1, within: &arrayWorkLeft) else { return false }
         for (index, stream) in streams.enumerated() {
             var kept: CGPDFObjectRef?
             guard CGPDFArrayGetObject(array, index, &kept), let kept,
@@ -332,7 +334,7 @@ struct AddedTextGuard {
             }
             let count = CGPDFArrayGetCount(kids)
             nodes += count
-            guard nodes <= Self.maxContainers, canRead(count) else { return nil }
+            guard nodes <= Self.maxContainers, Self.canRead(count, within: &arrayWorkLeft) else { return nil }
             for index in (0..<count).reversed() {
                 var kid: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(kids, index, &kid), let kid else { return nil }

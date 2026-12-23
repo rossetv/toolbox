@@ -105,4 +105,25 @@ final class PageOrderTests: XCTestCase {
             XCTAssertTrue(none.keepsAttachedFiles(of: source), entry)
         }
     }
+
+    // MARK: a search given up, as one through very long arrays is before macOS 26
+
+    /// An array of 100 entries, which costs 10,000 to read.
+    private static let longList = "/PieceInfo [\(String(repeating: "0 ", count: 100))]"
+
+    func testAResultIsRefusedAsUnsafeWhereItsFilesCannotBeSearchedFor() throws {
+        let file = try Self.associating(page: Self.longList)
+        XCTAssertTrue(try OutputValidator(maxSearchWork: 20_000).validate(input: file, output: file))
+        XCTAssertThrowsError(try OutputValidator(maxSearchWork: 5_000).validate(input: file, output: file)) {
+            guard case CompressError.validationFailed = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
+    /// The answer also words why a result was refused, so it must not blame files never looked for.
+    func testASearchGivenUpNamesNoLostFile() throws {
+        let none = try XCTUnwrap(PDFDocument(url: Self.associating()))
+        let source = try XCTUnwrap(PDFDocument(url: Self.associating(page: "/AF 6 0 R \(Self.longList)")))
+        XCTAssertFalse(none.keepsAttachedFiles(of: source, maxSearchWork: 20_000))
+        XCTAssertTrue(none.keepsAttachedFiles(of: source, maxSearchWork: 5_000))
+    }
 }

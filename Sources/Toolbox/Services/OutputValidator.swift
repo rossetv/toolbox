@@ -25,9 +25,11 @@ struct AttachmentTooLargeError: LocalizedError {
 /// input: lossy compression legitimately changes appearance.
 struct OutputValidator {
     let service: PDFService
+    private let maxSearchWork: Int
 
-    init(service: PDFService = PDFService()) {
+    init(service: PDFService = PDFService(), maxSearchWork: Int = PDFDocument.maxSearchWork) {
         self.service = service
+        self.maxSearchWork = maxSearchWork
     }
 
     /// - Parameter password: opens both files. Without one, neither may need one. Whether the lock is
@@ -42,7 +44,7 @@ struct OutputValidator {
               !(PDFDocument.isLinearised(output) && outputDoc.hasMisplacedPages()) else {
             return false
         }
-        if !outputDoc.keepsAttachedFiles(of: inputDoc) {
+        if try !outputDoc.hasEveryAttachedFile(of: inputDoc, maxSearchWork: maxSearchWork) {
             guard inputDoc.canCompareAttachedFiles() else { throw AttachmentTooLargeError() }
             return false
         }
