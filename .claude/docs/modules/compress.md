@@ -80,8 +80,10 @@ and drives the batch UI.
   edge, so a mark shows between the lines of a text too. Five touching cells that turn white
   but are darker than the paper within three cells of them decline the document. The limit is
   4 levels, more on a grainy page, and twice that with paper on one side only, as light falls
-  off toward a gutter. The blank white around a scan and a line along the sheet's edge are no
-  marks. It runs on every page, unlike `OutputValidator`, and a false alarm costs bytes,
+  off toward a gutter. No marks: a thin line or a shadow fading inwards that runs the whole of
+  one side of the page, and the blank white page or lighter scanner lid around a sheet. A sheet
+  clear of every edge on a lid that is not white, or on a darker lid, still declines, as it
+  could be a tinted panel. It runs on every page, unlike `OutputValidator`, and a false alarm costs bytes,
   never the file.
 - **`CCITTEncoder` uses no native/bespoke codec** — it asks ImageIO for a TIFF with
   `Compression = 4` and parses just enough of the baseline TIFF structure back out to
