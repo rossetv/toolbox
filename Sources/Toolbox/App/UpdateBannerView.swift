@@ -15,6 +15,9 @@ struct UpdateBannerView: View {
     /// Where the version the person dismissed for good is kept, so a newer release raises the
     /// banner again.
     static let dismissKey = "bannerDismissed"
+    /// Posted when the person checks for an update and there is one. A banner already up has no
+    /// change of its own to speak of, so it says its words again.
+    static let askedFor = Notification.Name("updateAskedFor")
 
     /// Caps the content's width, so the button stays near the words on a wide window.
     private static let contentWidth: CGFloat = 852
@@ -205,10 +208,16 @@ struct UpdateBannerView: View {
         .onChange(of: updater.phase) { _, phase in
             if !phase.isActiveUpdate { isCancelling = false }
         }
-        .onChange(of: Self.announcement(for: updater.phase, version: shownVersion,
-                                        isCancelling: isCancelling), initial: true) { _, words in
+        .onChange(of: spokenWords, initial: true) { _, words in
             AccessibilityNotification.Announcement(words).post()
         }
+        .onReceive(NotificationCenter.default.publisher(for: Self.askedFor)) { _ in
+            AccessibilityNotification.Announcement(spokenWords).post()
+        }
+    }
+
+    private var spokenWords: String {
+        Self.announcement(for: updater.phase, version: shownVersion, isCancelling: isCancelling)
     }
 
     /// The headline and link, with the message beside them while it fits on the line and on a

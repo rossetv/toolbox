@@ -196,11 +196,13 @@ struct ToolboxCommands: Commands {
     }
 
     @MainActor
-    private static func checkForUpdates(_ checker: UpdateChecker) {
+    @discardableResult
+    static func checkForUpdates(_ checker: UpdateChecker) -> Task<Void, Never> {
         Task { @MainActor in
             let outcome = await checker.checkNow()
             guard outcome != .available else {
                 WindowSetup.bringBack()   // the banner in it is the answer
+                NotificationCenter.default.post(name: UpdateBannerView.askedFor, object: nil)
                 return
             }
             // Not from inside this task: a modal alert there would stall the main queue.

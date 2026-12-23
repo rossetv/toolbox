@@ -143,6 +143,17 @@ final class AppMenuTests: XCTestCase {
         XCTAssertEqual(sheetCloses, 1)
     }
 
+    /// A banner already on screen has no change of its own to speak of.
+    func testCheckingForAnUpdateThatIsThereAsksTheBannerToSpeak() async {
+        let release = #"{"tag_name":"v999.0","html_url":"https://github.com/rossetv/toolbox/releases/tag/v999.0"}"#
+        let checker = UpdateChecker(fetchLatest: { Data(release.utf8) })
+        let asked = expectation(forNotification: UpdateBannerView.askedFor, object: nil)
+
+        await ToolboxCommands.checkForUpdates(checker).value
+
+        await fulfillment(of: [asked], timeout: 1)
+    }
+
     func testCloseTakesTheSheetFirstAndTheWindowNext() {
         let menu = AppMenu(openedFiles: OpenedFiles())
         let window = ClosableWindow()
