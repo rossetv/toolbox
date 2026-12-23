@@ -20,10 +20,10 @@ presets, content classification, and size estimates. No behaviour, no I/O.
 | File | Role |
 |------|------|
 | `Sources/Toolbox/Models/ToolJob.swift` | `ToolJob` — one queued file: id, url (mutable for `ToolQueue.rebind(_:to:)` alone), `state`, `resultURL`, `alternateURL` (the retained variant), `estimate`, `mrcReport` (spec §6 debugging record) |
-| `Sources/Toolbox/Models/JobOutcome.swift` | The pass's result vocabulary: `RowOutcome` (the compound per-file result — `originalBytes`/`finalBytes`, a `CompressOutcome?` and an `OCROutcome?` side by side, `shippedVariant`, `runnerUp`), `CompressOutcome` (compressed/noGain/skipped), `OCROutcome` (added/alreadySearchable/tooFaint/cancelled/failed), `RetainedVariant`, `RowProblem` (locked/missing/unreadable/compressFailed) + `JobState` (queued/analysing/running/done/failed) |
+| `Sources/Toolbox/Models/JobOutcome.swift` | The pass's result vocabulary: `RowOutcome` (the compound per-file result — `originalBytes`/`finalBytes`, a `CompressOutcome?` and an `OCROutcome?` side by side, `shippedVariant`, `runnerUp`), `CompressOutcome` (compressed/noGain/skipped), `OCROutcome` (added/alreadySearchable/tooFaint/cancelled/failed), `RetainedVariant`, `RowProblem` (locked/missing/unreadable/notAllowed/compressFailed/compressTimedOut) + `JobState` (queued/analysing/running/done/failed) |
 | `Sources/Toolbox/Models/CompressPreset.swift` | `CompressPreset` (maximumQuality/balanced/smallestSize) — `gsArguments()` builds the tuned gs flag set |
 | `Sources/Toolbox/Models/PDFContentType.swift` | `PDFContentType` (bornDigital/mixedColour/scanColour/scanBilevel) |
-| `Sources/Toolbox/Models/SizeEstimate.swift` | `SizeEstimate` (predictedBytes, `Confidence`) |
+| `Sources/Toolbox/Models/SizeEstimate.swift` | `SizeEstimate` (predictedBytes) |
 
 ## Invariants
 

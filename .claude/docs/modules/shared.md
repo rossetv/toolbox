@@ -25,7 +25,7 @@ bridge, and the performance-core count.
 | `Sources/Toolbox/Shared/FileNaming.swift` | `FileNaming.output(for:suffix:folder:reserving:)` — collision-free `<name>-<suffix>.pdf` naming |
 | `Sources/Toolbox/Shared/CanonicalPath.swift` | `URL.canonical` / `URL.canonicalPath` — C `realpath`-based canonicalisation |
 | `Sources/Toolbox/Shared/SystemInfo.swift` | `SystemInfo.performanceCoreCount` — `hw.perflevel0.logicalcpu` via `sysctlbyname` |
-| `Sources/Toolbox/Shared/FilePicker.swift` | `FilePicker.choosePDFs()` / `.chooseFolder()` — `NSOpenPanel`-based file/folder selection |
+| `Sources/Toolbox/Shared/FilePicker.swift` | `FilePicker.choosePDFs()` / `.chooseFolder(message:prompt:)` — `NSOpenPanel`-based file/folder selection |
 
 ## Invariants
 

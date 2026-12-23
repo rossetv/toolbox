@@ -64,7 +64,7 @@ styling inline; nothing here depends on `ToolJob`/`CompressPreset`/view-model st
   **Not fully verified**: a key-code probe in this repo's UI-automation environment showed
   ordinary keys reaching a monitor of this kind while keyCode 53 never arrived from either a
   CGEvent driver or System Events — wants a check by hand.
-- **`PopoverChrome`'s window is pinned to the plain (non-vibrant) appearance**
+- **`PopoverChrome`'s window is pinned to a non-vibrant appearance** (high-contrast under Increase Contrast)
   (`NonVibrantWindowAppearance`, an `NSViewRepresentable`): a `.popover`'s host window comes up
   `NSAppearanceNameVibrantDark`/`VibrantLight` by default, and AppKit resolves native control colours
   (e.g. a `Toggle`) against that vibrancy — the visible casualty was the per-file popover's OCR
@@ -90,7 +90,8 @@ styling inline; nothing here depends on `ToolJob`/`CompressPreset`/view-model st
 - **`VariantCard` carries no `action`/`Button`** — the scan-choice cards are the one
   place in the design with neither a pointer cursor nor a hover style; `isSelected`
   drives the ring/tint only, and the choice is made by the sheet's footer buttons.
-- `pointingHandCursor()` uses `.continuousHover`, not `.onHover`: a single `set()` on hover-in
+- `pointingHandCursor()` shows no hand on a disabled view (put `.disabled` after it). It uses
+  `.continuousHover`, not `.onHover`: a single `set()` on hover-in
   survives only until AppKit next re-evaluates its cursor rects, and any view-tree change does
   that — hovering a queue row's name used to insert the row's gear/× buttons on hover, which put
   the arrow straight back with the pointer never having left. Re-asserting per move (empirically

@@ -117,12 +117,12 @@ Surfaces are flat. Only these have a shadow:
 | Secondary button | black 18%, radius 1.5, y 0.5 | 0.5px `stroke`, inset |
 | Thumbnail | one tight, one wide and soft | none |
 
-**Keyboard focus is the system's ring**, on everything you can press. A row only shapes it to its corners; draw no second one.
+**Keyboard focus is the system's ring** on what you can press. A row only shapes it to its corners; draw no second one. Some controls draw their own 2px `accent` ring instead: the password field, "Find a file", Change quality's cards and file rows, and Compare's line.
 
 - Focus from the keyboard always shows it.
 - Focus from a click never does: give the control `.clearsClickFocus()`, not its own `@FocusState`.
 - Focus the system assigns by itself is cleared by `WindowSetup.installStrayFocusClear(on:)`.
-- Don't use `.focusEffectDisabled()`. It hides the ring from people who need it.
+- Use `.focusEffectDisabled()` only where the control draws its own ring. Alone, it hides focus from people who need it.
 
 ## 7. Do and don't
 

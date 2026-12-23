@@ -29,6 +29,7 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | OCR popover — footnote | "Pages that already contain text are left alone." |
 | Per-file settings — subtitle | "Overrides just this file" |
 | Per-file settings — sharp text toggle | "Sharp text" / off: "Real paper only" |
+| Per-file settings — OCR while Compress is off | "Stays on while Compress is off" |
 | Per-file settings — reset override | "Reset override" (shown only while the row overrides something) |
 | Per-file settings — override note | "Its own settings" / "One file has its own settings, so its estimate differs from the batch." |
 | Working — footer | "Toolbox works several files at once on your Mac's fastest cores." (§11 divergence) |
@@ -67,8 +68,8 @@ The exact words the app uses. This is §10 of [DESIGN.md](../../DESIGN.md), and 
 | Problems — moved/renamed | "Moved or renamed since you added it" |
 | Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
 | Problems — no permission | "Toolbox isn't allowed to open this file. Check its permissions." |
-| Problems — the save folder refused | "Choose Folder…", tooltip "Saves the whole list there, and tries this file again." |
-| Folder panel | "Choose where to save the files in this list." / "Use Folder" |
+| Problems — the save folder refused | "Choose Folder…", tooltip "Choose another folder for the files that couldn't be saved. Finished files stay where they are." |
+| Folder panel | "Choose where to save the files not saved yet. Finished files stay where they are." / "Use Folder" |
 | File menu | "Change Quality…" |
 | Row, on the keyboard | "Show in Finder" (⇧⌘R) |
 | Row menu — remove | "Remove from List" / "Files on your Mac stay where they are." |

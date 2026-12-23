@@ -17,7 +17,7 @@ is no history. A batch whose folder has gone says "Folder not found".
 The content area tints `accent` at 5%; an inset dashed 2px `accent` ring (`row` radius)
 pulses opacity 0.55→1→0.55 over 1.8s. A fan of mock PDF pages floats mid-window — count
 mirrors the drag (1, 2, 3, or 3 + "+N" badge) — entering with a stagger then looping a
-float. Headline: "Drop {n} PDFs" in `accent`; subtitle "Nothing runs until you press
+float. Headline: "Drop {n} PDFs" in `link`; subtitle "Nothing runs until you press
 Start." (`textSecondary`).
 
 ## 03 — Ready
@@ -39,10 +39,12 @@ waiting for its password is neutral, with a lock (10).
 
 Files that are not PDFs are never taken. A small capsule says so for 5 seconds, at the foot of
 the empty screen's centre or of the list, and moves nothing: "Only PDFs can be added", plus
-". {n} files were left out." when others were taken.
+". {n} files were left out." when others were taken. Each addition counts its own, and the
+drop hint hides while the capsule shows.
 
 The File menu holds Add Files (⌘O), Start (⌘↩), Cancel (⌘.), Clear List (⇧⌘K), Change Quality…
-(→ 07) and Recent Batches (⌘Y). A sheet turns them off, and the update banner too.
+(→ 07) and Recent Batches (⌘Y). A sheet turns them off, and the update banner too. While an alert
+or a file panel is up, they, About and ⌘W do nothing.
 
 ## 04 — Quality popover
 
@@ -63,7 +65,7 @@ shows a dash for the other two until then. The words are those of the cards in 0
 ## 04b — OCR popover
 
 Chip reads "OCR · {language} ⌄". `PopoverChrome` (350pt): `sectionLabel` "LANGUAGE ON THE
-PAGE" + a `DropdownRow` ("Automatic", then a curated list; English default), `sectionLabel` "HOW CAREFULLY TO
+PAGE" + a `DropdownRow` ("Automatic", the default, then a curated list), `sectionLabel` "HOW CAREFULLY TO
 READ" + a `SegmentedRow` (Fast/Accurate, Accurate default), a caption "Accurate takes
 about three times as long and is worth it for handwriting, faint fax paper and small
 print.", a hairline, and the footnote "Pages that already contain text are left alone."
@@ -77,7 +79,8 @@ rendered, whether or not this row has left the batch, so the popover's height ne
 as the quality segments are clicked. Two `ToggleRow`s: "Sharp text" (default
 ON — a scan is rebuilt unless the user opts out; off reads "Real paper only") and "Read the
 text (OCR)" (state line names language +
-accuracy; stays on and disabled while Compress is off). Footer: "Estimate **{size}**" left, a `LinkButton` "Reset override" right
+accuracy; while Compress is off it stays on and disabled, with a dimmed title and "Stays on while
+Compress is off"). Footer: "Estimate **{size}**" left, a `LinkButton` "Reset override" right
 (clears them). That link is drawn only while the row actually overrides something — hidden,
 never removed, so the popover's height stays put. A field that says exactly what the batch
 says is not an override: setting a row's quality back to the batch's preset (or its OCR
@@ -119,7 +122,8 @@ semibold `text`). "Clear" empties the whole list, on a ready list too; no file i
 | Nothing to do | grey "−" | "Nothing needed doing" |
 | Some left out | green check if only skipped, amber "!" if any failed | "{n} of {m} files done" |
 | Every file skipped | amber "!" | "{n} files skipped" |
-| No new file, one waiting for its password | red triangle | "{n} files need a look" |
+| Only files waiting for a password left (and any skipped) | none, as before the run | the ready header, with "needs a password" |
+| No new file, none failed, a password waited for beside files that needed nothing | amber "!" | "{n} files need a look" |
 | No new file, one or more with a note | amber "!" (red triangle if any failed) | "Nothing new was made", or "{n} files need a look" |
 | Every file failed | red triangle | "This file couldn't be done" / "None of the {n} files could be done" |
 | Stopped | grey pause | "Stopped after {n} of {m} files" |
@@ -250,8 +254,8 @@ the tick box of 08 or the `⋯` menu (§9 06).
 ## 10 — Problems
 
 Not a screen of its own: files that need a look rise to the top of 06, under "{n} need a
-look", each tinted `danger` 7% with its reason and its way out. A locked file not yet tried is not
-tinted: it has a grey lock, and VoiceOver says "Waiting for a password". "Needs a password to open"
+look", each tinted `danger` 7% with its reason and its way out. A locked file, even one a run left
+locked, is not tinted: it has a grey lock, and VoiceOver says "Waiting for a password". "Needs a password to open"
 offers a `PasswordEntry` and "Skip", and reads "Opening…" while the password is tried. The
 right one turns the row ordinary, along with any other row it opens, and the row says the new
 file will have the same password (a weaker lock for an AES original). A file that opens for
@@ -259,10 +263,11 @@ anyone but limits its use has no field, and says the new file keeps those limits
 said only of a file a password opens. Neither kind can take text, which the row says before
 Start, and its settings offer neither sharp text nor OCR.
 No password is taken during a run. A file that cannot be read, or that Toolbox isn't allowed to
-open, offers "Skip"; a moved file
+open, offers "Skip" ("Try Again" too if a run found it out); a moved file
 offers "Locate…" and "Skip"; any other failure offers "Try Again" and "Skip" (not a lost version switch, whose
 message says where the file is). Where the save folder refused the file, "Choose Folder…" takes
-"Try Again"'s place: it saves the whole list there and tries again. "Locate…" and "Try Again" run the file at once
+"Try Again"'s place: the panel it opens holds the app until answered, the files not saved yet go
+to the chosen folder, and every file the old one refused is tried again. Finished files stay. "Locate…" and "Try Again" run the file at once
 when nothing else is waiting in a list that has run; otherwise it joins "ready to start".
 A skipped row reads "Skipped. The original hasn't been changed." with "Undo". Any row can be
 removed while nothing is working on it.
@@ -292,7 +297,8 @@ hung. Then it stops at "Version {version} is ready to install" with "Restart to 
 cannot replace itself the button is "Download…" and opens the release page; a failure reads "Version
 {version} wasn't installed", with its reason. The banner keeps one height while it works, and
 changing percentages never move what is beside them. Under Reduce Motion the sweep and glow stop and
-the fill still moves. VoiceOver hears it arrive and each step, not each percent.
+the fill still moves. VoiceOver hears it arrive and each step, not each percent,
+and hears it again when "Check for Updates…" finds that version.
 **About** (`⋯` menu and app menu): `SheetChrome` (330pt) — the app icon at 84pt (same
 parallax), "Toolbox" (19/semibold), "Version {version} · macOS 14 or later" (12.5,
 `textTertiary`), "Compress PDFs and make scans searchable. / Free forever, entirely on your
