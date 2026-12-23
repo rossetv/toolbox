@@ -1619,6 +1619,28 @@ final class QueueAdmissionTests: XCTestCase {
         try await waitUntil(timeout: 5) { model.notPDFNotice == nil }
     }
 
+    func testEachAdditionIsCountedOnItsOwnAndEveryRejectionIsTold() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        model.additionGap = .milliseconds(50)
+        let letter = URL(fileURLWithPath: "/files/letter.txt")
+
+        model.add([letter])
+        XCTAssertEqual(model.notPDFRejections, 1)
+
+        try await Task.sleep(for: .milliseconds(100))
+        model.add([env.input])
+
+        XCTAssertEqual(model.notPDFNotice, "Only PDFs can be added", "nothing was left out of this one")
+        XCTAssertEqual(model.notPDFRejections, 1)
+
+        try await Task.sleep(for: .milliseconds(100))
+        model.add([letter])
+
+        XCTAssertEqual(model.notPDFNotice, "Only PDFs can be added")
+        XCTAssertEqual(model.notPDFRejections, 2, "the same words, said again")
+    }
+
     func testOnlyALockedFileNotYetTriedIsWaitingForItsPassword() async throws {
         let env = try HeavyEnv()
         let model = env.model

@@ -141,9 +141,14 @@ final class QueueViewModel: ObservableObject {
     @Published private(set) var loadError: String?
     /// Says that files which are not PDFs were left out of what was just added; it goes by itself.
     @Published private(set) var notPDFNotice: String?
+    /// Goes up each time the line is said anew, so that the same words twice can be said twice.
+    @Published private(set) var notPDFRejections = 0
     var noticeDuration = Duration.seconds(5)
-    /// Counted across calls to `add`, as a drop hands its files over one at a time.
+    /// Calls to `add` closer together than this are one addition, as a drop hands its files over
+    /// one at a time.
+    var additionGap = Duration.seconds(1)
     private var arrivals = (taken: 0, leftOut: 0)
+    private var lastArrival = ContinuousClock.now
     private var noticeTask: Task<Void, Never>?
     /// Rows whose new file was refused by the folder it was meant for.
     private var refusedByFolder: Set<ToolJob.ID> = []
@@ -1720,16 +1725,21 @@ final class QueueViewModel: ObservableObject {
 
     private func noteArrivals(taken: Int, leftOut: Int) {
         guard taken + leftOut > 0 else { return }
+        let now = ContinuousClock.now
+        if now - lastArrival >= additionGap { arrivals = (0, 0) }
+        lastArrival = now
         arrivals.taken += taken
         arrivals.leftOut += leftOut
-        if arrivals.leftOut > 0 {
-            var line = "Only PDFs can be added"
-            if arrivals.taken > 0 {
-                let were = arrivals.leftOut == 1 ? "was" : "were"
-                line += ". \(QueueByteFormat.count(arrivals.leftOut, "file")) \(were) left out."
-            }
-            notPDFNotice = line
+        guard arrivals.leftOut > 0 else { return }
+        var line = "Only PDFs can be added"
+        if arrivals.taken > 0 {
+            let were = arrivals.leftOut == 1 ? "was" : "were"
+            line += ". \(QueueByteFormat.count(arrivals.leftOut, "file")) \(were) left out."
         }
+        // A PDF of the same addition changes the words; a later one leaves the line alone.
+        guard leftOut > 0 || line != notPDFNotice else { return }
+        notPDFNotice = line
+        notPDFRejections += 1
         noticeTask?.cancel()
         noticeTask = Task { [weak self, noticeDuration] in
             try? await Task.sleep(for: noticeDuration)
