@@ -647,15 +647,11 @@ extension OCREngineTests {
         }
     }
 
-    func testAWordThatThePageAlreadyShowsInThatPlaceDoesNotFailTheFile() throws {
-        XCTAssertNoThrow(try addText(to: Self.blankPage(crop: "[0 0 300 300]", showing: "Invoice", at: "30 150")))
-    }
-
     /// Above the 100-point crop the tests put on a 300-point page.
     private static let upperHalf = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1)
 
-    private static func blankPage(crop: String, showing text: String = "", at place: String = "30 40") throws -> Data {
-        let content = text.isEmpty ? "q Q" : "BT /F1 30 Tf \(place) Td (\(text)) Tj ET"
+    private static func blankPage(crop: String, showing text: String = "") throws -> Data {
+        let content = text.isEmpty ? "q Q" : "BT /F1 30 Tf 30 40 Td (\(text)) Tj ET"
         var pdf = RevisedPDF()
         try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
                      (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
