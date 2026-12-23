@@ -1143,6 +1143,14 @@ struct BatchCard: View {
     var trailingValue: (text: String, isMuted: Bool)? = nil
     let action: () -> Void
 
+    /// Lets a line of facts wrap only after a "·", so that none of them is broken in two.
+    static func unbroken(_ subtitle: String) -> String {
+        subtitle.components(separatedBy: " \u{00B7} ")
+            .map { $0.replacingOccurrences(of: " ", with: "\u{00A0}")
+                .replacingOccurrences(of: "-", with: "\u{2011}") }
+            .joined(separator: "\u{00A0}\u{00B7} ")
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
@@ -1153,7 +1161,7 @@ struct BatchCard: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
                         .lineLimit(1).truncationMode(.tail)
-                    Text(subtitle).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+                    Text(Self.unbroken(subtitle)).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
                 }
                 Spacer(minLength: Theme.Spacing.small)
                 if let trailingLink {

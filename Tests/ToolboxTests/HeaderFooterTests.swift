@@ -177,6 +177,12 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.localizedCaseInsensitiveContains("arrow") || $0.contains("+") }, tree)
     }
 
+    /// A card may wrap its line of facts, but only between them.
+    func testARecentBatchsFactsAreNeverBrokenInTwo() {
+        XCTAssertEqual(BatchCard.unbroken("11:25 \u{00B7} 1 password-locked"),
+                       "11:25\u{00A0}\u{00B7} 1\u{00A0}password\u{2011}locked")
+    }
+
     // MARK: About
 
     func testReturnClosesAbout() async throws {
