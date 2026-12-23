@@ -11,17 +11,24 @@ import AppKit
 /// of a person's PDFs, and the `defer` that removes them never ran. An update's disk image can also
 /// be left mounted, and a hidden file beside a person's own.
 enum LaunchSweep {
-    static func run() {
-        let environment = ProcessInfo.processInfo.environment
-        guard !environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
+    /// What the sweep at launch looks at. A test puts its own in place.
+    struct Launch {
+        var environment = ProcessInfo.processInfo.environment
+        var temporary = FileManager.default.temporaryDirectory
+        var running: @Sendable () -> [(pid: pid_t, bundleID: String?)] = { LaunchSweep.runningApps() }
+    }
+
+    static func run(_ launch: Launch = Launch()) {
+        // A test run is not the app: nothing of the person's is swept from it.
+        guard !launch.environment.keys.contains(where: { $0.hasPrefix("XCTest") }) else { return }
         // Anything newer than the launch may be this run's own.
         let launched = NSRunningApplication.current.launchDate ?? Date()
         let me = ProcessInfo.processInfo.processIdentifier
         DispatchQueue.global(qos: .utility).async {
-            sweep(FileManager.default.temporaryDirectory, launchedAt: launched, me: me,
-                  running: runningApps, hdiutil: hdiutil)
+            sweep(launch.temporary, launchedAt: launched, me: me,
+                  running: launch.running, hdiutil: hdiutil)
             // Last: a person's folder may be on a disk that is slow to answer.
-            WorkFiles.shared.sweepRecorded { isOnlyCopy }
+            WorkFiles.shared.sweepRecorded { isAlone(me, among: launch.running()) }
         }
     }
 
@@ -35,7 +42,7 @@ enum LaunchSweep {
         !running.contains { $0.pid != me && isToolbox($0.bundleID) }
     }
 
-    private static func runningApps() -> [(pid: pid_t, bundleID: String?)] {
+    static func runningApps() -> [(pid: pid_t, bundleID: String?)] {
         NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0.bundleIdentifier) }
     }
 

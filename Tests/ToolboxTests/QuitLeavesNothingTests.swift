@@ -62,6 +62,24 @@ final class QuitLeavesNothingTests: XCTestCase {
         try fm.contentsOfDirectory(atPath: output.path).filter { $0.hasPrefix(".") }
     }
 
+    func testTheAppsQuitRunsTheCleanUp() throws {
+        let asked = QuitGuard.shared.shutDownWork
+        defer { QuitGuard.shared.shutDownWork = asked }
+        var isShutDown = false
+        QuitGuard.shared.shutDownWork = { isShutDown = true }
+        let work = folder.appendingPathComponent("work", isDirectory: true)
+        try WorkFiles.shared.makeFolder(work)
+        let kept = RunnerUpStore.ownRoot.appendingPathComponent("\(UUID().uuidString).pdf")
+        try fm.createDirectory(at: RunnerUpStore.ownRoot, withIntermediateDirectories: true)
+        try Data("kept".utf8).write(to: kept)
+
+        AppDelegate().applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+
+        XCTAssertTrue(isShutDown)
+        XCTAssertFalse(fm.fileExists(atPath: work.path))
+        XCTAssertFalse(fm.fileExists(atPath: kept.path))
+    }
+
     func testAQuitForgetsEveryPasswordAndTakesNoMore() async throws {
         let model = try model(engine: QuitHeldEngine(gate), sampling: QuitHeldEngine(gate))
         let first = try await add(LockedFixtures.pdf(), to: model)

@@ -76,6 +76,34 @@ final class LaunchSweepTests: XCTestCase {
         return (folder, image.canonicalPath)
     }
 
+    /// Kept alive: the delegate takes over the app's open events as it launches.
+    private static var delegates: [AppDelegate] = []
+
+    @MainActor
+    func testLaunchingTheAppRemovesWhatEarlierRunsLeft() async throws {
+        let saved = WorkFiles.shared
+        let records = temporary.appendingPathComponent("hidden-files")
+        WorkFiles.shared = WorkFiles(records: records)
+        defer { WorkFiles.shared = saved }
+        let folder = "toolbox-gs-\(UUID().uuidString)"
+        try make([folder])
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -86400)],
+            ofItemAtPath: temporary.appendingPathComponent(folder).path)
+        let hidden = WorkFiles.hiddenFile(.delivery, beside: temporary.appendingPathComponent("report.pdf"))
+        try WorkFiles(records: records).claim(hidden)
+        try Data().write(to: hidden)
+        let delegate = AppDelegate()
+        Self.delegates.append(delegate)
+        delegate.launch = LaunchSweep.Launch(environment: [:], temporary: temporary, running: { [] })
+
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        try await waitUntil(timeout: 5) {
+            !self.exists(folder) && !FileManager.default.fileExists(atPath: hidden.path)
+        }
+    }
+
     func testOnlyToolboxsOwnLeftoversAreRemoved() throws {
         let id = UUID().uuidString
         let leftovers = ["Toolbox/\(id)", "toolbox-gs-\(id)", "Toolbox-update-\(id)"]
@@ -199,7 +227,7 @@ final class LaunchSweepTests: XCTestCase {
         let update = try makeOldUpdate()
         let images = FakeImages([(update.image, "/dev/disk4")])
 
-        SelfUpdater.sweepStaleWorkDirectories(in: temporary, hdiutil: images.run)
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { true }, hdiutil: images.run)
 
         XCTAssertEqual(images.detached, ["/dev/disk4"])
         XCTAssertFalse(exists(update.folder))
@@ -210,8 +238,18 @@ final class LaunchSweepTests: XCTestCase {
         let images = FakeImages([(update.image, "/dev/disk4")])
         images.detachSucceeds = false
 
-        SelfUpdater.sweepStaleWorkDirectories(in: temporary, hdiutil: images.run)
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { true }, hdiutil: images.run)
 
+        XCTAssertTrue(exists(update.folder))
+    }
+
+    func testStartingAnUpdateLeavesEveryFolderWhileAnotherCopyRuns() throws {
+        let update = try makeOldUpdate()
+        let images = FakeImages([(update.image, "/dev/disk4")])
+
+        SelfUpdater.sweepStaleWorkDirectories(in: temporary, isOnlyCopy: { false }, hdiutil: images.run)
+
+        XCTAssertEqual(images.detached, [])
         XCTAssertTrue(exists(update.folder))
     }
 

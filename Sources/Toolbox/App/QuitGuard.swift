@@ -192,6 +192,7 @@ final class CloseGuard: NSObject, NSWindowDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowObserver: NSObjectProtocol?
+    var launch = LaunchSweep.Launch()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         windowObserver = NotificationCenter.default.addObserver(
@@ -203,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.windows.forEach(CloseGuard.install)
         takeOverOpenEvents()
-        LaunchSweep.run()
+        LaunchSweep.run(launch)
     }
 
     /// The files the app was launched with. Later ones come to `openFiles`.

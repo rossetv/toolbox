@@ -104,6 +104,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     private let bundleURL: URL
     private let allowedApplicationsRoots: [URL]
     private let relaunch: Relaunch
+    private let hdiutil: @Sendable ([String]) -> Data?
+    private let isOnlyCopy: @Sendable () -> Bool
     /// Set by `QuitGuard`: whether a quit or logout is being held until the swap ends.
     var quitIsWaiting: () -> Bool = { false }
     private let rename: @Sendable (URL, URL) throws -> Void
@@ -140,7 +142,11 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
          relaunch: @escaping Relaunch = { SelfUpdater.relaunchAndTerminate($0, refused: $1) },
          rename: @escaping @Sendable (URL, URL) throws -> Void = { try SelfUpdater.moveItem($0, $1) },
          systemVersion: String = SelfUpdater.currentSystemVersion(),
-         defaults: UserDefaults = .standard) {
+         defaults: UserDefaults = .standard,
+         hdiutil: @escaping @Sendable ([String]) -> Data? = { LaunchSweep.hdiutil($0) },
+         isOnlyCopy: @escaping @Sendable () -> Bool = { LaunchSweep.isOnlyCopy }) {
+        self.hdiutil = hdiutil
+        self.isOnlyCopy = isOnlyCopy
         self.isBusy = isBusy
         self.sessionConfiguration = sessionConfiguration
         self.bundleURL = bundleURL
@@ -205,7 +211,7 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
         case .downloading, .verifying:
             run?.cancel()   // the run tidies up, then returns to `.idle`
         case .readyToRestart:
-            if let prepared { LaunchSweep.removeUpdateFolder(prepared.workdir) }
+            if let prepared { Task { await removeWorkDirectory(prepared.workdir) } }
             prepared = nil
             phase = .idle
         case .idle, .blockedByRun, .installing, .relaunching, .degradedToReleasePage, .failed,
@@ -303,16 +309,27 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
 
         // A force-quit mid-download leaks the workdir, and partial DMGs are ~16 MB each. Run
         // beside the download, never ahead of it.
-        let sweep = Task.detached(priority: .utility) { Self.sweepStaleWorkDirectories() }
+        let sweep = Task.detached(priority: .utility) { [hdiutil, isOnlyCopy] in
+            Self.sweepStaleWorkDirectories(isOnlyCopy: isOnlyCopy, hdiutil: hdiutil)
+        }
         guard let workdir = try? Self.makeWorkDirectory() else {
             phase = .failed(message: "Toolbox couldn't make room for the download. "
                             + "Free some disk space, then try again.", canRetry: true)
             return
         }
-        defer {
-            if prepared?.workdir != workdir { LaunchSweep.removeUpdateFolder(workdir) }
-        }
+        await fetch(dmgURL, version: version, into: workdir, session: session, beside: sweep)
+        if prepared?.workdir != workdir { await removeWorkDirectory(workdir) }
+    }
 
+    /// Off the main thread, as listing the attached disk images can take seconds.
+    private func removeWorkDirectory(_ workdir: URL) async {
+        await Task.detached(priority: .utility) { [hdiutil] in
+            LaunchSweep.removeUpdateFolder(workdir, hdiutil: hdiutil)
+        }.value
+    }
+
+    private func fetch(_ dmgURL: URL, version: String, into workdir: URL, session: URLSession,
+                       beside sweep: Task<Void, Never>) async {
         let dmg = workdir.appendingPathComponent("Toolbox.dmg")
         do {
             try await Self.download(dmgURL, to: dmg, session: session) { [weak self] fraction in
@@ -848,11 +865,14 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
     /// image is still mounted is detached first.
     nonisolated static func sweepStaleWorkDirectories(
         in tmp: URL = FileManager.default.temporaryDirectory,
+        isOnlyCopy: () -> Bool = { LaunchSweep.isOnlyCopy },
         hdiutil: ([String]) -> Data? = LaunchSweep.hdiutil
     ) {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: tmp, includingPropertiesForKeys: [.contentModificationDateKey], options: []) else { return }
         for entry in entries where entry.lastPathComponent.hasPrefix(workDirectoryPrefix) {
+            // Asked each time: a copy can start while the sweep is under way.
+            guard isOnlyCopy() else { return }
             // An unreadable date falls back to NOW — unknown age must fail toward keeping,
             // or the fallback silently defeats the age floor this sweep promises.
             let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey])
