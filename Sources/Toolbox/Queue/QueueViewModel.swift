@@ -3248,10 +3248,12 @@ final class QueueViewModel: ObservableObject {
             // never received.
             let why = Self.words(for: error) ?? Self.cause(of: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
-                let title = shipped.preset.title
+                // The original in use was never made at a quality.
+                let kept = versionStore.versions(for: plan.id)?.madeAt.map { "\($0.title) version" }
+                    ?? "original"
                 if isFinishedFileThere(plan.id) {
-                    noteKept(plan.id, why.map { "\($0) You still have your \(title) version." }
-                        ?? "Recompress failed — kept your \(title) version")
+                    noteKept(plan.id, why.map { "\($0) You still have your \(kept)." }
+                        ?? "Recompress failed — kept your \(kept)")
                 } else {
                     // With the saved file gone, "your file" can only be read as that one.
                     noteKept(plan.id, why?.replacingOccurrences(of: "Your file is unchanged.",

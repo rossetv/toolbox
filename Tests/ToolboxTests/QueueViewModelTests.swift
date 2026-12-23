@@ -1581,6 +1581,23 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.recompressErrors[swapped], note)
     }
 
+    func testAFailedChangeOfAFileBackOnItsOriginalNamesNoQuality() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        model.preset = .balanced
+        try await env.runToDone()
+        await model.useCard(.originalReference, for: model.jobs[0])
+        XCTAssertEqual(model.versions(for: model.jobs[0])?.shipped?.variant, .original, "precondition")
+
+        env.stub.throwOnCall = env.stub.callCount + 1
+        model.preset = .smallestSize
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+
+        XCTAssertEqual(model.recompressErrors[model.jobs[0].id],
+                       "Couldn’t compress this PDF safely. Your file is unchanged. You still have your original.")
+    }
+
     func testAFailedChangeOfAFileWhoseResultHasGoneSpeaksOfTheOriginal() async throws {
         let env = try HeavyEnv()
         let model = env.model
