@@ -44,7 +44,8 @@ drop hint hides while the capsule shows.
 
 The File menu holds Add Files (⌘O), Start (⌘↩), Cancel (⌘.), Clear List (⇧⌘K), Change Quality…
 (→ 07) and Recent Batches (⌘Y). A sheet turns them off, and the update banner too. While an alert
-or a file panel is up, they, About and ⌘W do nothing.
+or a file panel is up, they and About do nothing. ⌘W does nothing under an alert; under a file
+panel it goes to the panel.
 
 ## 04 — Quality popover
 
