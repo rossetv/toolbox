@@ -98,7 +98,7 @@ final class LockedRunTests: XCTestCase {
         let temporary = try XCTUnwrap(temporary)
         var left = true
         let engine = try engine(writing: LockedFixtures.pdf()) { folder in
-            LaunchSweep.sweep(temporary, launchedAt: .distantFuture, me: getpid()) { [] }
+            LaunchSweep.sweep(temporary, launchedAt: .distantFuture, me: getpid(), running: { [] }, hdiutil: { _ in nil })
             left = FileManager.default.fileExists(atPath: folder.path)
         }
         _ = try? await run(padded(LockedFixtures.pdf()), engine: engine)
