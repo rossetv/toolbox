@@ -198,4 +198,37 @@ final class WindowSetupFocusTests: XCTestCase {
         XCTAssertTrue(cleared, "a MotionButtonStyle-styled, .clearsClickFocus()-carrying control's "
                       + "non-keyDown first responder should be cleared by WindowSetup's net")
     }
+
+    // MARK: - Text fields
+
+    /// A window under the net, past its first clear.
+    private func makeGuardedWindow(with field: NSTextField) -> NSWindow {
+        field.frame = NSRect(x: 0, y: 0, width: 200, height: 24)
+        let content = NSView()
+        content.addSubview(field)
+        let window = makeWindow(content: content)
+        WindowSetup.configure(window, minSize: NSSize(width: 400, height: 300))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        return window
+    }
+
+    func testATextFieldFocusedWithoutAKeyPressKeepsItsFocus() {
+        let field = NSTextField(string: "")
+        let window = makeGuardedWindow(with: field)
+
+        XCTAssertTrue(window.makeFirstResponder(field))
+
+        XCTAssertFalse(poll(timeout: 0.3) { field.currentEditor() == nil })
+        XCTAssertTrue(window.firstResponder === field.currentEditor())
+    }
+
+    func testSelectableTextThatCannotBeEditedIsStillCleared() {
+        let label = NSTextField(labelWithString: "Result")
+        label.isSelectable = true
+        let window = makeGuardedWindow(with: label)
+
+        XCTAssertTrue(window.makeFirstResponder(label))
+
+        XCTAssertTrue(poll(timeout: 3) { window.firstResponder === window })
+    }
 }

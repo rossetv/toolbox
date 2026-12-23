@@ -13,6 +13,17 @@ import XCTest
 @MainActor
 final class HeaderFooterTests: XCTestCase {
 
+    func testTheFooterSaysWhatIsNowKeptAndHowManyWereWaiting() {
+        func words(_ kept: EngineVariant, _ alsoWaiting: Int) -> [String?] {
+            let words = QueueFooterView.noticeWords(ScanNotice(kept: kept, alsoWaiting: alsoWaiting))
+            return [words.title, words.also]
+        }
+        XCTAssertEqual(words(.mrc, 0), ["Colour scans now keep sharp text, without asking", nil])
+        XCTAssertEqual(words(.plain, 1), ["Colour scans now keep real paper, without asking",
+                                          "Also used for the 1 that was waiting."])
+        XCTAssertEqual(words(.mrc, 3).last, "Also used for the 3 that were waiting.")
+    }
+
     // MARK: the footer
 
     func testASkippedFileIsLeftOutOfTheEstimate() async throws {
@@ -176,7 +187,7 @@ final class HeaderFooterTests: XCTestCase {
     private func readyList() -> SettledList {
         SettledList(files: [SettledList.File(id: UUID(), standing: .ready,
                                              source: URL(fileURLWithPath: "/files/a.pdf"),
-                                             originalBytes: 2_000_000, estimatedBytes: 1_000_000)])
+                                             originalBytes: 2_000_000, claim: .about(1_000_000))])
     }
 
     private func folder(_ path: String, files: Int) -> SettledList.DeliveredFolder {

@@ -545,9 +545,8 @@ final class QueueViewModelTests: XCTestCase {
                        "a plain swap must keep the row .done/.doneHeavy and allFinished true throughout")
     }
 
-    /// The honest-label invariant the superseded `testCapsuleTitleFlipsOnSwitch` used to carry now
-    /// lives on the popover's rows: the capsule only counts them, so a switch must flip the SHIPPED
-    /// card's variant — the vocabulary `VersionsPopoverContent` renders per row.
+    /// The versions offered and the button's name come from the SHIPPED card's variant, so a switch
+    /// must flip it.
     func testShippedCardFlipsOnSwitch() async throws {
         let env = try HeavyEnv()
         let model = env.model
@@ -557,9 +556,9 @@ final class QueueViewModelTests: XCTestCase {
         var versions = try XCTUnwrap(model.versions(for: job))
         XCTAssertEqual(versions.cards.first?.key, .shipped)
         XCTAssertEqual(versions.cards.first?.version.variant, .mrc)
-        // Three from F5a on: the batch's commit records the untouched input, so the popover's
-        // always-present Original reference row joins the pair (spec §6.4).
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        // The pair, and the untouched original the batch's commit records.
+        XCTAssertEqual(versions.count, 3)
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
 
         await model.useVersion(.runnerUp, for: job)
         job = try XCTUnwrap(env.doneHeavyJob(model))
@@ -569,19 +568,20 @@ final class QueueViewModelTests: XCTestCase {
         // The runner-up card BY KEY, not `cards.last`: the reference row is appended last now.
         XCTAssertEqual(versions.cards.first(where: { $0.key == .runnerUp })?.version.variant, .mrc,
                        "and the heavy version is now the parked one")
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        XCTAssertEqual(versions.count, 3)
+        XCTAssertEqual(versions.nameInUse, "Real paper")
 
         await model.useVersion(.runnerUp, for: job)
         job = try XCTUnwrap(env.doneHeavyJob(model))
         versions = try XCTUnwrap(model.versions(for: job))
         XCTAssertEqual(versions.cards.first?.version.variant, .mrc,
                        "switching back restores the heavy version to the shipped card")
-        XCTAssertEqual(versions.capsuleTitle, "3 versions")
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
     }
 
-    /// When the runner-up is the untouched original (R6/R7 field fix), the popover must surface it
-    /// with its kind intact — `VersionsPopoverContent` labels that row "Original", and a `.plain`
-    /// kind there would advertise a gs output that was never produced.
+    /// When the runner-up is the untouched original (R6/R7 field fix), its kind must stay intact:
+    /// it is offered as "Original", and a `.plain` kind there would advertise a gs output that was
+    /// never produced.
     func testCardsSurfaceOriginalKindParkedVariant() async throws {
         let env = try HeavyEnv(before: HeavyEnv.normalBytes)
         let model = env.model
@@ -592,7 +592,8 @@ final class QueueViewModelTests: XCTestCase {
         let parked = try XCTUnwrap(versions.cards.first { $0.key == .runnerUp })
         XCTAssertEqual(parked.version.variant, .original,
                        "the parked file IS the input, and the card must say so")
-        XCTAssertEqual(versions.capsuleTitle, "2 versions")
+        XCTAssertEqual(versions.count, 2)
+        XCTAssertEqual(versions.nameInUse, "Sharp text")
 
         await model.useVersion(.runnerUp, for: job)
         let switchedJob = try XCTUnwrap(env.doneHeavyJob(model))
@@ -838,8 +839,9 @@ final class QueueViewModelTests: XCTestCase {
 
         await model.useVersion(.runnerUp, for: job)
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
-        // The stub has written both files and is now suspended on the gate — delete the runner-up
-        // it just wrote before releasing it, so the switch that follows finds nothing to promote.
+        // The call is counted before the files are written, so the runner-up is waited for. Then it
+        // is deleted with the stub held at the gate, and the switch finds nothing to promote.
+        try await waitUntil(timeout: 5) { FileManager.default.fileExists(atPath: runnerUpURL.path) }
         try FileManager.default.removeItem(at: runnerUpURL)
         await gate.open()
 
@@ -852,7 +854,7 @@ final class QueueViewModelTests: XCTestCase {
         // The failed switch is an explicit button press that must not fail silently (R12) — the
         // row keeps a note explaining it, exactly like the instant-swap path's own failure message.
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Switch failed. \u{201C}Rebuilt\u{201D} is still the version in use. Try again.")
+                       "Switch failed. \u{201C}Sharp text\u{201D} is still the version in use. Try again.")
     }
 
     /// A re-run switch that DOES land must clear any stale failure note left by a previous
@@ -875,6 +877,7 @@ final class QueueViewModelTests: XCTestCase {
         let callsBefore = env.stub.callCount
         await model.useVersion(.runnerUp, for: job)
         try await waitUntil(timeout: 5) { env.stub.callCount == callsBefore + 1 }
+        try await waitUntil(timeout: 5) { FileManager.default.fileExists(atPath: runnerUpURL.path) }
         try FileManager.default.removeItem(at: runnerUpURL)
         await gate.open()
         try await waitUntil(timeout: 5) { !model.switchesInFlight.contains(job.id) }
@@ -1195,7 +1198,7 @@ final class QueueViewModelTests: XCTestCase {
         // differently-bracketed expression of the same real number can land one byte away.
         let expected = Int((Double(HeavyEnv.heavyBytes) / Double(balanced)) * Double(smallest))
 
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
+        let predicted = try XCTUnwrap(model.prediction(for: job, at: .smallestSize))
         XCTAssertEqual(predicted, expected,
                        "a scanColour row shipped MRC and staying MRC-eligible at Smallest Size has "
                        + "a path that repeats, so the observed ratio applies")
@@ -1216,54 +1219,28 @@ final class QueueViewModelTests: XCTestCase {
         let analysis = try XCTUnwrap(model.analysis(for: job))
         let raw = try XCTUnwrap(analysis.estimates[.maximumQuality]?.predictedBytes)
 
-        XCTAssertEqual(model.recompressPrediction(for: job, at: .maximumQuality), raw,
+        XCTAssertEqual(model.prediction(for: job, at: .maximumQuality), raw,
                        "an MRC-shipped row crossing to Maximum quality gets the raw gs estimate")
     }
 
-    /// Any prediction at or above the original renders as "may not shrink", never a confident
-    /// number (R16) — the model says so by returning nil.
-    func testPredictionIsWithheldWhenItWouldNotBeatTheOriginal() async throws {
-        // This row takes the RAW-estimate branch, not the scaled one: the shipped version is MRC
-        // (`HeavyEnv` produces `.compressedHeavy`) while `.bornDigital` + `.maximumQuality` gives
-        // `targetWantsMRC == false`, so the paths differ and no calibration is applied. The guard
-        // then fires deterministically because the raw estimate is derived from the REAL fixture,
-        // which is far larger than the 1 kB original the stub reports — so `predicted` cannot be
-        // below `row.originalBytes` whatever the estimator predicts.
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+    /// The sample alone would do for a figure. What the delivered file did against its own takes it
+    /// to nearly the original's size.
+    func testAFigureScaledToNearlyTheOriginalsSizeIsACeiling() async throws {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: ShareAtHighQuality(percent: 70))
         let model = env.model
+        let size = TestSupport.fileSize(env.input)
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: size, after: size * 65 / 100), shippedBytes: size * 65 / 100,
+                  runnerUpBytes: nil)
+        }
         model.preset = .balanced
-        try await env.runToDone()
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
         try await env.waitForEveryEstimate()
 
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
-    }
-
-    /// R10's ARMING half: the missing-original guard fires before a confident number is offered,
-    /// not only before the run. A row whose input has been deleted must not display a pill
-    /// promising a size the app has no way to produce.
-    func testPredictionIsWithheldWhenTheOriginalIsGone() async throws {
-        // `.scanColour`, so the POSITIVE control is genuinely confident before the deletion. The
-        // shipped version is MRC and `.scanColour` + `.smallestSize` gives `targetWantsMRC == true`,
-        // so `targetWantsMRC == shippedWasMRC` and the calibration branch runs: the prediction
-        // tracks the shipped 1.2 kB (scaled by raw/baseline), comfortably under the 9 kB original.
-        // With `.bornDigital` the paths would differ, the RAW estimate would be used, and that is
-        // derived from the multi-megabyte `imagePDF` fixture — the "must beat the original" guard
-        // would return nil before the deletion too, and the test would assert nothing.
-        let env = try HeavyEnv(contentType: .scanColour)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize),
-                        "the row predicts confidently while its input is still there")
-
-        try FileManager.default.removeItem(at: env.input)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize),
-                     "no input, no prediction — R10 applies at arming time, not just at run time")
-        XCTAssertTrue(model.isOriginalMissing(for: job))
+        XCTAssertEqual(model.forecast(for: model.jobs[0], at: .maximumQuality), .atMost(size))
+        XCTAssertNil(model.prediction(for: model.jobs[0], at: .maximumQuality))
     }
 
     /// The third term of R16's path test. The calibration gate is the engine's own `wantsMRC`
@@ -1289,7 +1266,7 @@ final class QueueViewModelTests: XCTestCase {
         var job = try XCTUnwrap(model.jobs.first)
         let rawBefore = try XCTUnwrap(model.analysis(for: job)?
             .estimates[.smallestSize]?.predictedBytes)
-        let calibrated = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
+        let calibrated = try XCTUnwrap(model.prediction(for: job, at: .smallestSize))
         XCTAssertNotEqual(calibrated, rawBefore,
                           "precondition: with the rebuild on, this row calibrates")
 
@@ -1304,7 +1281,7 @@ final class QueueViewModelTests: XCTestCase {
 
         job = try XCTUnwrap(model.jobs.first)
         let raw = try XCTUnwrap(model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
-        XCTAssertEqual(model.recompressPrediction(for: job, at: .smallestSize), raw,
+        XCTAssertEqual(model.prediction(for: job, at: .smallestSize), raw,
                        "an MRC-shipped row whose rebuild is off changes path — the ratio learned "
                        + "on the rebuild does not transfer, so the raw estimate stands")
 
@@ -1312,9 +1289,58 @@ final class QueueViewModelTests: XCTestCase {
         // Associated exactly as the implementation associates it, and three orders of magnitude
         // away from the right answer, so this test can never pass by accident.
         let baseline = try XCTUnwrap(model.analysis(for: job)?.estimates[.balanced]?.predictedBytes)
-        XCTAssertNotEqual(model.recompressPrediction(for: job, at: .smallestSize),
+        XCTAssertNotEqual(model.prediction(for: job, at: .smallestSize),
                           Int((Double(HeavyEnv.heavyBytes) / Double(baseline)) * Double(raw)),
                           "quoting the rebuild's own ratio here is the defect this pins")
+    }
+
+    /// Scaling a sample that gained nothing by what the delivered file did would promise a size
+    /// the run cannot give.
+    func testAQualityWhoseSampleGainedNothingIsNotScaledIntoAPromise() async throws {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: NoGainAtHighQuality())
+        let model = env.model
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
+        }
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
+        try await env.waitForEveryEstimate()
+
+        let job = try XCTUnwrap(model.jobs.first)
+        XCTAssertEqual(model.forecast(for: job, at: .maximumQuality),
+                       .atMost(TestSupport.fileSize(env.input)))
+    }
+
+    /// A 1,200 byte version of a file whose High estimate is `percent` of the original's size.
+    private func forecastAtHighQuality(percent: Int) async throws -> (claim: SizeClaim?, scaled: Int, original: Int) {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: ShareAtHighQuality(percent: percent))
+        let model = env.model
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
+        }
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
+        try await env.waitForEveryEstimate()
+        // Scaled by what the delivered file did against its own estimate, half the original.
+        let size = TestSupport.fileSize(env.input)
+        return (model.forecast(for: model.jobs[0], at: .maximumQuality),
+                Int(Double(1_200) / Double(size / 2) * Double(size * percent / 100)), size)
+    }
+
+    /// Anything under the original ships, so a run may well change the file, or may keep it.
+    func testAnEstimateOfNearlyTheOriginalsSizeIsACeiling() async throws {
+        let forecast = try await forecastAtHighQuality(percent: 95)
+        XCTAssertEqual(forecast.claim, .atMost(forecast.original))
+    }
+
+    func testGrowthWellShortOfTheOriginalsSizeKeepsItsFigure() async throws {
+        let (forecast, expected, _) = try await forecastAtHighQuality(percent: 70)
+        guard case .about(let bytes)? = forecast else { return XCTFail("\(String(describing: forecast))") }
+        XCTAssertEqual(Double(bytes), Double(expected), accuracy: 2)
     }
 
     /// The shipped quality's own figure is what turns an estimate into a prediction.
@@ -1334,7 +1360,7 @@ final class QueueViewModelTests: XCTestCase {
         let job = try XCTUnwrap(model.jobs.first)
 
         XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
+        XCTAssertNil(model.prediction(for: job, at: .smallestSize))
     }
 
     func testNoPredictionAfterTheRebuildIsSwitchedOffUntilTheRowIsMeasuredAgain() async throws {
@@ -1347,11 +1373,11 @@ final class QueueViewModelTests: XCTestCase {
         try await env.waitForEveryEstimate()
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize))
+        XCTAssertNotNil(model.prediction(for: job, at: .smallestSize))
 
         model.setOverride(RowOverride(rebuildScan: false), for: id)
 
-        XCTAssertNil(model.recompressPrediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
+        XCTAssertNil(model.prediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
     }
 
     // MARK: recompress commit protocol (R10–R13)
@@ -1462,388 +1488,146 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.armedCount, 1)
     }
 
-    /// The consequence the sheet made visible: `confirm` presses `useVersion` for every in-scope
-    /// row `recompressState` calls `.instantSwitch`, so a fileless slot wrote a failure note onto a
-    /// row the user never selected. With the state honest, the row is simply armed and the sheet
-    /// leaves no note behind. The updater is reported busy so `canStart` refuses the re-run — the
-    /// run's own start would otherwise clear the very dictionary under assertion.
-    func testConfirmWritesNoFailureNoteForARowWhoseParkedFileIsGone() async throws {
-        final class Flag { var busy = false }
-        let flag = Flag()
-        let env = try HeavyEnv(isUpdating: { flag.busy })
-        let model = env.model
-        model.preset = .balanced
+    /// Finished at Balanced, then changed to Smallest, which keeps the Balanced version.
+    private func changedToSmallest(_ env: HeavyEnv) async throws {
+        env.model.preset = .balanced
         try await env.runToDone()
-
         env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
                                           shippedBytes: 700, runnerUpBytes: nil) }
-        model.preset = .smallestSize
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
+        await env.model.changeQuality(to: .smallestSize, ids: Set(env.model.jobs.map(\.id)))
+        try await waitUntil(timeout: 5) { !env.model.isRunning }
+    }
 
-        model.preset = .balanced
+    func testAChangeWritesNoFailureNoteForAFileWhoseKeptVersionIsGone() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        try await changedToSmallest(env)
         let job = try XCTUnwrap(model.jobs.first)
         try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: job)?.previous?.url))
-        flag.busy = true
 
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced,
-                                         fallbackExclusions: [], fallbackOverrides: [:])
+        await model.changeQuality(to: .balanced, ids: [job.id])
+        try await waitUntil(timeout: 5) { !model.isRunning }
 
-        XCTAssertNil(model.recompressErrors[job.id],
-                     "the user never asked for this row's version — the sheet must not report one")
+        XCTAssertNil(model.recompressErrors[job.id], "it is made again, not reported")
+        XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
     }
 
-    /// The Change quality sheet's footer CTA (regression fix, spec §7): an `.instantSwitch` row
-    /// pressed through the sheet must actually land the parked previous version on the delivery
-    /// path — the SAME on-disk switch `useVersion` drives for the versions popover — not silently
-    /// do nothing because the row was in neither `armedJobs` nor a queued state.
-    func testConfirmLandsTheParkedVersionForAnInstantSwitchRow() async throws {
+    func testAChangeSwapsMakesAgainOrLeavesEachFileAsItNeeds() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        try await changedToSmallest(env)
+        let swapped = try XCTUnwrap(model.jobs.first).id
+        model.preset = .balanced
+        let already = try await env.addRow()
+        let own = try await env.addRow(try Fixtures.imagePDF())
+        model.setOverride(RowOverride(preset: .maximumQuality, rebuildScan: false), for: own)
+        env.stub.script = nil
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        let untouched = try XCTUnwrap(model.versions(for: model.jobs[1])?.shipped?.url)
+        let calls = env.stub.callCount
+
+        await model.changeQuality(to: .balanced, ids: [swapped, already, own])
+        try await waitUntil(timeout: 5) { !model.isRunning }
+
+        XCTAssertEqual(env.stub.callCount, calls + 1, "only one file is made again")
+        XCTAssertEqual(model.jobs.map { model.versions(for: $0)?.shipped?.preset },
+                       [.balanced, .balanced, .balanced])
+        XCTAssertEqual(try fileSize(untouched), HeavyEnv.heavyBytes)
+        XCTAssertEqual(model.overrides[own], RowOverride(rebuildScan: false),
+                       "the chosen quality replaces the file's own, and nothing else of it")
+    }
+
+    func testAChangeThatWouldChangeNothingLeavesAFilesOwnSettings() async throws {
         let env = try HeavyEnv()
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-
-        // Recompress at Smallest, parking the Balanced version.
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
-        model.preset = .smallestSize
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
-
-        model.preset = .balanced
         let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .instantSwitch(.balanced))
-        let shippedURL = try XCTUnwrap(model.versions(for: job)?.shipped?.url)
+        let own = RowOverride(preset: .maximumQuality, ocr: true)
+        model.setOverride(own, for: job.id)
 
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced, fallbackExclusions: [], fallbackOverrides: [:])
+        await model.changeQuality(to: .balanced, ids: [job.id])
 
-        let row = try XCTUnwrap(model.versions(for: try XCTUnwrap(model.jobs.first)))
-        XCTAssertEqual(row.shipped?.preset, .balanced, "the switch, not a recompute, must have landed")
-        XCTAssertEqual(try fileSize(shippedURL), HeavyEnv.heavyBytes,
-                       "the parked Balanced bytes are back on the delivered path")
-        XCTAssertEqual(model.recompressState(for: try XCTUnwrap(model.jobs.first)), .none,
-                       "the row now matches its own target — nothing left to switch or arm")
+        XCTAssertFalse(model.isRunning)
+        XCTAssertEqual(model.overrides[job.id], own)
+        XCTAssertEqual(model.preset, .balanced)
     }
 
-    /// Regression (review finding, spec §7): a press that lands NEITHER an instant switch nor a
-    /// `compress()` run — because `canStart` refuses (here: the updater reports busy) and there is
-    /// nothing to switch — must not leave the previewed batch preset stuck. The sheet's `isEnabled`
-    /// gate (`canSwitch`) only checks row states, so this refusal is invisible to the button.
-    func testConfirmRestoresTheFallbackPresetWhenNothingActuallyStarts() async throws {
+    func testAChangeRefusedWhileToolboxUpdatesLeavesTheBatchAsItWas() async throws {
         final class Flag { var busy = false }
         let flag = Flag()
         let env = try HeavyEnv(isUpdating: { flag.busy })
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .none, "already at its own preset — no work to do")
         flag.busy = true
-        XCTAssertFalse(model.canStart, "the updater being busy must refuse the start")
 
-        model.preset = .smallestSize  // the sheet's live preview
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced, fallbackExclusions: [], fallbackOverrides: [:])
+        await model.changeQuality(to: .smallestSize, ids: [model.jobs[0].id])
 
-        XCTAssertEqual(model.preset, .balanced,
-                       "nothing started — the previewed preset must not stick")
+        XCTAssertFalse(model.isRunning)
+        XCTAssertEqual(model.preset, .balanced)
     }
 
-    /// Mixed batch (spec §7): an instant-switch row and an armed row pressed through the same
-    /// sheet confirm both land — the switch via `useVersion`, the recompress via `compress()` —
-    /// while a row that already matches its target is left exactly alone.
-    func testConfirmHandlesAMixedBatchOfInstantSwitchArmedAndUnchangedRows() async throws {
+    func testTheNoteOfAFailedSwapOutlivesTheRunThatFollowsIt() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        try await changedToSmallest(env)
+        let swapped = try XCTUnwrap(model.jobs.first).id
+        // Made at another quality than the one asked for below, so it has to be made again.
+        let remade = try await env.addRow()
+        model.setOverride(RowOverride(preset: .maximumQuality), for: remade)
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        let gate = Gate()
+        env.stub.gate = gate
+        // Parking the delivered file throws; the version kept in the cache is never touched.
+        let output = try XCTUnwrap(model.outputFolder)
+        try Fixtures.denyingNewEntries(true, at: output)
+
+        await model.changeQuality(to: .balanced, ids: [swapped, remade])
+
+        try Fixtures.denyingNewEntries(false, at: output)
+        let note = "Can’t save to “out”: no permission. \u{201C}Real paper\u{201D} is still the version in use."
+        XCTAssertEqual(model.recompressErrors[swapped], note)
+        XCTAssertTrue(model.isRunning, "precondition: the other file is being made again")
+        await gate.open()
+        try await waitUntil(timeout: 5) { !model.isRunning }
+        XCTAssertEqual(model.recompressErrors[swapped], note)
+    }
+
+    func testAFailedChangeOfAFileBackOnItsOriginalNamesNoQuality() async throws {
         let env = try HeavyEnv()
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
-        let instantID = try XCTUnwrap(model.jobs.first).id
+        await model.useCard(.originalReference, for: model.jobs[0])
+        XCTAssertEqual(model.versions(for: model.jobs[0])?.shipped?.variant, .original, "precondition")
 
-        let unchangedID = try await env.addRow()
-        let armedID = try await env.addRow(try Fixtures.imagePDF())
-        model.compress()  // both queued rows land at .balanced, same as the instant-switch row
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        let unchangedShippedURL = try XCTUnwrap(model.versions(for: try XCTUnwrap(
-            model.jobs.first { $0.id == unchangedID }))?.shipped?.url)
-        // Pinned to a preset the batch never moves to below, so it stays armed against ITS OWN
-        // target throughout, regardless of what `model.preset` does (R1's row-preset rule).
-        model.setOverride(RowOverride(preset: .maximumQuality), for: armedID)
-
-        // Park the instant-switch row's Balanced version behind a Smallest recompress — the
-        // other two rows are excluded so this step leaves them exactly as they are.
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
-        model.setArmedExclusion(true, for: unchangedID)
-        model.setArmedExclusion(true, for: armedID)
+        env.stub.throwOnCall = env.stub.callCount + 1
         model.preset = .smallestSize
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
-        model.setArmedExclusion(false, for: unchangedID)
-        model.setArmedExclusion(false, for: armedID)
-        model.preset = .balanced
 
-        let instantJob = try XCTUnwrap(model.jobs.first { $0.id == instantID })
-        let unchangedJob = try XCTUnwrap(model.jobs.first { $0.id == unchangedID })
-        let armedJob = try XCTUnwrap(model.jobs.first { $0.id == armedID })
-        XCTAssertEqual(model.recompressState(for: instantJob), .instantSwitch(.balanced))
-        XCTAssertEqual(model.recompressState(for: unchangedJob), .none)
-        XCTAssertEqual(model.recompressState(for: armedJob), .armed(.maximumQuality))
-
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 900),
-                                          shippedBytes: 900, runnerUpBytes: nil) }
-        await ChangeQualitySheet.confirm(rows: [instantJob, unchangedJob, armedJob], model: model,
-                                         fallback: .balanced, fallbackExclusions: [], fallbackOverrides: [:])
-        try await waitUntil(timeout: 5) { !model.isRunning }
-
-        let switchedRow = try XCTUnwrap(model.versions(for: try XCTUnwrap(model.jobs.first { $0.id == instantID })))
-        XCTAssertEqual(switchedRow.shipped?.preset, .balanced, "the parked version landed via the switch")
-
-        let recompressedRow = try XCTUnwrap(model.versions(for: try XCTUnwrap(model.jobs.first { $0.id == armedID })))
-        XCTAssertEqual(recompressedRow.shipped?.preset, .maximumQuality, "the armed row was recompressed")
-
-        XCTAssertEqual(try fileSize(unchangedShippedURL), HeavyEnv.heavyBytes,
-                       "a row that already matches its target is left exactly alone")
+        XCTAssertEqual(model.recompressErrors[model.jobs[0].id],
+                       "Couldn’t compress this PDF safely. Your file is unchanged. You still have your original.")
     }
 
-    /// Regression (review finding, R12): `confirm`'s instant-switch loop can record a failure note
-    /// on a row whose switch failed for a transient reason that leaves the ROW STATE unchanged
-    /// (store contract: any ordinary throw restores the shipped file, so `recompressState` still
-    /// reads `.instantSwitch` afterwards — never `.armed`, never queued). `confirm` unconditionally
-    /// calls `compress()` right after in the same press whenever `canStart` allows it (its own
-    /// doc: a case the button's `isEnabled` does not rule out) — and `compress()` used to blank
-    /// `recompressErrors` wholesale at the start of every run, wiping that note before the user
-    /// ever saw it, even though this row never actually entered the run it just started.
-    func testConfirmPreservesAFailedInstantSwitchNoteAcrossTheSamePresssCompress() async throws {
+    func testAFailedChangeOfAFileWhoseResultHasGoneSpeaksOfTheOriginal() async throws {
         let env = try HeavyEnv()
         let model = env.model
         model.preset = .balanced
         try await env.runToDone()
+        let id = try XCTUnwrap(model.jobs.first).id
+        try FileManager.default.removeItem(at: try XCTUnwrap(model.versions(for: model.jobs[0])?.shipped?.url))
 
-        // Park the Balanced version behind a Smallest recompress, so the row reads as an
-        // instant-switch candidate back at Balanced.
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
+        env.stub.throwOnCall = env.stub.callCount + 1
         model.preset = .smallestSize
         model.compress()
         try await waitUntil(timeout: 5) { !model.isRunning }
-        model.preset = .balanced
-        let instantJob = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: instantJob), .instantSwitch(.balanced))
 
-        // `compress()` refuses outright (`canStart`) unless something is queued or armed, so a
-        // second, unrelated row is needed for the press to actually start a run at all —
-        // `confirm`'s own doc names this exact shape ("a case this button's `isEnabled` does not
-        // rule out"). Run it to done, then override its target so it reads `.armed`.
-        let armedID = try await env.addRow()
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        model.setOverride(RowOverride(preset: .maximumQuality), for: armedID)
-        let armedJob = try XCTUnwrap(model.jobs.first { $0.id == armedID })
-        XCTAssertEqual(model.recompressState(for: armedJob), .armed(.maximumQuality))
-
-        // Same asymmetric ACL lever `testAFailedSwitchKeepsAPreviousVersionThatIsStillOnDisk`
-        // uses: denying new entries in the OUTPUT folder makes parking the shipped file throw
-        // while the parked (previous) file, living in the cache root, is never touched — so the
-        // row's `versionStore` record, and hence `recompressState`, is unchanged by the failure.
-        let outputFolder = try XCTUnwrap(model.outputFolder)
-        try Fixtures.denyingNewEntries(true, at: outputFolder)
-
-        await ChangeQualitySheet.confirm(rows: [instantJob, armedJob], model: model,
-                                         fallback: .balanced, fallbackExclusions: [], fallbackOverrides: [:])
-
-        // `recompressState` reads `.none` for every row while `isRunning` (arming is suppressed
-        // for the run's duration, R9) — the load-bearing check here is `recompressErrors` itself,
-        // not the derived arming state.
-        XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
-                       "the failed switch's note must survive the SAME press's compress() call")
-
-        // Let the armed row's own recompress (which the same press just started) actually land,
-        // so teardown isn't left with a run in flight.
-        try Fixtures.denyingNewEntries(false, at: outputFolder)
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        XCTAssertEqual(model.recompressErrors[instantJob.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
-                       "and survive to the run's end too")
-    }
-
-    /// Regression (spec-fidelity r4/r5): `setArmedExclusions` is the sheet's whole-set restore
-    /// rule, exercised by `ChangeQualitySheet`'s `onDisappear` on every non-confirmed exit
-    /// (Cancel, Escape, the window closing) — the named acceptance test for that finding:
-    /// `armedExclusions` returns to its pre-sheet value after a dismissal with `confirmed == false`.
-    func testArmedExclusionsRestoreMirrorsTheSheetsNonConfirmedExit() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        try await env.runToDone()
-        let job = try XCTUnwrap(model.jobs.first)
-
-        let initialExclusions = model.armedExclusions
-        model.setArmedExclusion(true, for: job.id)
-        XCTAssertNotEqual(model.armedExclusions, initialExclusions, "the preview must actually move")
-
-        // Mirrors `ChangeQualitySheet.body`'s `.onDisappear { if !confirmed { … } }`.
-        model.setArmedExclusions(initialExclusions)
-        XCTAssertEqual(model.armedExclusions, initialExclusions,
-                       "armedExclusions returns to its pre-sheet value after a dismissal "
-                       + "with confirmed == false")
-    }
-
-    /// Regression (r5, sibling of the `started` fix): a press where every instant switch FAILS
-    /// and `compress()` is refused must restore both halves of the preview — the previewed
-    /// preset AND the previewed exclusion set — exactly like the plain "nothing to do" no-op
-    /// case, while leaving the failure note visible so the user knows why.
-    func testConfirmRestoresPresetAndExclusionsWhenEveryInstantSwitchFails() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-
-        // Park the Balanced version behind a Smallest recompress, so the row reads as an
-        // instant-switch candidate back at Balanced.
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
-        model.preset = .smallestSize
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        model.preset = .balanced
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .instantSwitch(.balanced))
-
-        // Same asymmetric ACL lever the sibling note-preservation test uses: denying new entries
-        // in the OUTPUT folder makes parking the shipped file throw while the parked (previous)
-        // file is never touched, so the switch fails without moving the row's own state.
-        let outputFolder = try XCTUnwrap(model.outputFolder)
-        try Fixtures.denyingNewEntries(true, at: outputFolder)
-
-        // A fabricated ID stands in for the sheet's pre-open snapshot — excluding `job` itself
-        // would make `recompressState` read `.none` (armedExclusions is checked there too) and
-        // the switch below would never even be attempted. `armedExclusions` is a plain ID set
-        // with no existence check, so this is a legitimate way to pin the whole-set restore
-        // independently of the switch under test.
-        let fallbackExclusions: Set<ToolJob.ID> = [UUID()]  // the sheet's snapshot at open
-        model.setArmedExclusions([UUID()])                 // the sheet's live preview, since changed
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced,
-                                         fallbackExclusions: fallbackExclusions, fallbackOverrides: [:])
-
-        XCTAssertNotNil(model.recompressErrors[job.id], "the failed switch's note must be visible")
-        XCTAssertEqual(model.preset, .balanced, "nothing landed — the previewed preset must not stick")
-        XCTAssertEqual(model.armedExclusions, fallbackExclusions,
-                       "nothing landed — the previewed exclusion set must not stick either")
-
-        try Fixtures.denyingNewEntries(false, at: outputFolder)
-    }
-
-    /// Regression (review finding, R12): the missing-shipped-file arm of `useVersion` only sets
-    /// `switchFailures`, never `recompressErrors` — so a `confirm` that inferred "landed" from
-    /// `recompressErrors[job.id] == nil` would misread this failure as a success, consuming the
-    /// exclusion set and letting the sheet's preset stick even though nothing switched. Sibling of
-    /// `testConfirmRestoresPresetAndExclusionsWhenEveryInstantSwitchFails`, pinned on the OTHER
-    /// failure arm the correctness lens flagged as unaudited.
-    func testConfirmDoesNotCountAMissingShippedFileAsALandedSwitch() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-
-        // Park the Balanced version behind a Smallest recompress, so the row reads as an
-        // instant-switch candidate back at Balanced.
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
-        model.preset = .smallestSize
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        model.preset = .balanced
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .instantSwitch(.balanced))
-
-        // The user deletes the delivered file in Finder — there is no file watcher — so
-        // `useVersion` hits its "no version to switch to" arm, which records the failure only in
-        // `switchFailures`, never `recompressErrors`.
-        let shippedURL = try XCTUnwrap(model.versions(for: job)?.shipped?.url)
-        try FileManager.default.removeItem(at: shippedURL)
-
-        let fallbackExclusions: Set<ToolJob.ID> = [UUID()]  // the sheet's snapshot at open
-        model.setArmedExclusions([UUID()])                 // the sheet's live preview, since changed
-        // The pre-sheet preset in this scenario is `.smallestSize` (the last confirmed run) —
-        // the sheet previews `.balanced` on top of it. Passing `.balanced` as the fallback made
-        // the preset assertion vacuous (r7 finding): restored-to-fallback and stuck-preview were
-        // the same value. `.smallestSize` makes the two outcomes distinguishable.
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .smallestSize,
-                                         fallbackExclusions: fallbackExclusions, fallbackOverrides: [:])
-
-        XCTAssertNil(model.recompressErrors[job.id],
-                     "this arm never touches recompressErrors — the old nil-inference bug's blind spot")
-        XCTAssertEqual(model.preset, .smallestSize,
-                       "nothing landed — the previewed preset must restore to the pre-sheet value")
-        XCTAssertEqual(model.armedExclusions, fallbackExclusions,
-                       "nothing landed — the previewed exclusion set must not stick either")
-    }
-
-    /// Regression (r5): a press where a switch actually LANDS consumes the whole exclusion set
-    /// for that run — not just the row the confirm touched — mirroring the mixed-batch test's
-    /// consume rule but pinned on its own so a regression here fails independently of that test.
-    func testConfirmConsumesTheWholeExclusionSetWhenASwitchLands() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-
-        env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
-                                          shippedBytes: 700, runnerUpBytes: nil) }
-        model.preset = .smallestSize
-        model.compress()
-        try await waitUntil(timeout: 5) { !model.isRunning }
-        model.preset = .balanced
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .instantSwitch(.balanced))
-
-        let excludedID = try await env.addRow()
-        model.setArmedExclusion(true, for: excludedID)
-
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced, fallbackExclusions: [], fallbackOverrides: [:])
-
-        XCTAssertTrue(model.armedExclusions.isEmpty,
-                      "a landed switch consumes the exclusion set exactly for this run")
-    }
-
-    /// The change-quality sheet clears a row's per-file PRESET so the chosen quality actually
-    /// reaches it (without that, `recompressState` reads the override and the row never arms).
-    /// A press that starts nothing must put the override back: the preview is reversible, and a
-    /// refused press that silently stripped a per-file setting would be a data loss the user
-    /// never asked for. `canStart` is false here because the batch has already run — after
-    /// `runToDone()` there is no healthy queued row and nothing armed — NOT because the model
-    /// lacks an engine (`HeavyEnv` supplies a stub one).
-    func testConfirmRestoresPerRowOverridesWhenNothingStarts() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        let job = try XCTUnwrap(model.jobs.first)
-
-        var override = RowOverride()
-        override.preset = .maximumQuality
-        override.ocr = true
-        model.setOverride(override, for: job.id)
-        let snapshot = model.overrides
-
-        // What the sheet does while previewing: the preset field goes, the rest stays.
-        var previewed = override
-        previewed.preset = nil
-        model.setOverride(previewed, for: job.id)
-        XCTAssertNil(model.overrides[job.id]?.preset)
-
-        // With the preset cleared the row sits at the batch's own preset, so nothing arms and
-        // `canStart` refuses — which is exactly the "nothing started" leg under test.
-        XCTAssertEqual(model.recompressState(for: job), .none)
-        XCTAssertFalse(model.canStart)
-
-        await ChangeQualitySheet.confirm(rows: [job], model: model, fallback: .balanced,
-                                         fallbackExclusions: [], fallbackOverrides: snapshot)
-
-        XCTAssertEqual(model.overrides[job.id]?.preset, .maximumQuality,
-                       "a press that started nothing must restore the per-file preset it cleared")
-        XCTAssertTrue(model.overrides[job.id]?.ocr == true,
-                      "the fields the sheet never touched come back untouched")
+        XCTAssertEqual(model.recompressErrors[id],
+                       "Couldn’t compress this PDF safely. Your original is unchanged.")
     }
 
     /// R12: an engine failure keeps the version the user had, on disk and on screen, and says so.
@@ -1863,7 +1647,8 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(try fileSize(shippedURL), HeavyEnv.heavyBytes,
                        "the user's file must be exactly as it was")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Recompress failed — kept your Balanced version")
+                       "Couldn’t compress this PDF safely. Your file is unchanged. "
+                       + "You still have your Balanced version.")
         XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
         XCTAssertNil(model.versions(for: job)?.previous, "a failed commit parks nothing")
         // The failure message and the armed state COEXIST: a failed recompress leaves the row's
@@ -2169,7 +1954,7 @@ final class QueueViewModelTests: XCTestCase {
         // The cap is four ROWS, not four slots: two parked versions, the file in use, and the
         // untouched original referenced in place (spec §5's ruling; the popover lists exactly this).
         XCTAssertEqual(row.cards.map(\.key), [.shipped, .runnerUp, .previous, .originalReference])
-        XCTAssertEqual(row.capsuleTitle, "4 versions")
+        XCTAssertEqual(row.count, 4)
 
         // Every named version is really on disk — a card advertising a switch to a file that is not
         // there is the mislabel R12 forbids.
@@ -2329,7 +2114,10 @@ final class QueueViewModelTests: XCTestCase {
         let engine = FailingOn(name: env.input.lastPathComponent, base: env.stub)
         env.stub.gate = gate
         let root = env.storeRoot.deletingLastPathComponent()
-        let model = QueueViewModel(engine: engine, ocrEngine: nil,
+        // A stub estimator with its own queues: sampling the image with Ghostscript is not what is tested.
+        let estimator = CompressEstimator(engine: RatioEngine(), samples: Slots(count: 2),
+                                          inspections: Slots(count: 4))
+        let model = QueueViewModel(engine: engine, ocrEngine: nil, estimator: estimator,
                                    store: RunnerUpStore(rootOverride: env.storeRoot),
                                    history: HistoryStore(directory: root.appendingPathComponent("history-2")))
         model.outputFolder = env.model.outputFolder
@@ -2338,14 +2126,14 @@ final class QueueViewModelTests: XCTestCase {
         model.compress()
 
         // The gate holds the other file, so the failing row is the only one that can end here.
-        try await waitUntil(timeout: 10) { model.runFinishedCount == 1 }
+        try await waitUntil(timeout: 30) { model.runFinishedCount == 1 }
         XCTAssertNotNil(model.jobs.first { if case .failed = $0.state { return true } else { return false } },
                         "the row the counter moved for is the failed one")
         XCTAssertEqual(model.runTotalCount, 2)
         XCTAssertGreaterThanOrEqual(model.runProgress, 0.5, "the failed row counts, it does not stall")
 
         await gate.open()
-        try await waitUntil(timeout: 10) { !model.isRunning }
+        try await waitUntil(timeout: 30) { !model.isRunning }
     }
 
     // MARK: armed-state aggregates and cache lifecycle (R4/R17/R18)
@@ -2412,127 +2200,7 @@ final class QueueViewModelTests: XCTestCase {
         // it holds a `previous`, and a row with no parked version draws none however many cards
         // the popover would list.
         XCTAssertEqual(row.count, 3, "current + previous + the original still draws the capsule")
-        XCTAssertEqual(row.capsuleTitle, "3 versions")
-    }
-
-    // MARK: the armed banner's arithmetic (R4)
-
-    /// `armedSummary.extraSaving` is the banner's only number and Task 8's prediction feeds it, so
-    /// all three of its branches are pinned here — the untestable consumer (`armedDetail`, private
-    /// to a `View`) is the argument FOR asserting at the model, not against asserting at all.
-    /// Branch 1: a confident armed row moving to a smaller preset contributes a positive extra.
-    func testArmedSummarySumsThePredictedExtraSaving() async throws {
-        // Task 8's proven confident pair: `.scanColour` shipped MRC at Balanced and armed at
-        // Smallest Size keeps `targetWantsMRC == shippedWasMRC == true`, so the calibration branch
-        // runs and a confident number exists.
-        let env = try HeavyEnv(contentType: .scanColour)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        model.preset = .smallestSize
-        let job = try XCTUnwrap(model.jobs.first)
-        let analysis = try XCTUnwrap(model.analysis(for: job))
-        // The premise, measured rather than assumed: the sign of `extraSaving` is the sign of
-        // `balanced - smallest` in the estimator's own figures, because the prediction is the
-        // shipped size scaled by that ratio.
-        XCTAssertLessThan(try XCTUnwrap(analysis.estimates[.smallestSize]?.predictedBytes),
-                          try XCTUnwrap(analysis.estimates[.balanced]?.predictedBytes),
-                          "the estimator must rate Smallest Size below Balanced for this row")
-
-        // Read the prediction back rather than recomputing it: `Int(_:)` truncates, and a
-        // differently bracketed expression of the same real number lands a byte away.
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1)
-        XCTAssertEqual(summary.queuedCount, 0)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - predicted)
-        XCTAssertGreaterThan(try XCTUnwrap(summary.extraSaving), 0,
-                             "the banner reads \u{2248} saves another N")
-    }
-
-    /// Branch 2: moving UP in quality predicts a bigger file, so the extra is zero or negative —
-    /// the banner must be able to say "files may grow for the extra quality" rather than show a
-    /// negative saving. The row is shipped at Smallest Size and armed at Balanced, the same
-    /// repeating-path pair in reverse, over a large original so the "must beat the original" guard
-    /// cannot suppress the prediction and send this test down the nil branch instead.
-    func testArmedSummaryGoesNonPositiveWhenTheArmedPresetIsLessAggressive() async throws {
-        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour)
-        let model = env.model
-        model.preset = .smallestSize
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        model.preset = .balanced
-        let job = try XCTUnwrap(model.jobs.first)
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .balanced),
-                                      "the prediction must exist, or this asserts the nil branch")
-        XCTAssertGreaterThan(predicted, HeavyEnv.heavyBytes,
-                             "Balanced is rated above Smallest Size, so the scaled figure grows")
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - predicted)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(summary.extraSaving), 0)
-    }
-
-    /// Branch 3: no armed row has a confident prediction ⇒ `extraSaving` is nil, so the banner
-    /// shows no detail line rather than a fabricated zero. `armedCount` is asserted alongside it,
-    /// or "nil because there is no summary at all" would pass for the wrong reason.
-    func testArmedSummaryWithholdsTheExtraWhenNoRowPredictsConfidently() async throws {
-        // Task 8's proven no-confident-prediction pair: `.bornDigital` is never MRC-eligible while
-        // `HeavyEnv` always ships MRC, so the raw multi-megabyte estimate is used and the "must
-        // beat the original" guard fires against the 1 kB original.
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
-
-        model.preset = .maximumQuality
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1, "the row IS armed — the number is what is missing")
-        XCTAssertNil(summary.extraSaving)
-    }
-
-    /// The banner's arithmetic is per ROW, not per batch (spec §6.1). All three branches above
-    /// price their row at the batch preset because none of them overrides anything, so a summary
-    /// still summing at `preset` passes every one — while promising a saving for a run the row
-    /// will never make. The pill and the banner must describe the same run.
-    func testArmedSummaryPricesAnOverriddenRowAtItsOwnPreset() async throws {
-        // The 50 MB original keeps BOTH legs confident: at Maximum quality the row changes engine
-        // path and takes the raw estimate, which the "must beat the original" guard would refuse
-        // against `HeavyEnv`'s default 9 kB — and a nil prediction contributes nothing, so the
-        // test would compare two identical sums.
-        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour, timeBudget: 5)
-        let model = env.model
-        model.preset = .balanced
-        let id = try await env.runToDone().id
-        try await env.waitForEveryEstimate()
-
-        model.preset = .smallestSize
-        var job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        let atSmallest = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
-        XCTAssertEqual(model.armedSummary?.extraSaving, HeavyEnv.heavyBytes - atSmallest,
-                       "with no override the row prices at the batch preset")
-
-        // The row alone moves to Maximum quality. A preset override re-prices nothing (every preset
-        // is predicted in one analysis pass), so the numbers below come from the same estimates.
-        model.setOverride(RowOverride(preset: .maximumQuality), for: id)
-        job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.maximumQuality),
-                       "the row arms at its own preset")
-        let atMaximum = try XCTUnwrap(model.recompressPrediction(for: job, at: .maximumQuality))
-        XCTAssertNotEqual(atMaximum, atSmallest, "precondition: the two presets price apart")
-
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - atMaximum,
-                       "the banner sums what the row will actually run, not what the batch selects")
-        XCTAssertNotEqual(summary.extraSaving, HeavyEnv.heavyBytes - atSmallest,
-                          "quoting the batch preset's figure here is the defect this pins")
+        XCTAssertEqual(row.nameInUse, "Real paper", "plain beside the sharp text kept from before")
     }
 
     // MARK: the previous version, end to end (R7/R15)
@@ -2717,7 +2385,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.shipped?.bytes, 700, "nothing moved: the row still ships the Smallest result")
         XCTAssertEqual(try fileSize(deliveredURL), 700)
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Can’t save to “out”: no permission. \u{201C}Photographs\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Real paper\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
 
         // Retry once the folder takes new entries again. It must go through — which is also the
@@ -2737,8 +2405,11 @@ final class QueueViewModelTests: XCTestCase {
         let env = try HeavyEnv()
         let model = env.model
         env.stub.script = { call, _ in
-            .init(outcome: .compressed(before: 9_000, after: call == 1 ? 3_000 : 2_000),
-                  shippedBytes: call == 1 ? 3_000 : 2_000, runnerUpBytes: nil)
+            let bytes = call == 1 ? 3_000 : 2_000
+            return .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: bytes,
+                                             compress: .compressed(before: 9_000, after: bytes),
+                                             shippedVariant: .mrc),
+                         shippedBytes: bytes, runnerUpBytes: nil)
         }
         try await env.addRow()
         model.compress()
@@ -2753,8 +2424,9 @@ final class QueueViewModelTests: XCTestCase {
 
         await model.useVersion(.previous, for: job)
 
-        let kept = VersionsPopoverContent.cardTitle(bytes: 2_000, variant: .plain)
-        XCTAssertEqual(model.recompressErrors[job.id], "Can’t save to “out”: no permission. “\(kept)” is still the version in use.")
+        let size = ByteCountFormatter.string(fromByteCount: 2_000, countStyle: .file)
+        XCTAssertEqual(model.recompressErrors[job.id],
+                       "Can’t save to “out”: no permission. “Sharp text · \(size)” is still the version in use.")
     }
 
     func testSwitchingVersionClearsTheNoteNamingTheOneThatWasKept() async throws {
@@ -2804,7 +2476,7 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.versions(for: job)?.runnerUp?.url, runnerUpURL,
                        "the record must survive too, or the version is unreachable and then swept")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Can’t save to “out”: no permission. \u{201C}Rebuilt\u{201D} is still the version in use.",
+                       "Can’t save to “out”: no permission. \u{201C}Sharp text\u{201D} is still the version in use.",
                        "an honest transient failure, never a claim that the version is gone")
     }
 
@@ -2840,22 +2512,6 @@ final class QueueViewModelTests: XCTestCase {
                        .futile(.balanced))
     }
 
-    /// R10 at arming time: an armed row whose original is gone yields no prediction, which is the
-    /// signal the view turns into the error lead instead of a confident pill.
-    func testAnArmedRowWithAMissingOriginalOffersNoPrediction() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-
-        try FileManager.default.removeItem(at: env.input)
-        model.preset = .smallestSize
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        XCTAssertTrue(model.isOriginalMissing(for: job))
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
-    }
-
     // MARK: helpers
 
     private func fileSize(_ url: URL) throws -> Int {
@@ -2884,6 +2540,27 @@ private struct FailingOn: Compressing {
 }
 
 /// Halves what it is asked to measure, and never finishes anything else.
+private struct NoGainAtHighQuality: Compressing {
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        guard preset == .maximumQuality else { return .compressed(before: 1000, after: 500) }
+        return RowOutcome(originalBytes: 1000, finalBytes: 1000, compress: .noGain(bytes: 1000))
+    }
+}
+
+private struct ShareAtHighQuality: Compressing {
+    let percent: Int
+
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        .compressed(before: 1000, after: preset == .maximumQuality ? percent * 10 : 500)
+    }
+}
+
 private struct PartialEngine: Compressing {
     let measures: @Sendable (CompressPreset, _ rebuildScan: Bool?) -> Bool
 

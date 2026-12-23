@@ -120,15 +120,15 @@ private final class Followed: @unchecked Sendable {
 }
 
 private extension CompressEstimator {
-    func lastAnalysis(_ input: URL, mrcEligible: Bool = true, keepsRebuilt: Bool = false) async -> Analysis {
+    func lastAnalysis(_ input: URL, mrcEligible: Bool = true, keeps: EngineVariant? = nil) async -> Analysis {
         var last = Analysis()
-        for await analysis in analyse(input, mrcEligible: mrcEligible, keepsRebuilt: keepsRebuilt,
+        for await analysis in analyse(input, mrcEligible: mrcEligible, keeps: keeps,
                                       first: .balanced) { last = analysis }
         return last
     }
 
     func follow(_ input: URL, first: CompressPreset = .balanced) -> Followed {
-        Followed(analyse(input, mrcEligible: true, keepsRebuilt: false, first: first))
+        Followed(analyse(input, mrcEligible: true, keeps: nil, first: first))
     }
 }
 
@@ -388,15 +388,15 @@ final class EstimatorTests: XCTestCase {
                        Array(repeating: TestSupport.fileSize(input), count: 3))
     }
 
-    /// The smaller of a scan's two versions is delivered, unless the rebuilt one is always kept.
+    /// The smaller of a scan's two versions is delivered, unless one kind is always kept.
     func testAScanIsPricedAtTheVersionThatWillBeDelivered() async throws {
         let estimator = CompressEstimator(analyser: FixedAnalyser(type: .scanColour),
                                           engine: Self.photographsWin, timer: ManualTimer().timer)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
         let size = Double(TestSupport.fileSize(input))
 
-        let smaller = await estimator.lastAnalysis(input, keepsRebuilt: false)
-        let rebuilt = await estimator.lastAnalysis(input, keepsRebuilt: true)
+        let smaller = await estimator.lastAnalysis(input)
+        let rebuilt = await estimator.lastAnalysis(input, keeps: .mrc)
 
         XCTAssertEqual(smaller.estimates[.balanced]?.predictedBytes, Int((size * 0.2).rounded()))
         XCTAssertEqual(rebuilt.estimates[.balanced]?.predictedBytes, Int((size * 0.3).rounded()))
@@ -480,20 +480,38 @@ final class EstimatorTests: XCTestCase {
 
         XCTAssertEqual(model.analysis(for: job)?.isFinal, false)
         let rows = QualityPopover.rows(for: model)
-        XCTAssertNotNil(QualityPopover.batchTotal(rows: rows, candidate: .balanced))
-        XCTAssertNil(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize))
+        XCTAssertTrue(QualityPopover.total(rows: rows, candidate: .balanced).text.hasPrefix("about "))
+        XCTAssertEqual(QualityPopover.total(rows: rows, candidate: .smallestSize).text, "Estimating…")
     }
 
     @MainActor
     func testAlwaysRebuildingScansPricesARowAtTheRebuiltVersion() async throws {
         let model = try queue(engine: Self.photographsWin)
-        model.rebuildWithoutAsking = true
+        await model.setScanPreference(.sharpText)
         let input = try Fixtures.bornDigitalPDF(pages: 1)
         model.add([input])
         try await waitUntil(timeout: patience) { model.jobs.first?.estimate != nil }
 
         XCTAssertEqual(model.jobs.first?.estimate?.predictedBytes,
                        Int((Double(TestSupport.fileSize(input)) * 0.3).rounded()))
+    }
+
+    @MainActor
+    func testAlwaysRealPaperPricesAWaitingScanAtItsRealPaperVersion() async throws {
+        let model = try queue(engine: Self.sharpTextWins)
+        defer { model.jobs.forEach(model.remove) }
+        let input = try Fixtures.bornDigitalPDF(pages: 1)
+        let size = Double(TestSupport.fileSize(input))
+        model.add([input])
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
+        }
+
+        await model.setScanPreference(.realPaper)
+
+        try await waitUntil(timeout: patience) {
+            model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())
+        }
     }
 
     @MainActor
@@ -540,6 +558,7 @@ final class EstimatorTests: XCTestCase {
 
         var calls: Int { lock.withLock { _calls } }
         var inFlight: Int { lock.withLock { _inFlight } }
+        func hold() { lock.withLock { _isHeld = true } }
         func release() { lock.withLock { _isHeld = false } }
 
         func compress(_ input: URL, preset: CompressPreset, to output: URL,
@@ -578,7 +597,7 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testNothingIsSampledWhileARunIsOnAndEveryFileIsPricedAfterIt() async throws {
+    func testNothingIsSampledWhileARunIsOnNorAfterItUntilAskedFor() async throws {
         let samples = SampleEngine(held: true), run = runEngine(), gate = Gate()
         run.gate = gate
         let model = try queue(engine: samples, run: run)
@@ -595,7 +614,12 @@ final class EstimatorTests: XCTestCase {
         samples.release()
         await gate.open()
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model) == [3, 3, 3, 3] }
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(samples.calls, sampled)
+
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model) == [3, 3, 3, 3] && isPriced(model) }
     }
 
     @MainActor
@@ -629,14 +653,62 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testAFinishedFileFarDownTheListIsPricedAtEveryQuality() async throws {
-        let model = try queue(engine: SampleEngine(), run: runEngine())
+    func testAFinishedFileFarDownTheListIsPricedAtEveryQualityOnlyOnceAskedFor() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
         model.add(try copies(61))
         try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        let sampled = samples.calls
 
         model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        model.preset = .smallestSize
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(figures(model).last, 1)
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
+        XCTAssertEqual(samples.calls, sampled + 3, "the files priced already are not sampled again")
+    }
+
+    @MainActor
+    func testAFinishedFileGivenItsOwnQualityIsNotPricedUnasked() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+
+        let last = try XCTUnwrap(model.jobs.last).id
+        model.setOverride(RowOverride(preset: .smallestSize), for: last)
+
+        XCTAssertFalse(model.isPricing(last))
+    }
+
+    @MainActor
+    func testPricingOfFinishedFilesThatIsStoppedKeepsItsFiguresAndIsDoneWhenAskedAgain() async throws {
+        let samples = SampleEngine()
+        let model = try queue(engine: samples, run: runEngine())
+        defer { model.jobs.forEach(model.remove) }
+        model.add(try copies(61))
+        try await waitUntil(timeout: patience) { [self] in isPriced(model) }
+        model.compress()
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        samples.hold()
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { samples.inFlight == 1 }
+
+        model.stopPricingFinished()
+        try await waitUntil(timeout: patience) { samples.inFlight == 0 }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
+        XCTAssertEqual(figures(model).last, 1)
+
+        samples.release()
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
     }
 
     /// Far down the list, so that a quality chosen just before Start still has to be priced.
@@ -666,13 +738,16 @@ final class EstimatorTests: XCTestCase {
     }
 
     @MainActor
-    func testAPricingStoppedByARunIsDoneAfterIt() async throws {
+    func testAPricingStoppedByARunIsDoneOnceAskedForAfterIt() async throws {
         let run = runEngine()
         let model = try queue(engine: SampleEngine(), run: run)
         defer { model.jobs.forEach(model.remove) }
         try await startWhilePricingAgain(model, run: run)
+        try await waitUntil(timeout: patience) { !model.isRunning }
+        XCTAssertFalse(model.jobs.contains { model.isPricing($0.id) })
 
-        try await waitUntil(timeout: patience) { [self] in !model.isRunning && figures(model).allSatisfy { $0 == 3 } }
+        model.priceFinishedRows()
+        try await waitUntil(timeout: patience) { [self] in figures(model).allSatisfy { $0 == 3 } && isPriced(model) }
     }
 
     /// A rebuilt scan comes out smaller than one left as photographs.
@@ -720,7 +795,7 @@ final class EstimatorTests: XCTestCase {
             model.jobs.first?.estimate?.predictedBytes == Int((size * 0.2).rounded())
         }
 
-        model.rebuildWithoutAsking = true
+        await model.setScanPreference(.sharpText)
 
         try await waitUntil(timeout: patience) {
             model.jobs.first?.estimate?.predictedBytes == Int((size * 0.3).rounded())
@@ -811,11 +886,16 @@ final class EstimatorTests: XCTestCase {
     // MARK: helpers
 
     /// The version left as photographs comes out smaller, and the rebuilt one is kept beside it.
-    private static let photographsWin = ScriptedEngine { _, _ in
-        var outcome = RowOutcome.compressed(before: 1000, after: 200)
-        outcome.shippedVariant = .plain
-        outcome.runnerUp = RetainedVariant(kind: .mrc, bytes: 300, searchable: false)
-        return outcome
+    private static let photographsWin = scan(smaller: .plain, larger: .mrc)
+    private static let sharpTextWins = scan(smaller: .mrc, larger: .plain)
+
+    private static func scan(smaller: EngineVariant, larger: EngineVariant) -> ScriptedEngine {
+        ScriptedEngine { _, _ in
+            var outcome = RowOutcome.compressed(before: 1000, after: 200)
+            outcome.shippedVariant = smaller
+            outcome.runnerUp = RetainedVariant(kind: larger, bytes: 300, searchable: false)
+            return outcome
+        }
     }
 
     /// The page counts of the samples an engine was given.

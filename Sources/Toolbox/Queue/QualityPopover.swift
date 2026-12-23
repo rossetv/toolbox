@@ -14,10 +14,13 @@ import SwiftUI
 struct QualityPopover: View {
     @ObservedObject var model: QueueViewModel
 
-    static let width: CGFloat = 400
+    static let width: CGFloat = 440
 
     var body: some View {
         Self.presetList(rows: Self.rows(for: model), selected: model.preset) { model.preset = $0 }
+            // A finished file is priced only while something shows the figures.
+            .onAppear { model.priceFinishedRows() }
+            .onDisappear { model.stopPricingFinished() }
     }
 
     /// Takes the rows ready-made, so each file's size is read once per redraw, not once per preset.
@@ -26,13 +29,14 @@ struct QualityPopover: View {
         PopoverChrome(width: width) {
             VStack(spacing: 1) {
                 ForEach(CompressPreset.allCases) { preset in
+                    let total = Self.total(rows: rows, candidate: preset)
                     RadioRow(
                         title: preset.title,
                         subtitle: subtitle(for: preset),
                         isSelected: selected == preset,
-                        trailingValue: totalText(rows: rows, candidate: preset),
+                        trailingValue: total.text,
+                        trailingDetail: total.leftOut,
                         badge: preset == .balanced ? "RECOMMENDED" : nil,
-                        showsUnselectedIndicator: false,
                         action: { select(preset) }
                     )
                 }
@@ -44,7 +48,7 @@ struct QualityPopover: View {
     /// Every row Start would compress at one quality or another, with its own override preset
     /// (nil = follows the batch) and its analysis, decoupled from `ToolJob` so the pure total below
     /// is directly testable. That leaves out a locked, damaged or skipped file, and counts a
-    /// finished one at each quality that would arm it to run again, whichever is chosen.
+    /// finished one at every quality: at the size it has where that quality would not run it again.
     static func rows(for model: QueueViewModel) -> [RowInput] {
         model.jobs.compactMap { job -> RowInput? in
             let isWaiting = QueueRowPartition.classify(job: job, inspections: model.inspections,
@@ -54,65 +58,69 @@ struct QualityPopover: View {
                 if case .armed = model.recompressState(for: job, batch: $0) { return true }
                 return false
             }
-            guard !runsAt.isEmpty else { return nil }
+            let finished = !isWaiting && model.hasQualityToChange(job) ? model.versions(for: job) : nil
+            guard finished != nil || !runsAt.isEmpty else { return nil }
             let analysis = model.analysis(for: job)
-            return RowInput(overridePreset: model.overrides[job.id]?.preset,
-                            estimates: analysis?.estimates,
-                            inputBytes: fileSize(of: job.url),
-                            isEstimating: analysis?.isFinal != true,
-                            runsAt: Set(runsAt))
+            let own = model.overrides[job.id]?.preset
+            var claims: [CompressPreset: SizeClaim] = [:]
+            for quality in CompressPreset.allCases {
+                claims[quality] = model.forecast(for: job, at: quality)
+            }
+            var kept: [CompressPreset: Int] = [:]
+            if let finished, let held = model.held(finished, original: job.url), held.quality != finished.madeAt {
+                for quality in CompressPreset.allCases where (own ?? quality) == held.quality {
+                    kept[quality] = held.bytes
+                }
+            }
+            return RowInput(overridePreset: own,
+                            claims: claims,
+                            isEstimating: analysis?.isFinal != true || model.isPricing(job.id),
+                            isPricedAlone: model.chosenAlone.contains(job.id),
+                            // A finished file without its original cannot be made again.
+                            runsAt: finished != nil && model.isOriginalMissing(for: job) ? [] : Set(runsAt),
+                            currentBytes: finished.map { model.bytesInUse(job, $0) },
+                            keptBytes: kept)
         }
-    }
-
-    private static func fileSize(of url: URL) -> Int? {
-        // A link reports its own size, not that of the file it points to.
-        (try? url.canonical.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
     }
 
     struct RowInput {
         let overridePreset: CompressPreset?
-        let estimates: [CompressPreset: SizeEstimate]?
-        var inputBytes: Int? = nil
+        /// What a run would give, at each quality that has an estimate.
+        let claims: [CompressPreset: SizeClaim]
         /// An estimate missing now may still come.
         var isEstimating = false
+        /// Priced for the chosen quality alone, so a figure missing at another was never asked for.
+        var isPricedAlone = false
         /// The batch qualities at which Start would compress this file.
         var runsAt = Set(CompressPreset.allCases)
+        /// The size of a finished file, which it keeps at a quality that would not run it again.
+        var currentBytes: Int? = nil
+        /// The size of a version kept from earlier, at the batch qualities it would be put back for.
+        var keptBytes: [CompressPreset: Int] = [:]
+
+        /// Its own quality wins over `candidate`. Nil when it would run and has no estimate.
+        fileprivate func claim(at candidate: CompressPreset) -> SizeClaim? {
+            if let kept = keptBytes[candidate] { return .exact(kept) }
+            guard runsAt.contains(candidate) else { return currentBytes.map { .exact($0) } }
+            return claims[overridePreset ?? candidate]
+        }
     }
 
-    /// The right-aligned total for one candidate preset, "as if the whole batch ran there" —
-    /// except a row that overrides its OWN preset never moves off it (spec §6.1): the override
-    /// always wins, regardless of which row the popover is asking about. Nil when any row has no
-    /// estimate: a sum without it would read as the whole batch.
-    static func batchTotal(rows: [RowInput], candidate: CompressPreset) -> Int? {
-        var total = 0
-        for row in rows where row.runsAt.contains(candidate) {
-            guard let estimate = row.estimates?[row.overridePreset ?? candidate] else { return nil }
-            total += estimate.predictedBytes
+    /// The total for one preset, "as if the whole batch ran there", and how many files with no
+    /// estimate it leaves out. "Estimating…" while one may still come. A dash when there is
+    /// nothing to add up, or a file priced for another quality alone has no figure for this one.
+    static func total(rows: [RowInput], candidate: CompressPreset) -> (text: String, leftOut: String?) {
+        let rows = rows.filter { $0.runsAt.contains(candidate) || $0.currentBytes != nil }
+        guard !rows.isEmpty else { return ("—", nil) }
+        let unknown = rows.filter { $0.claim(at: candidate) == nil }
+        if unknown.contains(where: \.isEstimating) { return ("Estimating…", nil) }
+        if unknown.contains(where: { $0.currentBytes == nil && $0.isPricedAlone && !$0.claims.isEmpty }) {
+            return ("—", nil)
         }
-        return total
-    }
-
-    /// The predicted total, "Estimating…" while a figure it needs may still come, or the files' own
-    /// size, marked "total", when it cannot be predicted. A dash when there is nothing to add up, a
-    /// size cannot be read, or a file is priced at another quality and not yet at this one.
-    static func totalText(rows: [RowInput], candidate: CompressPreset) -> String {
-        let rows = rows.filter { $0.runsAt.contains(candidate) }
-        guard !rows.isEmpty else { return "—" }
-        if let predicted = batchTotal(rows: rows, candidate: candidate) {
-            return QueueByteFormat.string(predicted)
-        }
-        if rows.contains(where: { $0.isEstimating && $0.estimates?[$0.overridePreset ?? candidate] == nil }) {
-            return "Estimating…"
-        }
-        // The files' own size would read as "this quality shrinks nothing".
-        if rows.contains(where: {
-            $0.estimates?.isEmpty == false && $0.estimates?[$0.overridePreset ?? candidate] == nil
-        }) {
-            return "—"
-        }
-        let sizes = rows.compactMap(\.inputBytes)
-        guard sizes.count == rows.count else { return "—" }
-        return "\(QueueByteFormat.string(sizes.reduce(0, +))) total"
+        guard unknown.count < rows.count else { return ("Not known", nil) }
+        var total = SizeTotal()
+        rows.compactMap { $0.claim(at: candidate) }.forEach { total.add($0) }
+        return (total.text, unknown.isEmpty ? nil : SizeTotal.leftOut(unknown.count))
     }
 
     /// Copy verbatim from the handoff (screen 04).

@@ -142,7 +142,7 @@ enum Theme {
         static let input: CGFloat = 11
         /// Control/chip corner (handoff `control`, 8px) — buttons, verb chips.
         static let control: CGFloat = 8
-        /// Row and option-card corner (handoff, 10px) — `QueueRow`, `OptionCard`, `VariantCard`.
+        /// Row and option-card corner (handoff, 10px) — `QueueRow`.
         static let row: CGFloat = 10
         /// Sheet corner (handoff, 14px) — `SheetChrome`.
         static let sheet: CGFloat = 14

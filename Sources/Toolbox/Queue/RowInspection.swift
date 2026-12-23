@@ -6,13 +6,14 @@
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
 import Foundation
+import PDFKit
 
 /// One row's overrides of the batch settings (spec §6.1, design screen 04c). Sparse on purpose —
 /// an absent field means "match the batch", and clearing every field is what the popover's
 /// "Reset override" link does.
 ///
 /// There is deliberately **no `compress` field**: screen 04c offers exactly three controls
-/// (Quality, Rebuild the scan, Read the text), so the Compress verb is batch-level only. That is
+/// (Quality, Sharp text, Read the text), so the Compress verb is batch-level only. That is
 /// also why `QueueViewModel.effectiveVerbs(for:)` needs a floor on one side only — `ocr` is the
 /// single verb a row can turn off, and it may not turn off the row's last one.
 struct RowOverride: Equatable {
@@ -47,6 +48,19 @@ struct RowInspection: Equatable {
     /// Why this file cannot be worked on. `nil` for a healthy row; never `.compressFailed`, which
     /// is a RUN outcome (spec §6.5's rescue), not something an unopened file can exhibit.
     var problem: RowProblem?
+    /// The kinds of scan the engine could rebuild this file as: attached files, bookmarks and more
+    /// rule a rebuild out whatever the pages hold. Nil when that is not known.
+    var rebuildable: Set<PDFContentType>?
+
+    func canRebuild(_ type: PDFContentType) -> Bool? { rebuildable?.contains(type) }
+
+    static func rebuildableKinds(of url: URL) -> Set<PDFContentType>? {
+        guard let document = PDFDocument(url: url) else { return nil }
+        var kinds: Set<PDFContentType> = []
+        if (try? CompressEngine.canRebuildMRC(document)) == true { kinds.insert(.scanColour) }
+        if (try? CompressEngine.canRebuildBilevel(document)) == true { kinds.insert(.scanBilevel) }
+        return kinds
+    }
 
     /// The Ready screen's one-line description of the file — or, on a problem row, the condition
     /// itself (design screen 10 puts the condition in the same slot).

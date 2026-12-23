@@ -35,9 +35,16 @@ struct PerFileSettingsPopover: View {
             rebuildToggle(for: job)
             ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
             Divider()
+            estimateRow(job)
+        }
+        .padding(10)
+    }
+
+    private func estimateRow(_ job: ToolJob) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 (Text("Estimate ").themeFont(.body13)
-                    + Text(estimateText(for: job)).themeFont(.body13).fontWeight(.semibold))
+                    + Text(Self.estimateText(for: job, model: model)).themeFont(.body13).fontWeight(.semibold))
                     .foregroundStyle(Theme.Colors.text)
                 Spacer(minLength: Theme.Spacing.small)
                 // Hidden rather than removed while the row matches the batch: this footer row's
@@ -50,8 +57,10 @@ struct PerFileSettingsPopover: View {
                     .disabled(!hasOverride)
                     .accessibilityHidden(!hasOverride)
             }
+            if let note = model.forecast(for: job, at: model.effectivePreset(for: job.id))?.textCaveat {
+                Text(note).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+            }
         }
-        .padding(10)
     }
 
     /// The same question the row's mark asks (`QueueViewModel.differsFromBatch`), not "is there an
@@ -83,11 +92,11 @@ struct PerFileSettingsPopover: View {
         case .hidden:
             EmptyView()
         case .enabled:
-            ToggleRow(title: "Rebuild the scan", stateLine: rebuildStateLine, isOn: rebuildBinding)
+            ToggleRow(title: "Sharp text", stateLine: rebuildStateLine, isOn: rebuildBinding)
         case .disabledAtMaximumQuality:
             // Kept to one line's worth of copy on purpose: this popover's height must not move as
             // the quality segments are clicked, and the fuller "…never rebuilds a scan" wrapped.
-            ToggleRow(title: "Rebuild the scan",
+            ToggleRow(title: "Sharp text",
                      stateLine: "Off — High quality never rebuilds", isOn: .constant(false))
                 .disabled(true)
         }
@@ -96,7 +105,7 @@ struct PerFileSettingsPopover: View {
     private var rebuildStateLine: String {
         (model.overrides[jobID]?.rebuildScan ?? true)
             ? "On — text traced, paper flattened"
-            : "Off — stamps stay photographic"
+            : "Real paper only"
     }
 
     private var rebuildBinding: Binding<Bool> {
@@ -149,11 +158,9 @@ struct PerFileSettingsPopover: View {
     /// pass `QueueViewModel.setOverride` re-schedules whenever the rebuild opt-out flips, so
     /// this always reads the number the row itself would show, never a second, independently
     /// computed one.
-    private func estimateText(for job: ToolJob) -> String {
-        guard let bytes = model.analysis(for: job)?.estimates[model.effectivePreset(for: jobID)]?.predictedBytes else {
-            return "…"
-        }
-        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    static func estimateText(for job: ToolJob, model: QueueViewModel) -> String {
+        if let claim = model.forecast(for: job, at: model.effectivePreset(for: job.id)) { return claim.text }
+        return model.analysis(for: job)?.isFinal == true ? "Not known" : "…"
     }
 
     // MARK: override mutation

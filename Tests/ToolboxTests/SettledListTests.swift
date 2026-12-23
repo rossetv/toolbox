@@ -332,7 +332,7 @@ final class SettledListTests: XCTestCase {
 
     private func ready(_ name: String, _ kilobytes: Int, guess: Int) -> SettledList.File {
         var file = row(name, .ready, kilobytes)
-        file.estimatedBytes = guess * 1_000
+        file.claim = .about(guess * 1_000)
         return file
     }
 
@@ -409,12 +409,20 @@ final class SettledListTests: XCTestCase {
 
     func testAListNeverRunCountsItsFilesAndOnlyEstimatesWhatItCan() {
         var unknown = row("b", .ready, 2_000)
-        unknown.estimatedBytes = nil
+        unknown.claim = nil
         let list = SettledList(files: [ready("a", 1_000, guess: 400), unknown])
 
         XCTAssertEqual(list.headline, "2 files")
         XCTAssertEqual(list.place, "3 MB total")
         XCTAssertEqual(list.placeDetail, "Your originals stay exactly where they are.")
+    }
+
+    /// Text goes on top, so the size the files have now would promise too much.
+    func testFilesThatMayOnlyGrowWithTheirTextAreNotGivenAPlainTotal() {
+        var file = row("a", .ready, 1_000)
+        file.claim = .atMostBeforeText(1_000_000)
+
+        XCTAssertEqual(SettledList(files: [file]).place, "up to about 1 MB")
     }
 
     func testFilesNotYetReadOfferToFinish() {
@@ -438,14 +446,85 @@ final class SettledListTests: XCTestCase {
         XCTAssertFalse(texts(SettledList(files: files)).contains { $0.hasPrefix("Stopped") })
     }
 
-    func testAWaitingScanQuestionIsAskedFirst() {
+    func testAnUnansweredScanLeadsTheFinishedFiles() {
         var files = five()
         files[4].standing = .question
         let list = SettledList(files: files, seconds: 12)
 
-        XCTAssertEqual(list.details.last, .init(text: "1 scan has a question for you", isStrong: true))
+        XCTAssertEqual(list.groups.map(\.kind), [.finished])
+        XCTAssertEqual(list.groups.first?.ids.first, files[4].id)
         XCTAssertEqual(list.mark, .note)
-        XCTAssertEqual(titles(list), ["1 has a question", "4 finished"])
+        XCTAssertEqual(texts(list), ["48.2 MB \u{2192} 15.6 MB", "1 made searchable", "took 12 seconds"])
+    }
+
+    // MARK: after a change of quality
+
+    /// A finished file a change to Smallest set out to change, `was` and `now` in thousands of bytes.
+    private func changed(_ name: String, was: Int, now: Int,
+                         _ standing: QualityRun.Standing = .changed) -> SettledList.File {
+        var file = done(name, was * 3, now, standing == .notReached ? .notRedone : .done)
+        file.change = .init(target: .smallestSize, standing: standing, bytesBefore: was * 1_000)
+        return file
+    }
+
+    private func left(_ name: String) -> SettledList.File {
+        var file = done(name, 3_000, 1_000)
+        file.change = .init(target: .smallestSize, standing: .stayed)
+        return file
+    }
+
+    func testTheFinishedScreenSaysWhatAChangeDidInPlaceOfTheTotals() {
+        let list = SettledList(files: [changed("Lease", was: 4_000, now: 2_000),
+                                       changed("Plans", was: 1_000, now: 900),
+                                       changed("Form", was: 500, now: 500, .noSmaller),
+                                       left("Quote"), left("Scan")], seconds: 12)
+
+        XCTAssertEqual(texts(list),
+                       ["2 files changed to Smallest, 2.1 MB smaller than before. 3 stayed as they were."])
+    }
+
+    func testAChangeSaysWhetherItMadeTheFilesLargerOrBarelyDifferent() {
+        XCTAssertEqual(texts(SettledList(files: [changed("Lease", was: 2_000, now: 3_000)])),
+                       ["1 file changed to Smallest, 1 MB larger than before."])
+        XCTAssertEqual(texts(SettledList(files: [changed("Lease", was: 2_000, now: 1_990), left("Quote")])),
+                       ["1 file changed to Smallest, about the same size as before. 1 stayed as it was."])
+    }
+
+    func testAChangeThatFailedOnAFileSaysSoAndTakesAwayTheTick() {
+        var failed = changed("Scan", was: 1_000, now: 1_000, .failed)
+        failed.standing = .note
+        failed.hasNote = true
+        let list = SettledList(files: [changed("Lease", was: 4_000, now: 2_000), failed])
+
+        XCTAssertEqual(texts(list),
+                       ["1 file changed to Smallest, 2 MB smaller than before. 1 file couldn't be changed."])
+        XCTAssertEqual(list.mark, .note)
+    }
+
+    func testAStoppedChangeCountsOnlyTheFilesItSetOutToChange() {
+        let list = SettledList(files: [changed("Lease", was: 4_000, now: 2_000),
+                                       changed("Plans", was: 1_000, now: 1_000, .notReached),
+                                       changed("Scan", was: 1_000, now: 1_000, .notReached),
+                                       left("Quote")])
+
+        XCTAssertEqual(list.headline, "Stopped after 1 of 3 files")
+        XCTAssertEqual(texts(list), ["1 file changed to Smallest, 2 MB smaller than before. "
+                                     + "2 files weren't reached and keep the version they had."])
+        XCTAssertEqual(list.mark, .stopped)
+    }
+
+    func testAChangeStoppedBeforeItsFirstFileSaysNothingChanged() {
+        let list = SettledList(files: [changed("Lease", was: 1_000, now: 1_000, .notReached), left("Quote")])
+
+        XCTAssertEqual(list.headline, "Stopped after 0 of 1 file")
+        XCTAssertEqual(texts(list), ["Nothing changed yet. 1 file wasn't reached and keeps the version it had."])
+    }
+
+    func testAChangeStillAtWorkIsNotSummedUp() {
+        let list = SettledList(files: [changed("Lease", was: 4_000, now: 2_000),
+                                       changed("Plans", was: 1_000, now: 1_000, .waiting)])
+
+        XCTAssertFalse(texts(list).contains { $0.contains("changed to") }, texts(list).joined())
     }
 
     func testASwitchInProgressOffersNoQualityChange() {
@@ -537,8 +616,7 @@ final class SettledListTests: XCTestCase {
 
         let list = model.settled
         XCTAssertEqual(list.headline, "Stopped after 0 of 3 files")
-        XCTAssertEqual(list.details.map(\.text).filter { $0.contains("redone") || $0.contains("question") },
-                       ["3 not redone", "3 scans have a question for you"])
+        XCTAssertEqual(list.details.map(\.text).filter { $0.contains("redone") }, ["3 not redone"])
         XCTAssertEqual(list.groups.map(\.kind), [.notRedone])
         XCTAssertEqual(list.groups.first?.ids.count, 3)
         XCTAssertEqual(list.nextStep, .start(title: "Recompress 3 PDFs"))
@@ -592,7 +670,7 @@ final class SettledListTests: XCTestCase {
         let job = try await env.runToDone()
 
         XCTAssertEqual(env.model.standing(of: job), .question)
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         XCTAssertEqual(env.model.standing(of: job), .done)
     }
 
@@ -701,7 +779,7 @@ final class SettledListTests: XCTestCase {
     func testTryAgainLeavesALostSwitchAlone() async throws {
         let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
         let job = try await env.runToDone()
-        await env.model.resolveConsent(job.id, keepRebuilt: true)
+        await env.model.resolveConsent(job.id, keeping: .mrc)
         try FileManager.default.removeItem(at: try XCTUnwrap(env.model.deliveredURL(for: job)))
         await env.model.useVersion(.runnerUp, for: job)
         XCTAssertEqual(env.model.standing(of: env.model.jobs[0]), .blocked)
@@ -715,7 +793,7 @@ final class SettledListTests: XCTestCase {
 
     func testALostSwitchIsLeftAloneEvenWhenTheFirstRunMadeNoFile() async throws {
         let env = try HeavyEnv(defaults: try XCTUnwrap(UserDefaults(suiteName: "settled-\(UUID().uuidString)")))
-        env.model.rebuildWithoutAsking = true
+        await env.model.setScanPreference(.sharpText)
         env.stub.script = { call, _ in
             guard call > 1 else {
                 return .init(outcome: .noGain(bytes: 9_000), shippedBytes: nil, runnerUpBytes: nil)

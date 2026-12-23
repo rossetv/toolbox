@@ -371,8 +371,8 @@ final class HistoryStoreTests: XCTestCase {
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
         // Only the first file is redone, so the calls come in a known order.
-        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
         env.model.preset = .maximumQuality
+        keepAsItIs(1, in: env.model)
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
@@ -403,7 +403,7 @@ final class HistoryStoreTests: XCTestCase {
         try await run(env.model)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 4_000, "the file as it is now")
 
-        await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
+        await env.model.resolveConsent(env.model.jobs[0].id, keeping: .mrc)
 
         XCTAssertEqual(env.history.batches.map(\.savedBytes), [8_000, 8_000])
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
@@ -425,10 +425,16 @@ final class HistoryStoreTests: XCTestCase {
         }
     }
 
+    /// Gives a finished file the quality it has as its own, so the batch moving leaves it alone.
+    private func keepAsItIs(_ index: Int, in model: QueueViewModel) {
+        let job = model.jobs[index]
+        model.setOverride(RowOverride(preset: model.versions(for: job)?.rowPreset), for: job.id)
+    }
+
     /// Redoes the first file alone, then takes its rebuilt version.
     private func redoFirstAlone(_ env: HeavyEnv) async throws {
-        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
         env.model.preset = .maximumQuality
+        keepAsItIs(1, in: env.model)
         try await run(env.model)
     }
 
@@ -444,11 +450,11 @@ final class HistoryStoreTests: XCTestCase {
         try await run(env.model)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
 
-        await env.model.resolveConsent(id, keepRebuilt: true)
+        await env.model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
 
         try await redoFirstAlone(env)
-        await env.model.resolveConsent(id, keepRebuilt: true)
+        await env.model.resolveConsent(id, keeping: .mrc)
 
         XCTAssertEqual(env.history.lifetimeSavedBytes, 8_000)
     }
@@ -505,11 +511,11 @@ final class HistoryStoreTests: XCTestCase {
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
-        await env.model.resolveConsent(id, keepRebuilt: true)
+        await env.model.resolveConsent(id, keeping: .mrc)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 1_000)
 
-        env.model.setArmedExclusion(true, for: env.model.jobs[1].id)
         env.model.preset = .maximumQuality
+        keepAsItIs(1, in: env.model)
         try await add([try Fixtures.imagePDF()], to: env.model)
         try await run(env.model)
 
@@ -530,7 +536,7 @@ final class HistoryStoreTests: XCTestCase {
         try await run(env.model)
         XCTAssertEqual(env.history.batches.first?.savedBytes, 6_000)
 
-        await env.model.resolveConsent(env.model.jobs[0].id, keepRebuilt: true)
+        await env.model.resolveConsent(env.model.jobs[0].id, keeping: .mrc)
 
         XCTAssertEqual(env.history.batches.first?.savedBytes, 5_000)
         XCTAssertEqual(env.history.lifetimeSavedBytes, 5_000)
@@ -559,7 +565,7 @@ final class HistoryStoreTests: XCTestCase {
         env.model.compress()
         try await waitUntil(timeout: 10) { ocr.recogniseCallCount == 2 }
 
-        let answer = Task { await env.model.resolveConsent(id, keepRebuilt: true) }
+        let answer = Task { await env.model.resolveConsent(id, keeping: .mrc) }
         try await waitUntil(timeout: 10) { env.model.pendingConsents.isEmpty }
         await gate.open()
         await answer.value
@@ -696,7 +702,7 @@ final class HistoryStoreTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let env = try HeavyEnv(defaults: defaults)
-        env.model.rebuildWithoutAsking = true
+        await env.model.setScanPreference(.sharpText)
         // The photographs are delivered first and the rebuilt scan parked beside them.
         env.stub.script = { _, _ in
             .init(outcome: RowOutcome(originalBytes: 9_000, finalBytes: 3_000,

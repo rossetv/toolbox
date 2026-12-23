@@ -25,7 +25,9 @@ struct SettledList: Equatable {
         var delivered: URL?
         var deliveredBytes: Int?
         /// Nil when the row will not be compressed, or has no estimate.
-        var estimatedBytes: Int?
+        var claim: SizeClaim?
+        /// Its estimate is in, with nothing for the chosen quality.
+        var isSizeNotKnown = false
         var compressed = false
         var madeSearchable = false
         var alreadySearchable = false
@@ -38,6 +40,15 @@ struct SettledList: Equatable {
         var readQueued = false
         /// A scan's question is unanswered, whatever group the row is in.
         var hasQuestion = false
+        /// The last change of quality, as it concerns this file.
+        var change: Change?
+    }
+
+    struct Change: Equatable {
+        let target: CompressPreset
+        let standing: QualityRun.Standing
+        /// The size before the change; nil for a file it left out.
+        var bytesBefore: Int?
     }
 
     enum Kind: Equatable { case needsLook, ready, finished, notRedone, notStarted, skipped }
@@ -176,11 +187,8 @@ struct SettledList: Equatable {
         let look = rows.blocked.isEmpty ? nil : Detail(
             text: rows.blocked.count == 1 ? "1 file needs a look" : "\(rows.blocked.count) files need a look",
             isStrong: true)
-        let asking = rows.files.filter { $0.standing == .question || $0.hasQuestion }.count
-        let question = asking == 0 ? nil : Detail(
-            text: asking == 1 ? "1 scan has a question for you"
-                : "\(asking) scans have a question for you",
-            isStrong: true)
+        let asks = rows.files.contains { $0.standing == .question || $0.hasQuestion }
+        let change = changeLine(rows)
 
         // The button counts these too, so the line has to say so.
         let left = rows.notStarted.count + rows.notRedone.count
@@ -191,9 +199,13 @@ struct SettledList: Equatable {
                 : rows.notStarted.count == 1 ? "the other file hasn't been touched"
                 : "the other \(rows.notStarted.count) haven't been touched"
             if lighter == nil { untouched = untouched.map { "T" + $0.dropFirst() } }
-            return (.stopped, "Stopped after \(total - left) of \(QueueByteFormat.count(total, "file"))",
-                    lines(lighter.map { "\($0) so far" }, untouched, notRedone(rows), toRead)
-                        + [look, question].compactMap { $0 })
+            // A change of quality counts only its own files, and says itself what it did not reach.
+            let counted = change != nil && rows.notStarted.isEmpty
+                ? rows.files.filter { $0.change?.bytesBefore != nil }.count : total
+            return (.stopped, "Stopped after \(counted - left) of \(QueueByteFormat.count(counted, "file"))",
+                    lines(change ?? lighter.map { "\($0) so far" }, untouched,
+                          change == nil ? notRedone(rows) : nil, toRead)
+                        + [look].compactMap { $0 })
         }
 
         let missed = rows.blocked.count + rows.skipped.count
@@ -221,25 +233,30 @@ struct SettledList: Equatable {
         } else if missed > 0 {
             mark = rows.blocked.isEmpty ? .done : .note
             headline = "\(total - missed) of \(QueueByteFormat.count(total, "file")) done"
-            line = lines(lighter) + [look, question].compactMap { $0 }
+            line = lines(lighter) + [look].compactMap { $0 }
                 + lines(rows.skipped.isEmpty ? nil : "\(rows.skipped.count) skipped")
         } else if made.allSatisfy({ $0.madeSearchable && !$0.compressed }) {
-            mark = question == nil ? .done : .note
+            mark = asks ? .note : .done
             headline = total == 1 ? "Your file is now searchable"
                 : made.count == 1 ? "1 file is now searchable"
                 : "\(made.count) files are now searchable"
             line = lines("You can search, select and copy \(made.count == 1 ? "its" : "their") text")
                 + lines(alreadyFine(rows.same)) + unfinished(rows)
-                + [question ?? took(seconds)].compactMap { $0 }
+                + [took(seconds)].compactMap { $0 }
         } else {
-            mark = question == nil ? .done : .note
+            mark = asks ? .note : .done
             headline = lighter ?? "\(QueueByteFormat.count(total, "file")) done"
             let searchable = made.filter(\.madeSearchable).count
             line = lines(
                 saved.map { _ in "\(QueueByteFormat.string(before)) \u{2192} \(QueueByteFormat.string(after))" },
                 searchable == 0 ? nil : total == 1 ? "now searchable" : "\(searchable) made searchable")
                 + lines(alreadyFine(rows.same)) + unfinished(rows)
-                + [question ?? took(seconds)].compactMap { $0 }
+                + [took(seconds)].compactMap { $0 }
+        }
+        // What the change did takes the place of the totals and the time.
+        if let change, !made.isEmpty {
+            line = lines(change) + [look].compactMap { $0 }
+                + lines(rows.skipped.isEmpty ? nil : "\(rows.skipped.count) skipped")
         }
         // Cancelled with only reading left: nothing is waiting to start, but it was stopped.
         let unread = rows.notRead.filter { !$0.readQueued }.count
@@ -263,6 +280,40 @@ struct SettledList: Equatable {
                            rows.notStarted.isEmpty ? nil : "\(rows.notStarted.count) not started",
                            notRedone(rows), toRead)
         return (rows.stoppedBeforeAnything ? .stopped : .same, headline, line)
+    }
+
+    /// What the last change of quality did; nil with none, or while it is still at work.
+    private static func changeLine(_ rows: Rows) -> String? {
+        let files = rows.files.filter { $0.change != nil }
+        guard let target = files.first?.change?.target,
+              files.contains(where: { $0.change?.bytesBefore != nil }),
+              !files.contains(where: { $0.change?.standing == .waiting || $0.change?.standing == .remaking })
+        else { return nil }
+        func standing(_ wanted: QualityRun.Standing) -> [File] { files.filter { $0.change?.standing == wanted } }
+        let changed = standing(.changed)
+        let notReached = standing(.notReached).count, failed = standing(.failed).count
+        let stayed = standing(.noSmaller).count + standing(.stayed).filter { $0.delivered != nil }.count
+
+        var parts: [String] = []
+        if !changed.isEmpty {
+            let before = changed.compactMap { $0.change?.bytesBefore }.reduce(0, +)
+            let after = changed.compactMap(\.deliveredBytes).reduce(0, +)
+            let gap = abs(after - before)
+            let difference = gap * 100 < before ? "about the same size as before"
+                : "\(QueueByteFormat.string(gap)) \(after < before ? "smaller" : "larger") than before"
+            parts.append("\(QueueByteFormat.count(changed.count, "file")) changed to \(target.title), \(difference).")
+        } else if notReached > 0 {
+            parts.append("Nothing changed yet.")
+        }
+        if notReached > 0 {
+            let what = notReached == 1 ? "wasn't reached and keeps the version it had"
+                : "weren't reached and keep the version they had"
+            parts.append("\(QueueByteFormat.count(notReached, "file")) \(what).")
+        } else if stayed > 0 {
+            parts.append("\(stayed) stayed as \(stayed == 1 ? "it was" : "they were").")
+        }
+        if failed > 0 { parts.append("\(QueueByteFormat.count(failed, "file")) couldn't be changed.") }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     private static func notRedone(_ rows: Rows) -> String? {
@@ -321,13 +372,11 @@ struct SettledList: Equatable {
     // MARK: groups
 
     private static func groups(_ rows: Rows) -> [Group] {
-        let needs = rows.questions + rows.blocked
-        // Rows with something to say lead the finished ones.
-        let finished = rows.files.filter { [.note, .notRead].contains($0.standing) }
+        let needs = rows.blocked
+        // Rows with something to ask or to say lead the finished ones.
+        let finished = rows.questions + rows.files.filter { [.note, .notRead].contains($0.standing) }
             + rows.files.filter { [.done, .same, .switching].contains($0.standing) }
-        let needsTitle = !rows.blocked.isEmpty
-            ? "\(needs.count) \(needs.count == 1 ? "needs" : "need") a look"
-            : "\(needs.count) \(needs.count == 1 ? "has" : "have") a question"
+        let needsTitle = "\(needs.count) \(needs.count == 1 ? "needs" : "need") a look"
         let sections: [(Kind, String, [File])] = [
             (.needsLook, needsTitle, needs),
             (.ready, "\(rows.ready.count) ready to start", rows.ready),
@@ -414,12 +463,21 @@ struct SettledList: Equatable {
     private static func estimate(_ ready: [File]) -> String {
         let before = ready.compactMap(\.originalBytes).reduce(0, +)
         guard before > 0 else { return "Ready to start" }
-        let estimates = ready.compactMap(\.estimatedBytes)
-        let after = estimates.reduce(0, +)
-        guard estimates.count == ready.count, saving(before: before, after: after) != nil else {
-            return "\(QueueByteFormat.string(before)) total"
+        let claims = ready.compactMap(\.claim)
+        var after = SizeTotal()
+        for claim in claims { after.add(claim) }
+        let total = "\(QueueByteFormat.string(before)) total"
+        let unknown = ready.filter(\.isSizeNotKnown).count
+        guard !claims.isEmpty, claims.count + unknown == ready.count else { return total }
+        if unknown > 0 {
+            let known = ready.filter { $0.claim != nil }.compactMap(\.originalBytes).reduce(0, +)
+            return "\(QueueByteFormat.string(known)) \u{2192} \(after.text), \(SizeTotal.leftOut(unknown))"
         }
-        return "\(QueueByteFormat.string(before)) \u{2192} about \(QueueByteFormat.string(after))"
+        if saving(before: before, after: after.bytes) != nil {
+            return "\(QueueByteFormat.string(before)) \u{2192} \(after.text)"
+        }
+        // Text goes on top, so a plain total would promise no growth.
+        return after.mayGrow ? after.text : total
     }
 
     // MARK: the next step

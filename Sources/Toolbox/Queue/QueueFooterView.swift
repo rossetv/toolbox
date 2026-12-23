@@ -18,13 +18,14 @@ struct QueueFooterView: View {
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var folderMenu = PopUpMenu.Anchor()
     /// The last estimate that covered every file then ready.
     @State private var held: Estimate?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.medium) {
-            leading.frame(maxWidth: .infinity, alignment: .leading)
+            words.frame(maxWidth: .infinity, alignment: .leading)
             // The buttons keep their words on one line; the text beside them gives way.
             trailing.fixedSize()
         }
@@ -39,16 +40,56 @@ struct QueueFooterView: View {
         }
     }
 
+    /// What was just chosen for every scan takes the place of the usual words, except where a
+    /// change of quality or a broken install has more to say.
+    private var words: some View {
+        Group {
+            if let notice = model.scanNotice, state != .empty, model.loadError == nil,
+               !(state == .working && model.isChangingQuality) {
+                noticeLines(notice).transition(.swapping(reduceMotion: reduceMotion))
+            } else {
+                leading.transition(.swapping(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: model.scanNotice)
+    }
+
+    private func noticeLines(_ notice: ScanNotice) -> some View {
+        let words = Self.noticeWords(notice)
+        return VStack(alignment: .leading, spacing: 1) {
+            Text(words.title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                .lineLimit(1).truncationMode(.middle)
+                .help(words.title)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if let also = words.also {
+                    Text(also).themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                        .lineLimit(1)
+                        .help(also)
+                }
+                // The sentence gives way before the way back does.
+                LinkButton(title: "Ask me each time instead", compact: true) {
+                    Task { await model.setScanPreference(.ask) }
+                }
+                .fixedSize()
+            }
+        }
+    }
+
     @ViewBuilder
     private var leading: some View {
         switch state {
         case .empty:
             EmptyView()
         case .working:
-            // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
-            // so the handoff's "one core at a time" line would be false.
-            lines(Self.workingHeadline(model: model),
-                  "Toolbox works several files at once on your Mac's fastest cores.")
+            if model.isChangingQuality {
+                lines(Self.changeHeadline(model: model),
+                      "Each file keeps its current version until the new one is ready.")
+            } else {
+                // D2's recorded copy divergence (spec §6.8): concurrency stayed P-core parallel,
+                // so the handoff's "one core at a time" line would be false.
+                lines(Self.workingHeadline(model: model),
+                      "Toolbox works several files at once on your Mac's fastest cores.")
+            }
         case .ready, .finished, .problems:
             let words = Self.words(model: model)
             let title = isEstimate
@@ -72,33 +113,36 @@ struct QueueFooterView: View {
 
     @ViewBuilder
     private var trailing: some View {
-        switch state {
-        case .empty:
-            EmptyView()
-        case .working:
+        if Self.offersCancel(model: model, state: state) {
             cancelButton
-        case .ready, .finished, .problems:
-            if model.isRebuildingVersion {
-                cancelButton
-            } else {
-                let list = model.settled
-                HStack(spacing: Theme.Spacing.small) {
-                    if list.offersChangeQuality {
-                        SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
-                    }
-                    switch list.nextStep {
-                    case .start(let title):
-                        if list.offersFinder { finderButton(list.folders, primary: false) }
-                        PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
-                    case .showInFinder:
-                        finderButton(list.folders, primary: true)
-                    case .addFiles:
-                        PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
-                    case .rowHasIt:
-                        SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
-                    }
+        } else if state == .ready || state == .finished || state == .problems {
+            let list = model.settled
+            HStack(spacing: Theme.Spacing.small) {
+                if list.offersChangeQuality {
+                    SecondaryButton(title: "Change Quality\u{2026}", action: onChangeQuality)
+                }
+                switch list.nextStep {
+                case .start(let title):
+                    if list.offersFinder { finderButton(list.folders, primary: false) }
+                    PrimaryButton(title: title, isEnabled: model.canStart, action: onStart)
+                case .showInFinder:
+                    finderButton(list.folders, primary: true)
+                case .addFiles:
+                    PrimaryButton(title: "Add Files\u{2026}", action: onAddMore)
+                case .rowHasIt:
+                    SecondaryButton(title: "Add Files\u{2026}", action: onAddMore)
                 }
             }
+        }
+    }
+
+    /// Whether this bar holds Cancel. A change of quality that is running has its own at the top of
+    /// the window; while it only puts kept versions back there is none but this one.
+    static func offersCancel(model: QueueViewModel, state: QueueScreenState) -> Bool {
+        switch state {
+        case .empty: false
+        case .working: !model.isChangingQuality
+        case .ready, .finished, .problems: model.isRebuildingVersion || model.isPuttingKeptVersionsBack
         }
     }
 
@@ -161,6 +205,13 @@ struct QueueFooterView: View {
     }
 
     // MARK: what the left-hand side says
+
+    static func noticeWords(_ notice: ScanNotice) -> (title: String, also: String?) {
+        let kind = notice.kept == .mrc ? "sharp text" : "real paper"
+        let count = notice.alsoWaiting
+        let also = count == 0 ? nil : "Also used for the \(count) that \(count == 1 ? "was" : "were") waiting."
+        return ("Colour scans now keep \(kind), without asking", also)
+    }
 
     struct Estimate: Equatable {
         let line: String
@@ -245,13 +296,32 @@ struct QueueFooterView: View {
     /// short copy — a recorded divergence, since the handoff has no line for this state.
     static func startTitle(model: QueueViewModel) -> String {
         if model.isUpdatingNow { return "Updating\u{2026}" }
+        if model.continuesQualityChange {
+            let left = model.armedCount
+            return left == 1 ? "Change the Other File" : "Change the Other \(left)"
+        }
         // `healthyQueuedCount`, never `pendingCount`: the latter counts every queued/analysing row,
         // including an unresolved problem row (locked/missing/unreadable) that `compress()` never
         // actually runs — this caption must count the same rows the run does.
         let queued = model.healthyQueuedCount, armed = model.armedCount
+        // Start reads these too, so a button that counts the files counts them.
+        let reads = armed > 0 ? model.jobs.filter(model.isUnread).count : 0
+        if reads > 0 { return "Start \(queued + armed + reads)" }
         if queued > 0, armed > 0 { return "Compress \(queued) \u{00B7} Recompress \(armed)" }
         if armed > 0 { return "Recompress \(QueueByteFormat.count(armed, "PDF"))" }
         return "Start"
+    }
+
+    /// How far a change of quality has got, over all the files it set out to change.
+    static func changeHeadline(model: QueueViewModel) -> String {
+        let ids = model.qualityRun.map { Array($0.before.keys) } ?? []
+        let done = ids.filter {
+            switch model.qualityStanding(of: $0) {
+            case .waiting, .remaking: false
+            default: true
+            }
+        }.count
+        return "\(done) of \(QueueByteFormat.count(ids.count, "file")) done"
     }
 
     /// "N MB saved so far" — never "0 MB saved" (spec §6.3's forbidden string): an all-OCR batch
