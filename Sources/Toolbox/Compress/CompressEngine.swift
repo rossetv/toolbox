@@ -130,7 +130,7 @@ struct CompressEngine {
         self.verifierOverride = verifierOverride
     }
 
-    /// - Parameter rebuildScan: the per-file "Rebuild the scan" override (spec §7). `nil` derives
+    /// - Parameter rebuildScan: the per-file "Sharp text" override (spec §7). `nil` derives
     ///   the MRC decision exactly as before; `false` forces the hybrid leg off; `true` opts in —
     ///   but only ever *within* the eligibility the classifier and the preset allow. Opting in
     ///   never overrides classification (MRC R2's complex-page safety rule stands) and never

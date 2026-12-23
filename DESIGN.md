@@ -495,7 +495,7 @@ A row not redone adds "Not redone at {quality}." with a note mark, while it stil
 choosing another quality forgets the stop. A scan with a question says "Two good results. Keep
 one of them", with "Compare…" (→ 08) and an accent tint.
 
-**Rows.** "Compressed · 78% smaller", "Rebuilt and searchable", "Original version",
+**Rows.** "Compressed · 78% smaller", "Sharp text and searchable", "Original version",
 "Already as small as it can be", "Already searchable", "Made searchable". A file whose
 version in use lacks the text that was wanted is never a tick: "Compressed, but not
 searchable", "Too faint to read, so it can't be searched", "Not searchable yet: stopped

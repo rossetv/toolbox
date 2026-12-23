@@ -971,7 +971,7 @@ private struct QueueRowShimmer: View {
 #Preview("QueueRow – finished w/ versions + unchanged") {
     VStack(spacing: 2) {
         QueueRow(
-            name: "Scanned-Contract.pdf", meta: "Rebuilt and searchable · 78% smaller",
+            name: "Scanned-Contract.pdf", meta: "Sharp text and searchable · 78% smaller",
             onOpen: {}, controls: .settled, versionsCapsuleTitle: "Sharp text", onVersionsCapsule: {}
         ) {
             HStack(spacing: 9) {
@@ -1207,7 +1207,7 @@ struct DropdownRow: View {
 
 // MARK: - ToggleRow
 
-/// A titled system toggle with a state-line beneath it (screen 04c's "Rebuild the scan"/"Read
+/// A titled system toggle with a state-line beneath it (screen 04c's "Sharp text"/"Read
 /// the text (OCR)").
 struct ToggleRow: View {
     let title: String
@@ -1235,7 +1235,7 @@ struct ToggleRow: View {
 
 #Preview("ToggleRow – on and off") {
     VStack(spacing: 16) {
-        ToggleRow(title: "Rebuild the scan", stateLine: "Off — stamps stay photographic", isOn: .constant(false))
+        ToggleRow(title: "Sharp text", stateLine: "Off — stamps stay photographic", isOn: .constant(false))
         ToggleRow(title: "Read the text (OCR)", stateLine: "English · Accurate", isOn: .constant(true))
     }
     .padding(40)
