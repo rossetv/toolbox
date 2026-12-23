@@ -24,7 +24,7 @@ and drives the batch UI.
 | File | Role |
 |------|------|
 | `Sources/Toolbox/Compress/CompressEngine.swift` | `CompressEngine.compress(_:preset:to:progress:)` — stage/run/validate/atomically-place one file; runs gs then **races** Rung 2 (`bilevelCompress`) against it for `.scanBilevel` documents |
-| `Sources/Toolbox/Compress/BilevelScan.swift` | `BilevelScan.binarise(_:)` — near-bilevel gate (`isNearBilevel`), pale-mark gate (`erasesAMark`) + Otsu-threshold reduction to 1-bit `/DeviceGray` |
+| `Sources/Toolbox/Compress/BilevelScan.swift` | `BilevelScan.binarise(_:)` — near-bilevel gate (`isNearBilevel`), pale-mark gate (`PaleMarks`) + Otsu-threshold reduction to 1-bit `/DeviceGray` |
 | `Sources/Toolbox/Compress/CCITTEncoder.swift` | `CCITTEncoder.encode(_:)` — CCITT Group 4 via an in-memory TIFF (ImageIO), strip lifted back out for `/CCITTFaxDecode` |
 | `Sources/Toolbox/Compress/BilevelPDFComposer.swift` | `BilevelPDFComposer.compose(pages:)` — builds a fresh classic-xref PDF whose pages are CCITT image XObjects |
 | `Sources/Toolbox/Compress/CompressEstimator.swift` | `CompressEstimator.analyse(_:mrcEligible:keeps:first:onlyFirst:password:)` — a time-boxed pre-run size prediction from a compressed sample, streamed preset by preset |
@@ -73,12 +73,16 @@ and drives the batch UI.
   `.claude/DECISIONS.md`, 2026-07-27 entry, for the measured basis. `otsuThreshold`
   (mid-point of the maximal-variance plateau, not the first) picks the black/white cut
   rather than a fixed 50%.
-- **A page whose pale marks would turn white declines Rung 2 too** (`BilevelScan.erasesAMark`):
+- **A page whose pale marks would turn white declines Rung 2 too** (`PaleMarks` in
+  `BilevelScan.swift`):
   a grey stamp or pencil is too small to fail the gate above, yet lighter than the cut. The
-  page is averaged in cells of one JPEG block at 150 dpi; five connected cells that stay
-  white but are darker than the paper on both sides of them decline the document. It runs
-  on every page, unlike `OutputValidator`, and a false alarm costs bytes, never the file.
-  Missed: thin marks some 10 to 15 levels below the paper, and faint lines across text.
+  page is averaged in cells of one JPEG block at 150 dpi, leaving out ink and its blurred
+  edge, so a mark shows between the lines of a text too. Five touching cells that turn white
+  but are darker than the paper within three cells of them decline the document. The limit is
+  4 levels, more on a grainy page, and twice that with paper on one side only, as light falls
+  off toward a gutter. The blank white around a scan and a line along the sheet's edge are no
+  marks. It runs on every page, unlike `OutputValidator`, and a false alarm costs bytes,
+  never the file.
 - **`CCITTEncoder` uses no native/bespoke codec** — it asks ImageIO for a TIFF with
   `Compression = 4` and parses just enough of the baseline TIFF structure back out to
   lift the compressed strip; PDF's `/CCITTFaxDecode` with `/K -1` consumes that

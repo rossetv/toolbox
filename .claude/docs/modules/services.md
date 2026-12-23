@@ -74,14 +74,19 @@ output re-validation, and the hand-written PDF incremental-update writer. Both
   checked for flooding (`floodedInkCeiling`).
   - Paper near the fixed ink limit (245) crosses it after an invisible change, so a page
     that fails is judged again with ink measured from each page's own paper
-    (`keepsInkOnItsPaper`). Paper that moved more than 10 levels gets no second look: a
-    tinted page may not come back white.
+    (`keepsInkOnItsPaper`). It gets no second look when its paper moved more than 10 levels,
+    as a tinted page may not come back white, or when pixels darker than 215 fell under 30%:
+    fine print is too small a part of a 1.5 mm square to show there.
   - A page is refused when something drawn on it is **gone**, never when it is paler
     (`Squares.haveLostAMark`): connected squares darker than the paper on both sides of
-    them keep under 30% of that depth. Only what is inside the crop box counts, since
-    Ghostscript drops the rest. Unseen: marks under 12 levels, or finer than about five
-    1.5 mm squares, marks within text, and on tinted paper pale areas over two inches wide and
-    high.
+    them keep under 30% of that depth. Ink beside a mark that was never at risk, such as the
+    line under a signature, does not count as kept.
+  - Both checks see only what is inside the crop box, since Ghostscript drops the rest.
+  - These losses still pass: marks under 12 levels (more on grainy paper) or smaller than
+    five touching squares; faint marks within text or on a signing line; very pale or fine
+    ruled, squared or dotted paper; blocks over about seven inches both ways; bands that
+    touch the page's edge; white words on a dark page or title bar; and pale colour on
+    tinted paper of the same darkest channel, such as light blue on manila.
   - Three pages are sampled, so a cause on any page must be stopped where it arises, as
     `BilevelScan` does for pale marks.
 - `PDFWriter.appendTextLayer` never rewrites the original bytes — it only appends new
