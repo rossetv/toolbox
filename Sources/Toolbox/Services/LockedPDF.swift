@@ -236,18 +236,51 @@ extension LockedPDF {
             guard let file = PDFCrossReference(bytes, lookingFor: "Encrypt") else { return .unreadable }
             guard let value = file.trailer["Encrypt"] else { return .absent }
             guard let reference = PDFSyntax.parseRef(Array(bytes[value])) else {
-                return .found(lock(at: value.lowerBound, bytes) ?? Lock())
+                let lock = lock(at: value.lowerBound, bytes) ?? Lock()
+                return .found(isTheOnlyLock(lock, named: nil, bytes) ? lock : Lock())
             }
             let number = Array(String(reference.num).utf8)
             // Number 0 is never an object.
             guard reference.num > 0, let offset = file.offset(generation: reference.gen),
                   PDFSyntax.matches(bytes, at: offset, number),
                   let body = body(of: reference, numberAt: offset..<(offset + number.count), bytes),
-                  let lock = lock(at: body, bytes) else { return .found(Lock()) }
+                  let lock = lock(at: body, bytes),
+                  isTheOnlyLock(lock, named: reference, bytes) else { return .found(Lock()) }
             // Where macOS mends a file, it takes the last object with the number.
             let locks = locks(inObject: reference, bytes)
             return .found(!locks.isEmpty && locks.allSatisfy { $0 == lock } ? lock : Lock())
         }
+    }
+
+    /// Whether every `/Encrypt` in the file, wherever a reader might start, names this lock: the
+    /// object at `reference`, or a dictionary in place that says the same.
+    private static func isTheOnlyLock(_ lock: Lock, named reference: (num: Int, gen: Int)?,
+                                      _ bytes: UnsafeRawBufferPointer) -> Bool {
+        let name = Array("Encrypt".utf8)
+        var dictionaries = 0
+        for slash in bytes.indices where bytes[slash] == 0x2F {
+            // Each letter may be written as three bytes, `#` and its number.
+            let written = bytes[(slash + 1)...].prefix(3 * name.count + 1).prefix(while: PDFSyntax.isRegular)
+            guard PDFSyntax.decodeName(Array(written)) == name else { continue }
+            // Comments may go on for ever, so only so much is read after each name.
+            let end = min(written.endIndex + maxBytesBeforeValue, bytes.count)
+            let after = UnsafeRawBufferPointer(rebasing: bytes[written.endIndex..<end])
+            let value = PDFSyntax.skipSpace(after, from: 0)
+            // Two bytes tell what the value is.
+            guard value + 1 < after.count || end == bytes.count else { return false }
+            guard value < after.count else { continue }
+            if PDFSyntax.matches(after, at: value, [0x3C, 0x3C]) {
+                dictionaries += 1
+                guard dictionaries <= maxVersions, self.lock(at: written.endIndex + value, bytes) == lock else {
+                    return false
+                }
+            } else if PDFSyntax.isInteger([after[value]]) || after[value] == 0x2B || after[value] == 0x2D {
+                guard let named = PDFSyntax.parseRef(Array(after)), let reference, named == reference else {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private static func mentionsEncryption(_ url: URL) -> Bool {
@@ -296,6 +329,7 @@ extension LockedPDF {
     /// Bounds on a file that repeats the object, or never ends it: each version is read apart.
     private static let maxVersions = 16
     private static let maxDictionaryBytes = 16_384
+    private static let maxBytesBeforeValue = 256
 
     private static func dictionary(after index: Int, _ bytes: UnsafeRawBufferPointer) -> Int? {
         let start = PDFSyntax.skipSpace(bytes, from: index)

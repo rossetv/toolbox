@@ -23,9 +23,11 @@ enum LockedFixtures {
     ///
     /// - Parameter user: empty for a file that opens for anyone, with limits.
     /// - Parameter flags: the `/P` entry.
+    /// - Parameter preamble: written between the header and the first object.
     static func pdf(_ cipher: LockedPDF.Lock.Cipher = .rc4(bits: 128), user: String = password,
                     owner: String = ownerPassword, flags: Int32 = -4, pages: Int = 2, hasImage: Bool = false,
-                    crossReferenceStream: Bool = false) throws -> URL {
+                    crossReferenceStream: Bool = false, rows: StreamRows = StreamRows(),
+                    preamble: String = "") throws -> URL {
         let lock: FixtureLock
         switch cipher {
         case .rc4(let bits): lock = .legacy(bits: bits, usesAES: false, user: user, owner: owner, flags: flags)
@@ -53,7 +55,7 @@ enum LockedFixtures {
                 .stream(Data("\(image)BT /F 24 Tf 40 300 Td (Page \(page + 1)) Tj ET".utf8), entries: ""),
             ]
         }
-        return try file(objects, lock: lock, crossReferenceStream: crossReferenceStream)
+        return try file(objects, lock: lock, crossReferenceStream: crossReferenceStream, rows: rows, preamble: preamble)
     }
 
     /// One empty page whose lock is described by `encryption`. No password opens it.
@@ -63,6 +65,16 @@ enum LockedFixtures {
             .plain("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
             .plain("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>"),
         ], lock: FixtureLock(dictionary: encryption) { body, _ in body }, crossReferenceStream: crossReferenceStream)
+    }
+
+    /// How the rows of a cross-reference stream are written.
+    struct StreamRows {
+        /// The PNG filter of every row. Most writers take each row less the one above it.
+        var filter: UInt8 = 2
+        var widths = [1, 4, 0]
+        var parametersInArray = false
+        /// Written as the place of the lock, when not where it is.
+        var lockOffset: UInt64?
     }
 
     /// `file` with an update that adds these objects, or puts them in the place of others. They are
@@ -106,8 +118,9 @@ enum LockedFixtures {
     fileprivate static let id = Data((0..<16).map { UInt8($0 * 17) })
 
     /// The objects in order from number 1, then the encryption dictionary as the last of them.
-    private static func file(_ objects: [Object], lock: FixtureLock, crossReferenceStream: Bool) throws -> URL {
-        var out = Data("%PDF-2.0\n".utf8)
+    private static func file(_ objects: [Object], lock: FixtureLock, crossReferenceStream: Bool,
+                             rows: StreamRows = StreamRows(), preamble: String = "") throws -> URL {
+        var out = Data("%PDF-2.0\n\(preamble)".utf8)
         var offsets: [Int] = []
         for object in objects + [.plain(lock.dictionary)] {
             offsets.append(out.count)
@@ -123,18 +136,26 @@ enum LockedFixtures {
         let table = out.count
         let trailer = "/Root 1 0 R /Encrypt \(offsets.count) 0 R /ID [\(id.asPDFString) \(id.asPDFString)]"
         if crossReferenceStream {
-            // Each row less the one above it, as most writers have it.
-            var entries = Data([2, 0, 0, 0, 0, 0])
-            var above: [UInt8] = [0, 0, 0, 0, 0]
-            for offset in offsets + [table] {
-                let row = [1] + withUnsafeBytes(of: UInt32(offset).bigEndian) { Array($0) }
-                entries += [2] + zip(row, above).map { $0 &- $1 }
+            var places = offsets.map { UInt64($0) } + [UInt64(table)]
+            if let offset = rows.lockOffset { places[offsets.count - 1] = offset }
+            let width = rows.widths.reduce(0, +)
+            var entries = Data()
+            var above = [UInt8](repeating: 0, count: width)
+            for fields in [[0, 0, 0]] + places.map({ [1, $0, 0] }) {
+                let row = zip(fields, rows.widths).flatMap { value, width in
+                    withUnsafeBytes(of: value.bigEndian) { Array($0.suffix(width)) }
+                }
+                entries += [rows.filter] + filtered(row, above: above, by: rows.filter)
                 above = row
             }
             entries = try Fixtures.zlibCompress(entries)
             let count = offsets.count + 2
-            out += Data(("\(count - 1) 0 obj\n<< /Type /XRef /Size \(count) /W [1 4 0] \(trailer) "
-                + "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> /Length \(entries.count) >>\nstream\n").utf8)
+            let filter = rows.parametersInArray ? "[/FlateDecode]" : "/FlateDecode"
+            let parameters = "<< /Predictor 12 /Columns \(width) >>"
+            out += Data(("\(count - 1) 0 obj\n<< /Type /XRef /Size \(count) "
+                + "/W [\(rows.widths.map(String.init).joined(separator: " "))] \(trailer) /Filter \(filter) "
+                + "/DecodeParms \(rows.parametersInArray ? "[ \(parameters) ]" : parameters) "
+                + "/Length \(entries.count) >>\nstream\n").utf8)
             out += entries + Data("\nendstream\nendobj\n".utf8)
         } else {
             out += Data("xref\n0 \(offsets.count + 1)\n0000000000 65535 f \n".utf8)
@@ -145,6 +166,18 @@ enum LockedFixtures {
         let url = try Fixtures.uniqueURL(LockedPDF.copyName)
         try out.write(to: url)
         return url
+    }
+}
+
+/// One row as a PNG filter writes it, a byte to the pixel.
+private func filtered(_ row: [UInt8], above: [UInt8], by filter: UInt8) -> [UInt8] {
+    row.indices.map { column in
+        let left = column > 0 ? Int(row[column - 1]) : 0
+        let up = Int(above[column])
+        let corner = column > 0 ? Int(above[column - 1]) : 0
+        let guess = left + up - corner
+        let paeth = [left, up, corner].min { abs(guess - $0) < abs(guess - $1) } ?? 0
+        return row[column] &- UInt8([0, left, up, (left + up) / 2, paeth][Int(filter)])
     }
 }
 

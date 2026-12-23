@@ -195,6 +195,122 @@ final class LockedPDFTests: XCTestCase {
         }
     }
 
+    /// Each has a second lock with no limit on changes, where one reader may look and another not.
+    func testASecondLockNamedAnywhereIsRefused() throws {
+        // As the real one but for the limits, so that macOS takes it for a lock it can use.
+        let original = try LockedFixtures.pdf(flags: -12)
+        let text = String(decoding: try Data(contentsOf: original), as: Unicode.ASCII.self)
+        let real = try XCTUnwrap(text.range(of: #"<< /Filter /Standard .* /P -12 >>"#, options: .regularExpression))
+        let rival = "90 0 obj\n\(text[real].replacingOccurrences(of: "/P -12", with: "/P -4"))\nendobj\n"
+        func withARivalTable(_ pointer: (_ first: Int, _ second: Int) -> String) throws -> URL {
+            try altered(LockedFixtures.pdf(flags: -12)) { data in
+                let first = try XCTUnwrap(data.range(of: Data("xref".utf8))).lowerBound
+                let second = data.count + rival.utf8.count
+                return data + Data((rival + String(format: "xref\n90 1\n%010d 00000 n \n", data.count)
+                    + "trailer\n<< /Size 91 /Root 1 0 R /Encrypt 90 0 R /Prev \(first) >>\n"
+                    + pointer(first, second) + "\n%%EOF\n").utf8)
+            }
+        }
+        let front = "xref\n0 0\ntrailer\n<< /Size 1 /Root 1 0 R /Encrypt 90 0 R >>\n"
+        let files = [
+            "a comment after the keyword": try withARivalTable { "startxref %\($0)\n\($1)" },
+            "a pointer in a comment": try withARivalTable { "%startxref \($1)" },
+            "a longer keyword": try withARivalTable { "xstartxref \($1)" },
+            "a front that disagrees": try appending(rival, to: LockedFixtures.pdf(flags: -12, preamble: front)),
+            "an escaped name": try appending("%trailer << /Encr#79pt 90 0 R >>\n" + rival,
+                                             to: LockedFixtures.pdf(flags: -12)),
+            "a dictionary in place": try appending("%trailer << /Encrypt << /Filter /Standard /V 2 /R 3 /P -4 >> >>",
+                                                   to: LockedFixtures.pdf(flags: -12)),
+            "a dictionary far after the name": try appending(
+                "%trailer << /Encrypt" + String(repeating: " ", count: 255)
+                    + "<< /Filter /Standard /V 2 /R 3 /P -4 >> >>",
+                to: LockedFixtures.pdf(flags: -12)),
+        ]
+        for (what, file) in files {
+            // Where macOS cannot open such a file at all, nothing is said of it.
+            let found = LockedPDF.protection(of: file)
+            XCTAssertTrue([.needsPassword(LockedPDF.Lock()), .unknown].contains(found), "\(what): \(found)")
+        }
+    }
+
+    func testOnlyAPlainPointerToTheTableIsFollowed() throws {
+        let whole = try LockedFixtures.pdf(flags: -12)
+        func pointing(_ pointer: (Int) -> String) throws -> URL {
+            try altered(whole) { data in
+                let table = try XCTUnwrap(data.range(of: Data("xref".utf8))).lowerBound
+                let end = try XCTUnwrap(data.range(of: Data("startxref".utf8), options: .backwards)).lowerBound
+                return data.prefix(end) + Data(pointer(table).utf8)
+            }
+        }
+        let limits = LockedPDF.Lock(cipher: .rc4(bits: 128), limits: -12)
+        XCTAssertEqual(LockedPDF.protection(of: try pointing { "startxref \r\n\($0) \r\n%%EOF" }), .needsPassword(limits))
+        let others: [(Int) -> String] = [
+            { "startxref %x\n\($0)\n%%EOF\n" }, { "%startxref\n\($0)\n%%EOF\n" }, { "xstartxref\n\($0)\n%%EOF\n" },
+            { "startxref \($0)\n%%EOF\n" }, { "startxref\n+\($0)\n%%EOF\n" }, { "startxref\n\($0) x\n%%EOF\n" },
+        ]
+        for pointer in others {
+            XCTAssertEqual(LockedPDF.protection(of: try pointing(pointer)), .needsPassword(LockedPDF.Lock()), pointer(0))
+        }
+    }
+
+    func testReadsCompressedTablesHoweverTheyAreWritten() throws {
+        var kinds = (0...4).map { LockedFixtures.StreamRows(filter: $0) }
+        kinds += [.init(filter: 4, widths: [8, 8, 8]), .init(parametersInArray: true)]
+        for rows in kinds {
+            let file = try LockedFixtures.pdf(flags: -12, crossReferenceStream: true, rows: rows)
+            XCTAssertEqual(LockedPDF.protection(of: file),
+                           .needsPassword(.init(cipher: .rc4(bits: 128), limits: -12)), "\(rows)")
+        }
+        let beyond = try LockedFixtures.pdf(flags: -12, crossReferenceStream: true,
+                                            rows: .init(widths: [1, 8, 0], lockOffset: .max))
+        // macOS may not open it, so the table is read on its own.
+        try Data(contentsOf: beyond).withUnsafeBytes {
+            XCTAssertNil(PDFCrossReference($0, lookingFor: "Encrypt")?.offset(generation: 0))
+        }
+    }
+
+    func testReadsATableWhoseRowsAreAByteShort() throws {
+        let whole = try LockedFixtures.pdf(flags: -12)
+        func shortened(_ end: String, rows: Int = .max) throws -> URL {
+            try altered(whole) { data in
+                var data = data
+                for _ in 0..<rows {
+                    guard let row = data.range(of: Data(" n \n".utf8)) ?? data.range(of: Data(" f \n".utf8)) else { break }
+                    data.replaceSubrange(row.dropFirst(2), with: Data(end.utf8))
+                }
+                return data
+            }
+        }
+        let limits = LockedPDF.Lock(cipher: .rc4(bits: 128), limits: -12)
+        for end in ["\n", "\r"] {
+            XCTAssertEqual(LockedPDF.protection(of: try shortened(end)), .needsPassword(limits), end.debugDescription)
+        }
+        XCTAssertEqual(LockedPDF.protection(of: try shortened("\n", rows: 2)), .needsPassword(LockedPDF.Lock()),
+                       "rows of both lengths")
+    }
+
+    func testCountsFromTheHeaderWhenBytesStandBeforeIt() throws {
+        let limits = LockedPDF.Lock(cipher: .rc4(bits: 128), limits: -12)
+        for stream in [false, true] {
+            let file = try altered(LockedFixtures.pdf(flags: -12, crossReferenceStream: stream)) {
+                Data("made-up wrapper\r\n".utf8) + $0
+            }
+            XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(limits), "stream: \(stream)")
+        }
+    }
+
+    /// Two tables of one length, and that many bytes before the header: either count finds one.
+    func testATableFoundFromBothCountsIsRefused() throws {
+        let file = try altered(LockedFixtures.pdf(flags: -12)) { data in
+            let table = try XCTUnwrap(data.range(of: Data("xref".utf8))).lowerBound
+            let end = try XCTUnwrap(data.range(of: Data("startxref".utf8), options: .backwards)).lowerBound
+            let section = data[table..<end]
+            return Data(repeating: 0x20, count: section.count) + data.prefix(table) + section + section
+                + Data("startxref\n\(table + section.count)\n%%EOF\n".utf8)
+        }
+        XCTAssertEqual(LockedPDF.protection(of: file), .needsPassword(LockedPDF.Lock()))
+    }
+
     /// Most of these would take minutes, or for ever, if each part were read again for every other.
     func testAHostileFileIsAnsweredAtOnce() throws {
         let file = try LockedFixtures.pdf()
@@ -213,6 +329,8 @@ final class LockedPDFTests: XCTestCase {
             "zeros": try appending(zeros + "\(number)", to: file),
             "numbers": try appending(String(repeating: "\(number) ", count: 100_000), to: file),
             "a section before itself": try replacing("<< /Size", "<< /Prev \(table) /Size", in: file),
+            "comments after the key": try appending(String(repeating: "/Encrypt%", count: 100_000), to: file),
+            "dictionaries after the key": try appending(String(repeating: "/Encrypt<<", count: 100_000), to: file),
         ]
         let start = Date()
         for (what, file) in files { XCTAssertNotEqual(LockedPDF.protection(of: file), .open, what) }
