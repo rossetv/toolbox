@@ -98,13 +98,23 @@ final class SaveFailureTests: XCTestCase {
         }
     }
 
-    /// The failed row offers "Try Again", so the file need not be added a second time.
-    func testAFailureAsksToTryAgainNotToAddTheFileAgain() {
-        let message = SaveFailure(CocoaError(.fileWriteNoPermission),
-                                  saving: URL(fileURLWithPath: "/nowhere/out.pdf")).localizedDescription
+    /// A refused folder's row offers "Choose Folder…", which tries again by itself; any other
+    /// offers "Try Again".
+    func testAFailureNamesOnlyTheStepItsRowOffers() {
+        let destination = URL(fileURLWithPath: "/nowhere/out.pdf")
+        let writable = FileManager.default.temporaryDirectory.appendingPathComponent("out.pdf")
 
-        XCTAssertFalse(message.contains("add the file"), message)
-        XCTAssertTrue(message.contains("try again"), message)
+        let refused = SaveFailure(CocoaError(.fileWriteNoPermission), saving: writable).localizedDescription
+        let gone = SaveFailure(CocoaError(.fileNoSuchFile), saving: destination).localizedDescription
+        let full = SaveFailure(CocoaError(.fileWriteOutOfSpace), saving: writable).localizedDescription
+
+        for message in [refused, gone] {
+            XCTAssertFalse(message.contains("try again"), message)
+        }
+        XCTAssertTrue(full.contains("try again"), full)
+        for message in [refused, gone, full] {
+            XCTAssertFalse(message.contains("add the file"), message)
+        }
     }
 
     func testMessageNamesTheFolderAndNeverTheTemporaryFile() {
@@ -114,7 +124,7 @@ final class SaveFailureTests: XCTestCase {
         let message = SaveFailure(error, saving: destination).localizedDescription
 
         XCTAssertEqual(message,
-                       "The folder “Invoices” no longer exists. Choose another, then try again.")
+                       "The folder “Invoices” no longer exists. Choose another.")
     }
 
     func testSummaryIsFreeOfTheTemporaryFileAndTheAdviceToAddAgain() throws {

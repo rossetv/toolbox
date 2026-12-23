@@ -90,8 +90,8 @@ struct SaveFailure: LocalizedError, Equatable {
     var errorDescription: String? {
         let next: String
         switch reason {
-        case .noPermission: next = "Choose another folder, then try again."
-        case .folderGone: next = "Choose another, then try again."
+        case .noPermission: next = "Choose another folder."
+        case .folderGone: next = "Choose another."
         case .diskFull: next = "Free some space, then try again."
         case .startupDiskFull: next = "Free up some space, then try again."
         case .nameTaken: next = "Try again to save under a new name."
