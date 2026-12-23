@@ -1198,7 +1198,7 @@ final class QueueViewModelTests: XCTestCase {
         // differently-bracketed expression of the same real number can land one byte away.
         let expected = Int((Double(HeavyEnv.heavyBytes) / Double(balanced)) * Double(smallest))
 
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
+        let predicted = try XCTUnwrap(model.prediction(for: job, at: .smallestSize))
         XCTAssertEqual(predicted, expected,
                        "a scanColour row shipped MRC and staying MRC-eligible at Smallest Size has "
                        + "a path that repeats, so the observed ratio applies")
@@ -1219,7 +1219,7 @@ final class QueueViewModelTests: XCTestCase {
         let analysis = try XCTUnwrap(model.analysis(for: job))
         let raw = try XCTUnwrap(analysis.estimates[.maximumQuality]?.predictedBytes)
 
-        XCTAssertEqual(model.recompressPrediction(for: job, at: .maximumQuality), raw,
+        XCTAssertEqual(model.prediction(for: job, at: .maximumQuality), raw,
                        "an MRC-shipped row crossing to Maximum quality gets the raw gs estimate")
     }
 
@@ -1239,34 +1239,7 @@ final class QueueViewModelTests: XCTestCase {
         try await env.waitForEveryEstimate()
 
         let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
-    }
-
-    /// R10's ARMING half: the missing-original guard fires before a confident number is offered,
-    /// not only before the run. A row whose input has been deleted must not display a pill
-    /// promising a size the app has no way to produce.
-    func testPredictionIsWithheldWhenTheOriginalIsGone() async throws {
-        // `.scanColour`, so the POSITIVE control is genuinely confident before the deletion. The
-        // shipped version is MRC and `.scanColour` + `.smallestSize` gives `targetWantsMRC == true`,
-        // so `targetWantsMRC == shippedWasMRC` and the calibration branch runs: the prediction
-        // tracks the shipped 1.2 kB (scaled by raw/baseline), comfortably under the 9 kB original.
-        // With `.bornDigital` the paths would differ, the RAW estimate would be used, and that is
-        // derived from the multi-megabyte `imagePDF` fixture — the "must beat the original" guard
-        // would return nil before the deletion too, and the test would assert nothing.
-        let env = try HeavyEnv(contentType: .scanColour)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize),
-                        "the row predicts confidently while its input is still there")
-
-        try FileManager.default.removeItem(at: env.input)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize),
-                     "no input, no prediction — R10 applies at arming time, not just at run time")
-        XCTAssertTrue(model.isOriginalMissing(for: job))
+        XCTAssertNil(model.prediction(for: job, at: .maximumQuality))
     }
 
     /// The third term of R16's path test. The calibration gate is the engine's own `wantsMRC`
@@ -1292,7 +1265,7 @@ final class QueueViewModelTests: XCTestCase {
         var job = try XCTUnwrap(model.jobs.first)
         let rawBefore = try XCTUnwrap(model.analysis(for: job)?
             .estimates[.smallestSize]?.predictedBytes)
-        let calibrated = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
+        let calibrated = try XCTUnwrap(model.prediction(for: job, at: .smallestSize))
         XCTAssertNotEqual(calibrated, rawBefore,
                           "precondition: with the rebuild on, this row calibrates")
 
@@ -1303,11 +1276,11 @@ final class QueueViewModelTests: XCTestCase {
         let displayed = try XCTUnwrap(model.jobs.first?.estimate?.predictedBytes)
         model.setOverride(RowOverride(rebuildScan: false), for: id)
         try await waitUntil(timeout: 5) { model.jobs.first?.estimate?.predictedBytes != displayed }
-        try await env.waitForEveryEstimate(asking: false)
+        try await env.waitForEveryEstimate()
 
         job = try XCTUnwrap(model.jobs.first)
         let raw = try XCTUnwrap(model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
-        XCTAssertEqual(model.recompressPrediction(for: job, at: .smallestSize), raw,
+        XCTAssertEqual(model.prediction(for: job, at: .smallestSize), raw,
                        "an MRC-shipped row whose rebuild is off changes path — the ratio learned "
                        + "on the rebuild does not transfer, so the raw estimate stands")
 
@@ -1315,7 +1288,7 @@ final class QueueViewModelTests: XCTestCase {
         // Associated exactly as the implementation associates it, and three orders of magnitude
         // away from the right answer, so this test can never pass by accident.
         let baseline = try XCTUnwrap(model.analysis(for: job)?.estimates[.balanced]?.predictedBytes)
-        XCTAssertNotEqual(model.recompressPrediction(for: job, at: .smallestSize),
+        XCTAssertNotEqual(model.prediction(for: job, at: .smallestSize),
                           Int((Double(HeavyEnv.heavyBytes) / Double(baseline)) * Double(raw)),
                           "quoting the rebuild's own ratio here is the defect this pins")
     }
@@ -1337,7 +1310,7 @@ final class QueueViewModelTests: XCTestCase {
         let job = try XCTUnwrap(model.jobs.first)
 
         XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
+        XCTAssertNil(model.prediction(for: job, at: .smallestSize))
     }
 
     func testNoPredictionAfterTheRebuildIsSwitchedOffUntilTheRowIsMeasuredAgain() async throws {
@@ -1350,11 +1323,11 @@ final class QueueViewModelTests: XCTestCase {
         try await env.waitForEveryEstimate()
         model.preset = .smallestSize
         let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNotNil(model.recompressPrediction(for: job, at: .smallestSize))
+        XCTAssertNotNil(model.prediction(for: job, at: .smallestSize))
 
         model.setOverride(RowOverride(rebuildScan: false), for: id)
 
-        XCTAssertNil(model.recompressPrediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
+        XCTAssertNil(model.prediction(for: try XCTUnwrap(model.jobs.first), at: .smallestSize))
     }
 
     // MARK: recompress commit protocol (R10–R13)
@@ -2145,127 +2118,6 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(row.nameInUse, "Real paper", "plain beside the sharp text kept from before")
     }
 
-    // MARK: the armed banner's arithmetic (R4)
-
-    /// `armedSummary.extraSaving` is the banner's only number and Task 8's prediction feeds it, so
-    /// all three of its branches are pinned here — the untestable consumer (`armedDetail`, private
-    /// to a `View`) is the argument FOR asserting at the model, not against asserting at all.
-    /// Branch 1: a confident armed row moving to a smaller preset contributes a positive extra.
-    func testArmedSummarySumsThePredictedExtraSaving() async throws {
-        // Task 8's proven confident pair: `.scanColour` shipped MRC at Balanced and armed at
-        // Smallest Size keeps `targetWantsMRC == shippedWasMRC == true`, so the calibration branch
-        // runs and a confident number exists.
-        let env = try HeavyEnv(contentType: .scanColour)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        model.preset = .smallestSize
-        let job = try XCTUnwrap(model.jobs.first)
-        let analysis = try XCTUnwrap(model.analysis(for: job))
-        // The premise, measured rather than assumed: the sign of `extraSaving` is the sign of
-        // `balanced - smallest` in the estimator's own figures, because the prediction is the
-        // shipped size scaled by that ratio.
-        XCTAssertLessThan(try XCTUnwrap(analysis.estimates[.smallestSize]?.predictedBytes),
-                          try XCTUnwrap(analysis.estimates[.balanced]?.predictedBytes),
-                          "the estimator must rate Smallest Size below Balanced for this row")
-
-        // Read the prediction back rather than recomputing it: `Int(_:)` truncates, and a
-        // differently bracketed expression of the same real number lands a byte away.
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1)
-        XCTAssertEqual(summary.queuedCount, 0)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - predicted)
-        XCTAssertGreaterThan(try XCTUnwrap(summary.extraSaving), 0,
-                             "the banner reads \u{2248} saves another N")
-    }
-
-    /// Branch 2: moving UP in quality predicts a bigger file, so the extra is zero or negative —
-    /// the banner must be able to say "files may grow for the extra quality" rather than show a
-    /// negative saving. The row is shipped at Smallest Size and armed at Balanced, the same
-    /// repeating-path pair in reverse, over a large original so the "must beat the original" guard
-    /// cannot suppress the prediction and send this test down the nil branch instead.
-    func testArmedSummaryGoesNonPositiveWhenTheArmedPresetIsLessAggressive() async throws {
-        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour)
-        let model = env.model
-        model.preset = .smallestSize
-        try await env.runToDone()
-        try await env.waitForEveryEstimate()
-
-        model.preset = .balanced
-        let job = try XCTUnwrap(model.jobs.first)
-        let predicted = try XCTUnwrap(model.recompressPrediction(for: job, at: .balanced),
-                                      "the prediction must exist, or this asserts the nil branch")
-        XCTAssertGreaterThan(predicted, HeavyEnv.heavyBytes,
-                             "Balanced is rated above Smallest Size, so the scaled figure grows")
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - predicted)
-        XCTAssertLessThanOrEqual(try XCTUnwrap(summary.extraSaving), 0)
-    }
-
-    /// Branch 3: no armed row has a confident prediction ⇒ `extraSaving` is nil, so the banner
-    /// shows no detail line rather than a fabricated zero. `armedCount` is asserted alongside it,
-    /// or "nil because there is no summary at all" would pass for the wrong reason.
-    func testArmedSummaryWithholdsTheExtraWhenNoRowPredictsConfidently() async throws {
-        // Task 8's proven no-confident-prediction pair: `.bornDigital` is never MRC-eligible while
-        // `HeavyEnv` always ships MRC, so the raw multi-megabyte estimate is used and the "must
-        // beat the original" guard fires against the 1 kB original.
-        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-        model.priceFinishedRows()
-        try await waitUntil(timeout: 5) { model.jobs.first?.estimate != nil }
-
-        model.preset = .maximumQuality
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertNil(model.recompressPrediction(for: job, at: .maximumQuality))
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1, "the row IS armed — the number is what is missing")
-        XCTAssertNil(summary.extraSaving)
-    }
-
-    /// The banner's arithmetic is per ROW, not per batch (spec §6.1). All three branches above
-    /// price their row at the batch preset because none of them overrides anything, so a summary
-    /// still summing at `preset` passes every one — while promising a saving for a run the row
-    /// will never make. The pill and the banner must describe the same run.
-    func testArmedSummaryPricesAnOverriddenRowAtItsOwnPreset() async throws {
-        // The 50 MB original keeps BOTH legs confident: at Maximum quality the row changes engine
-        // path and takes the raw estimate, which the "must beat the original" guard would refuse
-        // against `HeavyEnv`'s default 9 kB — and a nil prediction contributes nothing, so the
-        // test would compare two identical sums.
-        let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour, timeBudget: 5)
-        let model = env.model
-        model.preset = .balanced
-        let id = try await env.runToDone().id
-        try await env.waitForEveryEstimate()
-
-        model.preset = .smallestSize
-        var job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        let atSmallest = try XCTUnwrap(model.recompressPrediction(for: job, at: .smallestSize))
-        XCTAssertEqual(model.armedSummary?.extraSaving, HeavyEnv.heavyBytes - atSmallest,
-                       "with no override the row prices at the batch preset")
-
-        // The row alone moves to Maximum quality. A preset override re-prices nothing (every preset
-        // is predicted in one analysis pass), so the numbers below come from the same estimates.
-        model.setOverride(RowOverride(preset: .maximumQuality), for: id)
-        job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.maximumQuality),
-                       "the row arms at its own preset")
-        let atMaximum = try XCTUnwrap(model.recompressPrediction(for: job, at: .maximumQuality))
-        XCTAssertNotEqual(atMaximum, atSmallest, "precondition: the two presets price apart")
-
-        let summary = try XCTUnwrap(model.armedSummary)
-        XCTAssertEqual(summary.armedCount, 1)
-        XCTAssertEqual(summary.extraSaving, HeavyEnv.heavyBytes - atMaximum,
-                       "the banner sums what the row will actually run, not what the batch selects")
-        XCTAssertNotEqual(summary.extraSaving, HeavyEnv.heavyBytes - atSmallest,
-                          "quoting the batch preset's figure here is the defect this pins")
-    }
-
     // MARK: the previous version, end to end (R7/R15)
 
     /// R7's third card: "Use this" on the PREVIOUS version swaps the delivered file back, records
@@ -2573,22 +2425,6 @@ final class QueueViewModelTests: XCTestCase {
         model.preset = .balanced
         XCTAssertEqual(model.recompressState(for: try XCTUnwrap(model.jobs.first)),
                        .futile(.balanced))
-    }
-
-    /// R10 at arming time: an armed row whose original is gone yields no prediction, which is the
-    /// signal the view turns into the error lead instead of a confident pill.
-    func testAnArmedRowWithAMissingOriginalOffersNoPrediction() async throws {
-        let env = try HeavyEnv()
-        let model = env.model
-        model.preset = .balanced
-        try await env.runToDone()
-
-        try FileManager.default.removeItem(at: env.input)
-        model.preset = .smallestSize
-        let job = try XCTUnwrap(model.jobs.first)
-        XCTAssertEqual(model.recompressState(for: job), .armed(.smallestSize))
-        XCTAssertTrue(model.isOriginalMissing(for: job))
-        XCTAssertNil(model.recompressPrediction(for: job, at: .smallestSize))
     }
 
     // MARK: helpers

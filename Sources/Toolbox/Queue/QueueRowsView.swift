@@ -1132,7 +1132,7 @@ struct QueueRowsView: View {
             return (searchable == true ? "Now searchable, but couldn't be made smaller"
                 : "Couldn't be made smaller\(lacksText ? " or searchable" : "")", true)
         }
-        let verb = shipped.variant == .mrc ? "Rebuilt" : "Compressed"
+        let verb = shipped.variant == .mrc ? "Sharp text" : "Compressed"
         if isWorking, !lacksText, let duration = model.rowDuration(for: job.id) {
             // The honest-progress rule (spec §6.8) floors here too: "finished in 0 seconds" reads
             // as a broken timer rather than a fast one.

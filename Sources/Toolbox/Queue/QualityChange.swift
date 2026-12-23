@@ -25,7 +25,8 @@ struct QualityChange: Equatable, Sendable {
         var currentBytes: Int
         /// The quality that file was made at; nil when the row was switched back to its original.
         var quality: CompressPreset?
-        var isSetForThisFile = false
+        /// The quality set for this file alone, whether or not it has been made at it.
+        var ownQuality: CompressPreset?
         var held: Held?
         /// Qualities already tried that made it no smaller.
         var tried: Set<CompressPreset> = []
@@ -130,20 +131,20 @@ struct QualityChange: Equatable, Sendable {
         let outcome = outcome(file, at: picked, isTicked: isTicked)
         let pages = file.pageCount.map { QueueByteFormat.count($0, "page") }
         let quality = file.quality?.title ?? "Original"
+        let replaced = file.ownQuality.flatMap { $0 == picked ? nil : "replaces its own \($0.title)" }
         let line: String
         switch outcome {
         case .idle:
-            let own = file.isSetForThisFile && file.quality != nil ? ", set just for this file" : ""
+            let own = file.ownQuality != nil && file.ownQuality == file.quality ? ", set just for this file" : ""
             line = [pages, quality + own].compactMap { $0 }.joined(separator: " · ")
         case .unticked: line = "Not ticked, stays \(quality)"
         case .same: line = "Already \(quality)"
         case .tried: line = "Tried before, can't get any smaller"
         case .missing: line = "The original was moved or deleted, so this stays as it is"
-        case .swap: line = "Ready at once, kept from earlier"
+        case .swap: line = ["Ready at once, kept from earlier", replaced].compactMap { $0 }.joined(separator: " · ")
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
-            let own = file.isSetForThisFile && file.quality != nil ? "replaces its own \(quality)" : nil
-            let parts = [pages, time, own].compactMap { $0 }
+            let parts = [pages, time, replaced].compactMap { $0 }
             line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,

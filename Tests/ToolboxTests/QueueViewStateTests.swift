@@ -530,7 +530,7 @@ final class QueueViewStateTests: XCTestCase {
 
     /// A change-quality re-run never touches `job.state` (`QueueViewModel.commit()`) — only the
     /// STORE's `shipped.variant` is fresh. A Balanced-MRC row re-run at Maximum quality (a plain
-    /// gs file) must render "Compressed", not the stale first run's "Rebuilt".
+    /// gs file) must render "Compressed", not the stale first run's "Sharp text".
     func testChangeQualityRerunFromMRCToPlainRendersCompressedNotRebuilt() async throws {
         let pageText: [Int: [PositionedText]] = [0: [PositionedText(
             text: "HELLO", boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))]]
@@ -541,7 +541,7 @@ final class QueueViewStateTests: XCTestCase {
         env.model.ocrOn = true
         let staleJob = try await env.runToDone()
         let firstPass = QueueRowsView.describe(job: staleJob, model: env.model, state: .finished)
-        XCTAssertTrue(firstPass.meta.contains("Rebuilt"),
+        XCTAssertTrue(firstPass.meta.hasPrefix("Sharp text and searchable"),
                       "sanity: the first run really did ship the MRC variant: \(firstPass.meta)")
 
         env.stub.script = { _, _ in .init(outcome: .compressed(before: 9000, after: 700),
@@ -557,7 +557,7 @@ final class QueueViewStateTests: XCTestCase {
         let descriptor = QueueRowsView.describe(job: staleJob, model: env.model, state: .finished)
         XCTAssertTrue(descriptor.meta.contains("Compressed"),
                       "the store's fresh plain variant must win over the stale MRC outcome: \(descriptor.meta)")
-        XCTAssertFalse(descriptor.meta.contains("Rebuilt"),
+        XCTAssertFalse(descriptor.meta.contains("Sharp text"),
                        "must not still read the stale first run's verb: \(descriptor.meta)")
     }
 

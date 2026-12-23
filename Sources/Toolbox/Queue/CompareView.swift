@@ -36,7 +36,6 @@ struct CompareView: View {
         var preference: ScanPreference?
     }
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var isTitleFocused: Bool
     @State private var jobID: ToolJob.ID
     @State private var isAsking = false
@@ -70,6 +69,7 @@ struct CompareView: View {
         if isSwitching, !model.isRunning, case .running(let fraction) = job?.state { remaking = fraction }
         return CompareSides(CompareSides.Situation(
             isAsking: isAsking, facts: loaded.facts, originalBytes: loaded.originalBytes,
+            originalBytesNow: loaded.stamps[.originalReference]?.size,
             searchable: loaded.searchable, compareWith: compareWith,
             isFinishedFileThere: loaded.isThere, isRunning: model.isRunning,
             isSwitching: isSwitching || pressed != nil, isUpdating: model.isUpdatingNow,
@@ -432,7 +432,7 @@ struct CompareView: View {
         pressed = Pressed(note: model.recompressErrors[id], shipped: nil, kind: kind)
         let answer = Task { [model] in
             await model.resolveConsent(id, keeping: kind)
-            if let preference { await model.setScanPreference(preference) }
+            if let preference { await model.setScanPreference(preference, announcing: true) }
         }
         if waitsItsTurn { return advance() }
         Task {
@@ -463,7 +463,7 @@ struct CompareView: View {
         let shipped = job.flatMap { model.versions(for: $0)?.shipped }
         let isDone = pressed.kind.map { shipped?.variant == $0 } ?? (shipped != pressed.shipped)
         if isDone, let preference = pressed.preference {
-            Task { [model] in await model.setScanPreference(preference) }
+            Task { [model] in await model.setScanPreference(preference, announcing: true) }
         }
         let isAnswered = !model.isScanUnanswered(jobID)
         let note = model.recompressErrors[jobID]

@@ -17,6 +17,8 @@ struct CompareSides: Equatable {
         var isAsking: Bool
         var facts: [VersionFact]
         var originalBytes: Int
+        /// The size of the original as it is on disk now.
+        var originalBytesNow: Int? = nil
         var searchable: [VersionCardKey: Bool] = [:]
         /// The version picked to compare with the one in use.
         var compareWith: VersionCardKey?
@@ -95,13 +97,19 @@ struct CompareSides: Equatable {
         let isScan = situation.facts.contains { $0.version.variant == .mrc }
         // The one being made again is the one not in use.
         let progress = isInUse || fact.key == .shipped ? nil : situation.remaking
+        // The original's own side shows the file as it is now, not what was added.
+        let isEdited = fact.key == .originalReference && fact.isFromAnotherOriginal
         let outdated = fact.isFromAnotherOriginal ? "Made from the original before it changed." : nil
+        let bytes = (isEdited ? situation.originalBytesNow : nil) ?? fact.version.bytes
 
         let words: [String?]
         if isInUse {
             words = ["In use now.", outdated, search]
         } else if situation.isFinishedFileThere, let reason = blockedReason(fact, progress: progress, in: situation) {
             words = [reason]
+        } else if isEdited {
+            words = ["The \(isScan ? "scan" : "file") as it is now. It was changed after this version was made.",
+                     search]
         } else {
             words = [description(of: fact, isScan: isScan), outdated, search]
         }
@@ -119,7 +127,7 @@ struct CompareSides: Equatable {
         return Side(key: fact.key,
                     tag: isSameName ? label(fact) : fact.name,
                     heading: situation.isAsking ? fact.name : label(fact),
-                    size: QueueByteFormat.string(fact.version.bytes),
+                    size: QueueByteFormat.string(bytes),
                     change: fact.version.variant == .original
                         ? "full size" : change(from: situation.originalBytes, to: fact.version.bytes),
                     detail: words.compactMap { $0 }.joined(separator: " "),

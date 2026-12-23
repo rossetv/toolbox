@@ -190,7 +190,20 @@ final class QualityRowTests: XCTestCase {
 
         await model.changeQuality(to: .balanced, ids: Set(model.jobs.map(\.id)))
 
-        XCTAssertEqual(QueueHeaderView.workingTitle(model: model), "Working on 2 files")
+        XCTAssertEqual(QueueHeaderView.workingTitle(model: model), "Changing 2 files")
+        await gate.open()
+        try await waitUntil(timeout: 15) { !model.isRunning }
+    }
+
+    func testTheTitleOfAChangeToOneFileSaysSo() async throws {
+        let env = try await finished(1)
+        let model = env.model
+        let gate = Gate()
+        env.stub.gate = gate
+
+        await model.changeQuality(to: .smallestSize, ids: [model.jobs[0].id])
+
+        XCTAssertEqual(QueueHeaderView.workingTitle(model: model), "Changing 1 file")
         await gate.open()
         try await waitUntil(timeout: 15) { !model.isRunning }
     }

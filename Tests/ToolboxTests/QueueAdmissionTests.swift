@@ -1242,7 +1242,7 @@ final class QueueAdmissionTests: XCTestCase {
     /// delivered suffix keys on whether the row's effective verb set includes COMPRESS, and
     /// Compress is batch-level only — spec §6.1 lists exactly three per-row overrides
     /// (`preset`, `rebuildScan`, `ocr`) and design screen 04c offers exactly three controls
-    /// (Quality, Rebuild the scan, Read the text). No per-row control can therefore move the
+    /// (Quality, Sharp text, Read the text). No per-row control can therefore move the
     /// suffix; spec §11's per-row suffix-switch leg over-reached. The batch leg is covered by
     /// `testVerbSetChangeFlipsSuffix` above. Reported as a spec defect.
     func testPerRowOCROverrideLeavesTheSuffixToTheBatchCompressVerb() async throws {
@@ -1469,7 +1469,7 @@ final class QueueAdmissionTests: XCTestCase {
     }
 
     /// The analysis is cached per FILE but priced against the row's rebuild opt-out (spec §6.7),
-    /// so flipping "Rebuild the scan" while the queue is idle must RE-PRICE the row: the cached
+    /// so flipping "Sharp text" while the queue is idle must RE-PRICE the row: the cached
     /// figure was the rebuild's, and the row will now take the gs-only path. Sibling of the
     /// reservation invalidation asserted above.
     func testRebuildOptOutRepricesRowEstimate() async throws {

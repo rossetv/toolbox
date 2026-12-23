@@ -40,6 +40,14 @@ enum ScanPreference: String, CaseIterable {
     }
 }
 
+/// What was just chosen for every scan, for the footer to say and offer to undo.
+struct ScanNotice: Equatable {
+    /// The kind now kept without asking.
+    let kept: EngineVariant
+    /// The other scans that were waiting, which this answers too.
+    let alsoWaiting: Int
+}
+
 /// One version of a finished file, and what choosing it would take, known before it is chosen.
 struct VersionFact: Equatable {
     enum State: Equatable {

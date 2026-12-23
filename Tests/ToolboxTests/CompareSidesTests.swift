@@ -63,6 +63,20 @@ final class CompareSidesTests: XCTestCase {
         }
     }
 
+    func testAnOriginalEditedSinceIsDescribedAsItIsNow() throws {
+        var situation = Situation(isAsking: false, facts: [
+            fact(.shipped, .plain, "Balanced", bytes: 400, isOutdated: true),
+            fact(.originalReference, .original, "Original", bytes: 1_000_000, isOutdated: true),
+        ], originalBytes: 1_000_000)
+        situation.originalBytesNow = 3_000_000
+
+        let original = try sides(situation).right
+
+        XCTAssertEqual(original.size, QueueByteFormat.string(3_000_000))
+        XCTAssertEqual(original.detail,
+                       "The file as it is now. It was changed after this version was made.")
+    }
+
     func testAFileThatDidNotShrinkNeverClaimsASaving() {
         XCTAssertEqual(CompareSides.change(from: 1_000, to: 1_120), "12% bigger")
         XCTAssertEqual(CompareSides.change(from: 1_000, to: 998), "same size")

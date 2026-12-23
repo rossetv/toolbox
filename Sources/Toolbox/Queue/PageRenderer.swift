@@ -57,8 +57,6 @@ actor PageRenderer {
         return Task.isCancelled ? nil : image
     }
 
-    /// Not `PDFService.render`, which takes the media box's origin off a second time: `draw` has
-    /// already done it.
     private static func draw(_ page: PDFPage, shownAt displayed: CGSize, pixels: CGSize) -> CGImage? {
         guard let context = CGContext(data: nil,
                                       width: Int(pixels.width), height: Int(pixels.height),

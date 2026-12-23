@@ -66,7 +66,7 @@ extension QueueViewModel {
                                           currentBytes: row.shipped?.bytes ?? row.originalBytes,
                                           quality: quality)
             file.pageCount = pageCount(for: job)
-            file.isSetForThisFile = own != nil && own == quality
+            file.ownQuality = own
             file.held = held(row, original: job.url)
             file.tried = Set(CompressPreset.allCases.filter { isFutileAttempt(job.id, at: $0) })
             file.isOriginalMissing = isOriginalMissing(for: job)

@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -108,5 +109,10 @@ final class ChangeQualityViewTests: XCTestCase {
         XCTAssertEqual(ChangeQualityList.quality(-1, from: all[0]), all[2])
         XCTAssertEqual(ChangeQualityList.quality(1, from: all[2]), all[0])
         XCTAssertEqual(ChangeQualityList.quality(1, from: all[0]), all[1])
+    }
+
+    func testReturnStartsNothingWhileASearchIsBeingTyped() {
+        XCTAssertNil(ChangeQualityView.buttonShortcut(isSearching: true))
+        XCTAssertEqual(ChangeQualityView.buttonShortcut(isSearching: false)?.key, .return)
     }
 }

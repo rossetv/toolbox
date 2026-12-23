@@ -18,13 +18,14 @@ struct QueueFooterView: View {
     let onChangeQuality: () -> Void
     let onAddMore: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var folderMenu = PopUpMenu.Anchor()
     /// The last estimate that covered every file then ready.
     @State private var held: Estimate?
 
     var body: some View {
         HStack(spacing: Theme.Spacing.medium) {
-            leading.frame(maxWidth: .infinity, alignment: .leading)
+            words.frame(maxWidth: .infinity, alignment: .leading)
             // The buttons keep their words on one line; the text beside them gives way.
             trailing.fixedSize()
         }
@@ -36,6 +37,41 @@ struct QueueFooterView: View {
         .background(Theme.Colors.surface)
         .onChange(of: measured, initial: true) { _, new in
             if let new { held = new }
+        }
+    }
+
+    /// What was just chosen for every scan takes the place of the usual words, except where a
+    /// change of quality or a broken install has more to say.
+    private var words: some View {
+        Group {
+            if let notice = model.scanNotice, state != .empty, model.loadError == nil,
+               !(state == .working && model.isChangingQuality) {
+                noticeLines(notice).transition(.swapping(reduceMotion: reduceMotion))
+            } else {
+                leading.transition(.swapping(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: model.scanNotice)
+    }
+
+    private func noticeLines(_ notice: ScanNotice) -> some View {
+        let words = Self.noticeWords(notice)
+        return VStack(alignment: .leading, spacing: 1) {
+            Text(words.title).themeFont(.bodyStrong).foregroundStyle(Theme.Colors.text)
+                .lineLimit(1).truncationMode(.middle)
+                .help(words.title)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if let also = words.also {
+                    Text(also).themeFont(.meta).foregroundStyle(Theme.Colors.textTertiary)
+                        .lineLimit(1)
+                        .help(also)
+                }
+                // The sentence gives way before the way back does.
+                LinkButton(title: "Ask me each time instead", compact: true) {
+                    Task { await model.setScanPreference(.ask) }
+                }
+                .fixedSize()
+            }
         }
     }
 
@@ -169,6 +205,13 @@ struct QueueFooterView: View {
     }
 
     // MARK: what the left-hand side says
+
+    static func noticeWords(_ notice: ScanNotice) -> (title: String, also: String?) {
+        let kind = notice.kept == .mrc ? "sharp text" : "real paper"
+        let count = notice.alsoWaiting
+        let also = count == 0 ? nil : "Also used for the \(count) that \(count == 1 ? "was" : "were") waiting."
+        return ("Colour scans now keep \(kind), without asking", also)
+    }
 
     struct Estimate: Equatable {
         let line: String

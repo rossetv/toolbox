@@ -13,7 +13,7 @@ import PDFKit
 /// "Reset override" link does.
 ///
 /// There is deliberately **no `compress` field**: screen 04c offers exactly three controls
-/// (Quality, Rebuild the scan, Read the text), so the Compress verb is batch-level only. That is
+/// (Quality, Sharp text, Read the text), so the Compress verb is batch-level only. That is
 /// also why `QueueViewModel.effectiveVerbs(for:)` needs a floor on one side only — `ocr` is the
 /// single verb a row can turn off, and it may not turn off the row's last one.
 struct RowOverride: Equatable {

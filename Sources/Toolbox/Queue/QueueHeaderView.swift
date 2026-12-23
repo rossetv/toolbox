@@ -294,8 +294,10 @@ struct QueueHeaderView: View {
     /// The files in this run, not every row in the list. A change of quality counts every file it
     /// set out to change, those already put back from a kept version too.
     static func workingTitle(model: QueueViewModel) -> String {
-        let changing = model.isChangingQuality ? model.qualityRun?.before.count : nil
-        return "Working on \(QueueByteFormat.count(changing ?? model.runTotalCount, "file"))"
+        if model.isChangingQuality, let run = model.qualityRun {
+            return "Changing \(QueueByteFormat.count(run.before.count, "file"))"
+        }
+        return "Working on \(QueueByteFormat.count(model.runTotalCount, "file"))"
     }
 
     /// Never 100%: a row's own fraction can round to it before the row has landed.

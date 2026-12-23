@@ -51,7 +51,7 @@ final class QualityChangeTests: XCTestCase {
 
     func testNowIsTaggedOnTheQualitiesFilesAreAtAndAnOriginalCountsForNone() {
         var own = file("own", quality: .maximumQuality)
-        own.isSetForThisFile = true
+        own.ownQuality = .maximumQuality
         let change = change([file("a"), file("b"), own, file("original", quality: nil)], nil)
         XCTAssertEqual(change.cards.map(\.now), [nil, "2 now", "1 now"])
         XCTAssertEqual(change.rows[2].line, "24 pages · High quality, set just for this file")
@@ -74,7 +74,7 @@ final class QualityChangeTests: XCTestCase {
         var missing = file("missing")
         missing.isOriginalMissing = true
         var own = file("own", quality: .maximumQuality, smallest: 2_000)
-        own.isSetForThisFile = true
+        own.ownQuality = .maximumQuality
         let redo = file("redo", smallest: 2_000)
         let off = file("off", smallest: 2_000)
         let change = change([redo, own, file("same", quality: .smallestSize), tried, missing, off],
@@ -158,6 +158,24 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertEqual(card(change).difference, "plus 1 file of unknown size")
         XCTAssertEqual(change.footer.title, "5 MB → about 2 MB, plus 1 file of unknown size")
         XCTAssertNil(change.disabledReason)
+    }
+
+    func testAFilesOwnSettingThatTheChangeReplacesIsSaidOnItsRow() {
+        var unapplied = file("unapplied")
+        unapplied.ownQuality = .maximumQuality
+        var kept = file("kept", quality: .maximumQuality)
+        kept.ownQuality = .maximumQuality
+        kept.held = .init(quality: .smallestSize, bytes: 1_000_000)
+        var agreeing = file("agreeing")
+        agreeing.ownQuality = .smallestSize
+
+        let change = change([unapplied, kept, agreeing])
+
+        XCTAssertEqual(change.rows.map(\.line), [
+            "24 pages · about 10 seconds · replaces its own High quality",
+            "Ready at once, kept from earlier · replaces its own High quality",
+            "24 pages · about 10 seconds",
+        ])
     }
 
     func testWithNoSizeKnownNoTotalIsGiven() {

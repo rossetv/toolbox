@@ -281,6 +281,64 @@ final class QualityRunTests: XCTestCase {
         XCTAssertTrue(armed().contains(2), "another batch quality offers every file again")
     }
 
+    func testAFilesOwnQualityIsClearedOnlyOnceItsChangeHasSucceeded() async throws {
+        let env = try env(), model = env.model
+        let files = try await finished(3, env)
+        for index in 0..<3 { model.setOverride(RowOverride(preset: .maximumQuality), for: id(index, model)) }
+        func own() -> [CompressPreset?] { (0..<3).map { model.overrides[id($0, model)]?.preset } }
+        env.engine.failing = [files[1]]
+        env.engine.held = [files[2]]
+
+        await model.changeQuality(to: .smallestSize, ids: Set(model.jobs.map(\.id)))
+        try await waitUntil(timeout: 10) { env.engine.inputs.count == 3 }
+        model.cancel()
+        await env.engine.gate.open()
+        try await finish(model)
+
+        XCTAssertEqual(own(), [nil, .maximumQuality, .maximumQuality])
+        XCTAssertEqual(model.armedJobs.map(\.id), [id(2, model)], "the stopped change is still on offer")
+        XCTAssertEqual(model.recompressState(for: model.jobs[2]), .armed(.smallestSize))
+
+        env.engine.held = []
+        model.compress()
+        try await finish(model)
+        XCTAssertEqual(try delivered(2, model), smallest)
+        XCTAssertEqual(own(), [nil, .maximumQuality, nil])
+        model.preset = .balanced
+        XCTAssertEqual(model.effectivePreset(for: id(1, model)), .maximumQuality,
+                       "another batch quality leaves the file its own")
+    }
+
+    func testAFilesOwnQualityIsClearedWhenItsKeptVersionIsPutBack() async throws {
+        let env = try env(), model = env.model
+        _ = try await changedOnce(1, env)
+        model.setOverride(RowOverride(preset: .maximumQuality), for: id(0, model))
+
+        await model.changeQuality(to: .balanced, ids: [id(0, model)])
+        try await finish(model)
+
+        XCTAssertEqual(try delivered(0, model), balanced)
+        XCTAssertNil(model.overrides[id(0, model)]?.preset)
+    }
+
+    func testAFinishedScansSwitchPricesNothingUntilPricesAreOnScreen() async throws {
+        let env = try env(), model = env.model
+        _ = try await finished(1, env)
+        let file = id(0, model)
+
+        model.setOverride(RowOverride(rebuildScan: false), for: file)
+        XCTAssertFalse(model.isPricing(file))
+
+        model.priceFinishedRows()
+        try await waitUntil(timeout: 10) { !model.isPricing(file) }
+        model.setOverride(nil, for: file)
+        XCTAssertTrue(model.isPricing(file), "a price on screen is worked out again")
+
+        model.stopPricingFinished()
+        model.setOverride(RowOverride(rebuildScan: false), for: file)
+        XCTAssertFalse(model.isPricing(file))
+    }
+
     // MARK: stopping
 
     func testAStoppedChangeOffersOnlyTheTickedFilesItDidNotReach() async throws {

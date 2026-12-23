@@ -83,11 +83,11 @@ struct PerFileSettingsPopover: View {
         case .hidden:
             EmptyView()
         case .enabled:
-            ToggleRow(title: "Rebuild the scan", stateLine: rebuildStateLine, isOn: rebuildBinding)
+            ToggleRow(title: "Sharp text", stateLine: rebuildStateLine, isOn: rebuildBinding)
         case .disabledAtMaximumQuality:
             // Kept to one line's worth of copy on purpose: this popover's height must not move as
             // the quality segments are clicked, and the fuller "…never rebuilds a scan" wrapped.
-            ToggleRow(title: "Rebuild the scan",
+            ToggleRow(title: "Sharp text",
                      stateLine: "Off — High quality never rebuilds", isOn: .constant(false))
                 .disabled(true)
         }
@@ -96,7 +96,7 @@ struct PerFileSettingsPopover: View {
     private var rebuildStateLine: String {
         (model.overrides[jobID]?.rebuildScan ?? true)
             ? "On — text traced, paper flattened"
-            : "Off — stamps stay photographic"
+            : "Real paper only"
     }
 
     private var rebuildBinding: Binding<Bool> {

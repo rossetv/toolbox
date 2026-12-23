@@ -172,12 +172,14 @@ struct PrimaryButton: View {
 /// "Change…" affordances. Secondary to `PrimaryButton`: no fill, no border, just the link.
 struct LinkButton: View {
     let title: String
+    /// Sized to sit in a line of small print.
+    var compact = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .themeFont(.link)
+                .themeFont(compact ? .meta : .link)
                 .foregroundStyle(Theme.Colors.link)
                 .contentShape(Rectangle())
         }
