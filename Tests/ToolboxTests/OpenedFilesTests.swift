@@ -87,3 +87,137 @@ final class OpenedFilesTests: XCTestCase {
         XCTAssertEqual(added, [[file]])
     }
 }
+
+@MainActor
+final class SecondCopyTests: XCTestCase {
+
+    private let one = URL(fileURLWithPath: "/tmp/a.pdf")
+    private let two = URL(fileURLWithPath: "/tmp/b.pdf")
+    private var events: [String] = []
+    private var told: [(title: String, detail: String)] = []
+    private var answers: [@MainActor (Bool) -> Void] = []
+    private var timeouts: [@MainActor () -> Void] = []
+
+    private func secondCopy(takesFiles: Bool = true, running: String = "1.0", opening: String = "1.0") -> SecondCopy {
+        SecondCopy(
+            running: .init(
+                version: running, takesFiles: takesFiles,
+                bringForward: { self.events.append("forward") },
+                open: { files, answer in
+                    self.events.append("open " + files.map(\.lastPathComponent).joined(separator: " "))
+                    self.answers.append(answer)
+                }),
+            version: opening,
+            tell: { self.told.append(($0, $1)) },
+            quit: { self.events.append("quit") },
+            later: { _, block in self.timeouts.append(block) })
+    }
+
+    private func open(_ urls: [URL], in copy: SecondCopy) {
+        copy.application(NSApp, open: urls)
+    }
+
+    private func launch(_ copy: SecondCopy) {
+        copy.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+    }
+
+    func testTheFilesItWasOpenedWithArePassedOnBeforeItQuits() {
+        let second = secondCopy()
+        open([one, two], in: second)
+        launch(second)
+        XCTAssertEqual(events, ["forward", "open a.pdf b.pdf"])
+
+        answers.removeFirst()(true)
+
+        XCTAssertEqual(events, ["forward", "open a.pdf b.pdf", "quit"])
+        XCTAssertTrue(told.isEmpty)
+    }
+
+    func testWithNoFilesItBringsTheRunningCopyForwardAndQuits() {
+        launch(secondCopy())
+
+        XCTAssertEqual(events, ["forward", "quit"])
+        XCTAssertTrue(told.isEmpty)
+    }
+
+    func testAFileOpenedWhileTheFirstAreOnTheirWayFollowsAndNoneGoesTwice() {
+        let second = secondCopy()
+        open([one], in: second)
+        launch(second)
+        open([one, two], in: second)
+
+        answers.removeFirst()(true)
+        XCTAssertEqual(events, ["forward", "open a.pdf", "open b.pdf"])
+        answers.removeFirst()(true)
+
+        XCTAssertEqual(events, ["forward", "open a.pdf", "open b.pdf", "quit"])
+    }
+
+    func testAFailedHandOverIsSaidBeforeItQuits() {
+        let second = secondCopy()
+        open([one], in: second)
+        launch(second)
+
+        answers.removeFirst()(false)
+
+        XCTAssertEqual(told.map(\.title), ["Toolbox is already running"])
+        XCTAssertEqual(told.map(\.detail), ["Your PDF was not passed to it. Add it in the Toolbox window."])
+        XCTAssertEqual(events, ["forward", "open a.pdf", "forward", "quit"])
+    }
+
+    func testAHandOverThatIsNeverAnsweredIsGivenUpAndSaid() {
+        let second = secondCopy()
+        open([one, two], in: second)
+        launch(second)
+
+        timeouts.removeFirst()()
+
+        XCTAssertEqual(told.map(\.detail), ["Your PDFs were not passed to it. Add them in the Toolbox window."])
+        XCTAssertEqual(events.last, "quit")
+        // An answer that comes after all changes nothing.
+        answers.removeFirst()(true)
+        XCTAssertEqual(events.filter { $0 == "quit" }.count, 1)
+    }
+
+    /// A release from before the app opened PDFs closes its window, and quits, when sent one.
+    func testAnOlderCopyThatCannotTakeFilesIsSentNone() {
+        let second = secondCopy(takesFiles: false, running: "0.9")
+        open([one], in: second)
+        launch(second)
+
+        XCTAssertEqual(events, ["forward", "forward", "quit"])
+        XCTAssertEqual(told.map(\.title), ["Toolbox 0.9 is already running"])
+        XCTAssertEqual(told.map(\.detail),
+                       ["Your PDF was not passed to it. Quit it first, then open version 1.0 again."])
+    }
+
+    func testAnotherVersionIsStillNamedWhenTheFilesArrived() {
+        let second = secondCopy(running: "0.9")
+        open([one], in: second)
+        launch(second)
+
+        answers.removeFirst()(true)
+
+        XCTAssertEqual(told.map(\.detail), ["Quit it first, then open version 1.0 again."])
+    }
+
+    /// An update's new copy starts while the old one can still be listed as running.
+    func testACopyWhoseProcessHasEndedIsNotTheRunningOne() throws {
+        let ended = Process()
+        ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try ended.run()
+        ended.waitUntilExit()
+        let alive = ProcessInfo.processInfo.processIdentifier
+
+        XCTAssertNil(SecondCopy.runningCopy(among: [(ended.processIdentifier, .regular)], me: 0))
+        XCTAssertEqual(SecondCopy.runningCopy(
+            among: [(ended.processIdentifier, .regular), (alive, .regular)], me: 0), alive)
+    }
+
+    func testNeitherItselfNorACopyWithNoDockIconIsTheRunningOne() {
+        let me = ProcessInfo.processInfo.processIdentifier
+
+        XCTAssertNil(SecondCopy.runningCopy(among: [(me, .regular)], me: me))
+        XCTAssertNil(SecondCopy.runningCopy(among: [(me, .accessory)], me: 0))
+    }
+}

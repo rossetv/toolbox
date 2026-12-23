@@ -22,7 +22,8 @@ and two headless self-test hooks (compress, update).
 
 | File | Role |
 |------|------|
-| `Sources/Toolbox/App/ToolboxApp.swift` | `@main` entry point; runs `UpdateSmoke.checkRelaunchIfMarked()` (DEBUG) then `CompressSmoke.runIfRequested()` then `UpdateSmoke.runIfRequested()` (DEBUG) then `yieldToExistingInstance()` before any window opens; declares the single `Window("Toolbox", id: "main")` and a `CommandGroup(replacing: .appInfo)` that sets `showAbout`; `AppDelegate` (`applicationWillTerminate`) empties the Rung-3 runner-up cache on quit |
+| `Sources/Toolbox/App/ToolboxApp.swift` | `@main` entry point; runs `UpdateSmoke.checkRelaunchIfMarked()` (DEBUG) then `CompressSmoke.runIfRequested()` then `UpdateSmoke.runIfRequested()` (DEBUG) then `yieldToExistingInstance()` (which hands a second copy to `SecondCopy` and never returns) before any window opens; declares the single `Window("Toolbox", id: "main")` and a `CommandGroup(replacing: .appInfo)` that sets `showAbout`; `AppDelegate` (`applicationWillTerminate`) empties the Rung-3 runner-up cache on quit |
+| `Sources/Toolbox/App/OpenedFiles.swift` | `OpenedFiles` holds files opened from outside until the queue can take them; `SecondCopy` is a second copy's app delegate, which passes its files to the running one |
 | `Sources/Toolbox/App/RootView.swift` | The window's single pane: owns `QueueViewModel`, `SelfUpdater` and `UpdateChecker`, shows `UpdateBannerView` when an update is available, and constructs `QueueView(model:history:showAbout:)` — `QueueView` builds all of its own popovers/sheets directly, `RootView` only threads the model, history and the externally-owned `showAbout` binding through |
 | `Sources/Toolbox/App/WindowConfigurator.swift` | `WindowSetup.applyMinimumSize(_:)` — enforces the window's minimum size (`preferredSize`, 900×640), title and titlebar style on `NSWindow`, restores/saves the remembered frame, and arms the stray-focus-clear net |
 | `Sources/Toolbox/App/UpdateChecker.swift` | Fetches the latest GitHub release on launch and compares versions — the app's only unprompted network request; parses and host-pins the release page and `.dmg` asset URLs (`https`/`github.com` only), with a DEBUG-only `TOOLBOX_UPDATE_FEED` fixture-feed override |
@@ -61,11 +62,20 @@ and two headless self-test hooks (compress, update).
   `XCTestConfigurationFilePath` alone — a parallel-testing worker clone launches without
   that specific key) — the hosted test runner launches the app as its test host while a
   real user copy may legitimately be open; killing the host would kill the suite.
-  Otherwise it finds another running process with the same bundle ID and
-  `.activationPolicy == .regular` (excludes XCTest-host accessory instances),
-  activates it, and calls `exit(0)` — guards against two *copies* of the bundle
-  (e.g. an old build plus a fresh one) running concurrently and racing on the same
-  output files, a case LaunchServices' own single-launch dedup doesn't cover.
+  Otherwise `SecondCopy.runningCopy(among:me:)` picks another process with the same bundle
+  ID, `.activationPolicy == .regular` (excludes XCTest-host accessory instances) and a
+  live process (an update's old copy can still be listed) — guards against two *copies* of
+  the bundle (e.g. an old build plus a fresh one) running concurrently and racing on the
+  same output files, a case LaunchServices' own single-launch dedup doesn't cover.
+- **A second copy never becomes the app** (`SecondCopy`, `OpenedFiles.swift`): from
+  `ToolboxApp.init` it runs `NSApplication` with itself as delegate, only to receive the
+  open event it was launched with, so SwiftUI builds no window and `AppDelegate` (launch
+  sweep, quit clean-up) never runs. Nothing may be added to its path that writes settings,
+  history or temporary files. It passes the files to the running copy by
+  `NSWorkspace.open(_:withApplicationAt:)` (`SecondCopy.send`), then exits; a hand-over
+  that fails, or is unanswered after `limit`, is said in an alert. A running copy whose
+  `Info.plist` has no `CFBundleDocumentTypes` is sent nothing: such a release closes its
+  window, and quits, on an open event.
 - **`UpdateChecker` is notify-and-let-the-user-decide, not download-on-launch** — a GET to
   `api.github.com/repos/rossetv/toolbox/releases/latest`; any failure (offline,
   rate-limited, malformed) resolves to "no update". The banner's Update button is what
