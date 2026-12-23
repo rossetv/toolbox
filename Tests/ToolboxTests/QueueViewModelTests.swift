@@ -1311,6 +1311,23 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(model.forecast(for: job, at: .maximumQuality), .notSmaller)
     }
 
+    /// An estimate a little under the original may as well be over it, where the run keeps the
+    /// file it has.
+    func testGrowthToNearlyTheOriginalsSizeIsNotPromised() async throws {
+        let env = try HeavyEnv(contentType: .bornDigital, sampleEngine: NearlyAsLargeAtHighQuality())
+        let model = env.model
+        env.stub.script = { _, _ in
+            .init(outcome: .compressed(before: 9_000, after: 1_200), shippedBytes: 1_200, runnerUpBytes: nil)
+        }
+        model.preset = .balanced
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && model.deliveredURL(for: model.jobs[0]) != nil }
+        try await env.waitForEveryEstimate()
+
+        XCTAssertEqual(model.forecast(for: model.jobs[0], at: .maximumQuality), .notSmaller)
+    }
+
     /// The shipped quality's own figure is what turns an estimate into a prediction.
     func testNoPredictionUntilTheShippedQualityHasBeenMeasuredToo() async throws {
         let env = try HeavyEnv(before: 50_000_000, contentType: .scanColour,
@@ -2498,6 +2515,15 @@ private struct NoGainAtHighQuality: Compressing {
                   progress: @escaping (Double) -> Void) async throws -> RowOutcome {
         guard preset == .maximumQuality else { return .compressed(before: 1000, after: 500) }
         return RowOutcome(originalBytes: 1000, finalBytes: 1000, compress: .noGain(bytes: 1000))
+    }
+}
+
+private struct NearlyAsLargeAtHighQuality: Compressing {
+    func compress(_ input: URL, preset: CompressPreset, to output: URL,
+                  alternateOutput: URL?, rebuildScan: Bool?,
+                  mrcReport: ((MRCDocumentReport) -> Void)?,
+                  progress: @escaping (Double) -> Void) async throws -> RowOutcome {
+        .compressed(before: 1000, after: preset == .maximumQuality ? 950 : 500)
     }
 }
 

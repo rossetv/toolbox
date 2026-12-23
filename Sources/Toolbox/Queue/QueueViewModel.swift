@@ -3801,7 +3801,8 @@ final class QueueViewModel: ObservableObject {
               let row = versions(for: job) else { return nil }
         // A sample that gained nothing gives the original's own size, which no scaling may turn
         // into a gain.
-        guard raw < row.shipped?.source?.size ?? row.originalBytes else { return .notSmaller }
+        let original = row.shipped?.source?.size ?? row.originalBytes
+        guard raw < original else { return .notSmaller }
 
         var predicted = raw
         if let shipped = row.shipped,
@@ -3827,8 +3828,12 @@ final class QueueViewModel: ObservableObject {
                 predicted = Int((Double(shipped.bytes) / Double(baseline)) * Double(raw))
             }
         }
-        // A prediction that does not beat the original is never shown as a confident number.
-        return predicted < row.originalBytes ? .bytes(predicted) : .notSmaller
+        // A prediction that does not beat the original is never shown as a confident number. Nor is
+        // growth to within an estimate's error of it, 15 per cent: the run may well keep the file.
+        let isGrowth = predicted > row.shipped?.bytes ?? row.originalBytes
+        let isNearlyOriginal = max(raw, predicted) >= original - original * 15 / 100
+        return predicted < row.originalBytes && !(isGrowth && isNearlyOriginal)
+            ? .bytes(predicted) : .notSmaller
     }
 
     // MARK: heavy-version switch (R8–R11)
