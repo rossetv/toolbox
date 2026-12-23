@@ -248,7 +248,7 @@ struct ChangeQualityView: View {
             .padding(.trailing, Theme.Spacing.small)
             SecondaryButton(title: "Cancel", action: leave)
             PrimaryButton(title: change.buttonTitle, isEnabled: reason == nil, action: apply)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(Self.buttonShortcut(isSearching: focus == .search))
                 .help(reason ?? "")
                 .accessibilityHint(reason ?? "")
         }
@@ -265,6 +265,11 @@ struct ChangeQualityView: View {
     }
 
     // MARK: keys and actions
+
+    /// The key that presses the change.
+    static func buttonShortcut(isSearching: Bool) -> KeyboardShortcut? {
+        isSearching ? nil : .defaultAction
+    }
 
     /// ⌘A and ⌘F, on buttons nobody sees.
     private func shortcuts(_ shownIDs: [ToolJob.ID]) -> some View {
