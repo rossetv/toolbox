@@ -34,6 +34,7 @@ final class QueueViewModel: ObservableObject {
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
             restingRows = []
+            forgetReplacedSettingsForAnotherQuality()
             forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
@@ -85,8 +86,8 @@ final class QueueViewModel: ObservableObject {
     /// Finished rows a change of quality left out or failed on. Start leaves them alone too, until
     /// the batch's quality changes or the row is given one of its own.
     private var restingRows: Set<ToolJob.ID> = []
-    /// Files with a quality of their own that the change now going stands in for. The setting is
-    /// cleared only once the file has been made, so a stop or a failure leaves it.
+    /// Files with a quality of their own that a change of quality stands in for, until the batch's
+    /// quality changes. The setting is cleared only once the file has been made.
     private var replacedSettings: [ToolJob.ID: CompressPreset] = [:]
     /// The last change of quality, until an ordinary run begins.
     @Published private(set) var qualityRun: QualityRun?
@@ -1280,11 +1281,12 @@ final class QueueViewModel: ObservableObject {
         replacedSettings[id] ?? overrides[id]?.preset ?? batch ?? activeSettings.preset
     }
 
-    /// The change is over: a file it did not make is back on its own setting, which Start would
-    /// use, so the change is no longer on offer for it.
-    private func endReplacedSettings() {
-        for id in replacedSettings.keys { stoppedRedos[id] = nil }
-        replacedSettings = [:]
+    /// A change still going keeps them all, to clear each as its file is made.
+    private func forgetReplacedSettingsForAnotherQuality() {
+        let kept = replacedSettings.filter { $0.value == preset }
+        guard !isRunning, !isPuttingKeptVersionsBack, kept.count < replacedSettings.count else { return }
+        replacedSettings = kept
+        forgetStopsForAnotherQuality()
     }
 
     private func clearReplacedSetting(_ id: ToolJob.ID, madeAt quality: CompressPreset) {
@@ -1362,8 +1364,6 @@ final class QueueViewModel: ObservableObject {
     func setOverride(_ override: RowOverride?, for id: ToolJob.ID) {
         let collapsed = override.map(collapsingBatchMatches)
         let normalised = (collapsed?.isEmpty ?? true) ? nil : collapsed
-        // A quality chosen now is the file's own again.
-        if override?.preset != overrides[id]?.preset { replacedSettings[id] = nil }
         // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
         let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
         if isWantedAgain { failedChanges[id] = nil }
@@ -1379,14 +1379,13 @@ final class QueueViewModel: ObservableObject {
         // §6.7), so a flip must re-price the row — the sibling of the reservation invalidation
         // above. Only a `rebuildScan` change: a preset change is priced from the same analysis
         // (every preset is predicted in one pass), and re-analysing on one would blank the whole
-        // list back into its "analysing" state on every click.
+        // list back into its "analysing" state on every click. Unlike the reservation, a row that
+        // has already shipped is re-priced too: `prediction` reads these same estimates, and a
+        // stale rebuild-path figure there is an over-promise.
         if rebuildChanged, !isRunning, let job = queue.jobs.first(where: { $0.id == id }) {
-            // A finished row's figures only predict its re-run, so the other path's must not stay,
-            // and new ones are for when they are asked for.
-            if isDone(job) {
-                analyses[id] = CompressEstimator.Analysis(contentType: analyses[id]?.contentType)
-            }
-            if !isDone(job) || isShowingPrices || estimationTasks[id] != nil { scheduleEstimate(for: job) }
+            // A finished row's figures only predict its re-run, so the other path's must not stay.
+            if case .done = job.state { analyses[id] = nil }
+            scheduleEstimate(for: job)
         } else {
             // A finished file's figures wait until they are asked for.
             priceTheChosenQuality(of: queue.jobs.filter { $0.id == id && !isDone($0) })
@@ -1397,11 +1396,7 @@ final class QueueViewModel: ObservableObject {
     /// A stopped or failed redo is no longer wanted once its row is set to another quality.
     private func forgetStopsForAnotherQuality() {
         stoppedRedos = stoppedRedos.filter { effectivePreset(for: $0.key) == $0.value }
-        // A file with its own setting failed on the batch's quality, not on that one.
-        failedChanges = failedChanges.filter {
-            effectivePreset(for: $0.key) == $0.value
-                || overrides[$0.key]?.preset != nil && $0.value == preset
-        }
+        failedChanges = failedChanges.filter { effectivePreset(for: $0.key) == $0.value }
     }
 
     /// Vision's `.fast` recognition covers only the six Latin-script entries of
@@ -2127,7 +2122,6 @@ final class QueueViewModel: ObservableObject {
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames.subtract(planned)
             lockedRun = nil
-            endReplacedSettings()
             runIDs = []
             runQueuedIDs = []
             runWeights = [:]
@@ -2138,6 +2132,7 @@ final class QueueViewModel: ObservableObject {
             runCompleted = []
             isStopping = false
             isRunning = false
+            forgetReplacedSettingsForAnotherQuality()
             resumeEstimates()
             // A row still waiting takes its names afresh under the live settings: a cancelled
             // compress-less rescue gave its `-compressed` name up, and settings moved mid-run
@@ -2194,7 +2189,6 @@ final class QueueViewModel: ObservableObject {
             qualityRun = QualityRun(target: target, files: files, listed: jobs.map(\.id))
         }
         restingRows.remove(id)
-        if overrides[id]?.preset != nil { replacedSettings[id] = target }
         await makeChanges([(id, target)], isQualityChange: true, engine: engine)?.value
     }
 
@@ -2255,7 +2249,7 @@ final class QueueViewModel: ObservableObject {
     private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
         guard !isChangeStopped, !isUpdating() else {
             for (id, target) in changes { stoppedRedos[id] = target }
-            endReplacedSettings()
+            forgetReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }
@@ -2265,7 +2259,7 @@ final class QueueViewModel: ObservableObject {
             return (job, change.target)
         }
         guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
-            endReplacedSettings()
+            forgetReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }
@@ -3514,13 +3508,9 @@ final class QueueViewModel: ObservableObject {
         return chosenAlone.contains(job.id) && analysis.estimates[effectivePreset(for: job.id)] == nil
     }
 
-    /// Whether a view is showing what another quality would make of the finished files.
-    private var isShowingPrices = false
-
     /// Prices the finished files at every quality, where that is not done yet: for a view that
     /// shows what another quality would make of them.
     func priceFinishedRows() {
-        isShowingPrices = true
         guard !isRunning else { return }
         for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
             && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
@@ -3533,7 +3523,6 @@ final class QueueViewModel: ObservableObject {
 
     /// That view has gone. The figures it got are kept, and the rest are owed again.
     func stopPricingFinished() {
-        isShowingPrices = false
         for job in queue.jobs where isDone(job) {
             guard let task = estimationTasks.removeValue(forKey: job.id) else { continue }
             task.cancel()
