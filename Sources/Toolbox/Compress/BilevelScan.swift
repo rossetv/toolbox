@@ -310,9 +310,14 @@ private struct PaleMarks {
             let average = Double(parts.reduce(0) { $0 + $1.sum }) / Double(count)
             level[cell] = average
             if count == samples * samples {
-                let squares = parts.map { pow(Double($0.sum) / Double($0.count) - average, 2) }
+                var squares = 0.0
+                for part in parts {
+                    let quarter: Double = Double(part.sum) / Double(part.count)
+                    squares += pow(quarter - average, 2)
+                }
                 // The average of four quarters varies half as much as one of them.
-                spreads.append((squares.reduce(0, +) / 3).squareRoot() / 2)
+                let variance: Double = squares / 3
+                spreads.append(variance.squareRoot() / 2)
             }
         }
         // Read from the calmest tenth, as a ruled page has lines in most of its cells. The spread of
@@ -411,7 +416,8 @@ private struct PaleMarks {
             if piece.count >= Self.smallestMark { pieces.append(piece) }
         }
         guard pieces.count == 1 else { return none }
-        let isWhite = blank.map { level[$0] }.reduce(0, +) / Double(blank.count) >= Self.white
+        let blankTotal: Double = blank.reduce(0) { $0 + level[$1] }
+        let isWhite = blankTotal / Double(blank.count) >= Self.white
         let isMostOfThePage = pieces[0].count * 2 > level.count && pieces[0].contains(where: isAtPageEdge)
         guard isWhite || isMostOfThePage else { return none }
         for cell in blank { for edge in around(cell) { beyond[edge] = true } }
@@ -426,30 +432,41 @@ private struct PaleMarks {
         ///   - cell: the cell of a line of the band at a place along it.
         func takeOut(_ band: Range<Int>, of lines: Int, along length: Int, across: Int, _ cell: (Int, Int) -> Int) {
             let isFirst = band.lowerBound == 0
-            let outward = isFirst ? Array(band) : band.reversed()
-            let further = (1...Self.reach).map { outward[outward.count - 1] + (isFirst ? $0 : -$0) }
-                .filter { (0..<lines).contains($0) }
+            let outward: [Int] = isFirst ? Array(band) : band.reversed()
+            let sides: [Int] = isFirst ? [0, across] : [across, 0]
+            let innermost: Int = outward[outward.count - 1], inwards: Int = isFirst ? 1 : -1
+            var further: [Int] = []
+            for step in 1...Self.reach {
+                let line: Int = innermost + step * inwards
+                if line >= 0, line < lines { further.append(line) }
+            }
             let limit = max(Self.depth, grainLimit)
             let found = (0..<length).filter { place in
                 let cells = outward.map { cell($0, place) }
                 guard cells.contains(where: { marked[$0] }) else { return false }
                 // As far as the text, whose cells are not whole.
-                let inner = further.map { cell($0, place) }.prefix { clear[$0] == 1 }
-                let paper = (cells + inner).map { level[$0] }.max() ?? 0
+                let inner: [Int] = Array(further.map { cell($0, place) }.prefix { clear[$0] == 1 })
+                let all: [Int] = cells + inner
+                let paper: Double = all.map { level[$0] }.max() ?? 0
                 func halves(_ cells: [Int]) -> [Double] {
-                    cells.flatMap { cell in
-                        (isFirst ? [0, across] : [across, 0]).map {
-                            (quarterLevel[cell * 4 + $0] + quarterLevel[cell * 4 + $0 + 3 - across]) / 2
+                    var halves: [Double] = []
+                    for cell in cells {
+                        for side in sides {
+                            let quarter: Int = cell * 4 + side
+                            let sum: Double = quarterLevel[quarter] + quarterLevel[quarter + 3 - across]
+                            halves.append(sum / 2)
                         }
                     }
+                    return halves
                 }
                 // A line is at most two half cells wide, some four points. More is a bar that someone drew.
                 if halves(cells).filter({ $0 < paper - limit }).count <= 2 { return true }
                 // The edge of a bar is one step, at most split over two half cells.
                 // A last cell cut short by the page can have an empty half, which reads 255.
-                let steps = halves(cells + inner).drop { $0 == 255 }
-                let depth = paper - (steps.first ?? paper)
-                return depth > limit && zip(steps, steps.dropFirst()).allSatisfy { abs($1 - $0) < depth / 3 + grainLimit / 2 }
+                let steps = halves(all).drop { $0 == 255 }
+                let depth: Double = paper - (steps.first ?? paper)
+                let largestStep: Double = depth / 3 + grainLimit / 2
+                return depth > limit && zip(steps, steps.dropFirst()).allSatisfy { abs($1 - $0) < largestStep }
             }
             guard let first = found.first, let last = found.last, first <= 1, last >= length - 2,
                   found.count * 10 >= length * 9 else { return }
@@ -489,7 +506,9 @@ private extension BilevelBitmap {
                         for i in y * bytesPerRow..<(y + 1) * bytesPerRow {
                             let before = i > y * bytesPerRow ? from[i - 1] : 0xFF
                             let after = i + 1 < (y + 1) * bytesPerRow ? from[i + 1] : 0xFF
-                            to[i] = from[i] & (from[i] >> shift | before << rest) & (from[i] << shift | after >> rest)
+                            let right: UInt8 = from[i] >> shift | before << rest
+                            let left: UInt8 = from[i] << shift | after >> rest
+                            to[i] = from[i] & right & left
                         }
                     }
                 }
