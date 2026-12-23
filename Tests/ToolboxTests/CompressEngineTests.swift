@@ -779,6 +779,22 @@ extension CompressEngineTests {
         }
     }
 
+    /// As with the MathML of a formula. Ghostscript drops the whole tag tree: were it kept, its files would
+    /// have to be too.
+    func testAFileOnlyTheTagsHoldDoesNotStopADelivery() async throws {
+        for preset in CompressPreset.allCases {
+            let input = try PageOrderTests.associating(PageOrderTests.tagged)
+            let output = input.deletingLastPathComponent().appendingPathComponent("tagged-out.pdf")
+
+            let outcome = try await makeEngine().compress(input, preset: preset, to: output) { _ in }
+
+            guard case .compressed = outcome.compress else { return XCTFail("got \(outcome)") }
+            let catalog = try XCTUnwrap(PDFDocument(url: output)?.documentRef?.catalog)
+            var tags: CGPDFObjectRef?
+            XCTAssertFalse(CGPDFDictionaryGetObject(catalog, "StructTreeRoot", &tags), "\(preset)")
+        }
+    }
+
     /// As in an electronic invoice, whose one file is listed both ways.
     func testAnAssociatedFileThatIsAlsoListedIsDelivered() async throws {
         let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)", page: "/AF [6 0 R]")

@@ -90,7 +90,7 @@ extension PDFDocument {
     static var largestComparedFile: Int { 200_000_000 }
 
     /// Whether every file attached to `source`, as a whole, as a note on a page or by association with
-    /// any object, is in this document byte for byte. Ghostscript can cut one short, or drop it, and
+    /// any object but a tag, is in this document byte for byte. Ghostscript can cut one short, or drop it, and
     /// still report success.
     ///
     /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
@@ -149,7 +149,8 @@ extension PDFDocument {
         return listed + associated.filter { seen.insert($0).inserted }
     }
 
-    /// Those associated with any object: the catalogue, a page, an image, a tag and so on.
+    /// Those associated with any object: the catalogue, a page, an image and so on. Not with a tag, as
+    /// compressing drops the tags as a whole, and reading those of a long document takes much memory.
     private var associatedSpecifications: [CGPDFDictionaryRef] {
         guard let catalog = documentRef?.catalog else { return [] }
         var specifications: [CGPDFDictionaryRef] = []
@@ -159,6 +160,8 @@ extension PDFDocument {
         var seenArrays: Set<CGPDFArrayRef> = []
         var dictionaries = [catalog]
         var arrays: [CGPDFArrayRef] = []
+        var tags: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(catalog, "StructTreeRoot", &tags), let tags { seenDictionaries.insert(tags) }
 
         func add(_ value: CGPDFObjectRef) {
             switch CGPDFObjectGetType(value) {
@@ -181,6 +184,8 @@ extension PDFDocument {
         }
         while true {
             if let dictionary = dictionaries.popLast() {
+                // A bookmark or a link can lead to a tag past the root.
+                if let tags, Self.isTag(dictionary, under: tags) { continue }
                 CGPDFDictionaryApplyBlock(dictionary, { key, value, _ -> Bool in
                     // The second is for a stretch of a page's content.
                     if strcmp(key, "AF") == 0 || strcmp(key, "MCAF") == 0 {
@@ -198,6 +203,18 @@ extension PDFDocument {
                 return specifications
             }
         }
+    }
+
+    /// Whether `dictionary` is a tag: its parents, one after another, end at `root`.
+    private static func isTag(_ dictionary: CGPDFDictionaryRef, under root: CGPDFDictionaryRef) -> Bool {
+        var node = dictionary
+        for _ in 0..<1000 {   // damaged ones may be their own parents
+            var parent: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(node, "P", &parent), let parent else { return false }
+            if parent == root { return true }
+            node = parent
+        }
+        return false
     }
 
     /// The file specifications `dictionary` has under `key`: one, or a list.

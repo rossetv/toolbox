@@ -85,7 +85,8 @@ and drives the batch UI.
 - **What the document says about itself is carried over** (`SourceDetails`): both
   composers write its language and listed viewer preferences (among other details), and
   `SourceDetails.postScript` puts those two back into gs output. The attached-file check
-  (`PageOrder.swift`) counts the catalogue's `/AF` files, not a page's own `/AF`.
+  (`PageOrder.swift`) also compares files associated (`/AF`) with the catalogue, a page, an
+  image or any other object, but not those only a tag holds: gs drops the whole tag tree.
 - **A scan's OCR text layer survives the Rung-2 rebuild** (`BilevelPDFComposer.Page.text`
   + `CompressEngine.extractTextLayer`): before binarising, `bilevelCompress` extracts each
   page's line runs (`PDFSelection.selectionsByLine`), normalises them to the composed

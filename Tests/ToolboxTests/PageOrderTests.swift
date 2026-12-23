@@ -11,11 +11,13 @@ import XCTest
 
 /// The files attached to a document through the `/AF` of its catalogue or of another object.
 final class PageOrderTests: XCTestCase {
+    static let tagged = "/StructTreeRoot 13 0 R /MarkInfo << /Marked true >>"
     static let listed = "/Names << /EmbeddedFiles << /Names [(a.txt) 6 0 R] >> >>"
 
     /// One page with an image, larger than it needs to be. Object 6 is a file specification that holds
     /// "kept", 8 another one of the same file, and 9 one that holds no file. Objects 11 and 12 hold
-    /// themselves, and 12 associates the file.
+    /// themselves, and 12 associates the file. Object 13 is a tag tree, 14 a tag in it that associates the
+    /// file.
     static func associating(_ catalog: String = "", page: String = "", image: String = "",
                             content: String = "") throws -> URL {
         try Fixtures.rawPDF([
@@ -33,6 +35,9 @@ final class PageOrderTests: XCTestCase {
                 + "/ColorSpace /DeviceGray /BitsPerComponent 8 \(image)"),
             Fixtures.rawObject(11, "[11 0 R 12 0 R 99 0 R null]"),
             Fixtures.rawObject(12, "<< /Self 12 0 R /Up 11 0 R /AF [6 0 R] >>"),
+            Fixtures.rawObject(13, "<< /Type /StructTreeRoot /K 15 0 R >>"),
+            Fixtures.rawObject(14, "<< /S /Formula /P 15 0 R /AF [6 0 R] >>"),
+            Fixtures.rawObject(15, "<< /S /Document /P 13 0 R /K [14 0 R] >>"),
         ], root: 1, name: "associated-\(UUID().uuidString).pdf")
     }
 
@@ -67,7 +72,7 @@ final class PageOrderTests: XCTestCase {
             ("image", try Self.associating(image: "/AF [6 0 R]")),
             ("content stream", try Self.associating(content: "/AF [6 0 R]")),
             ("note", try Self.associating(page: "/Annots [<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /AF [6 0 R] >>]")),
-            ("tag", try Self.associating("/StructTreeRoot << /K [<< /S /Formula /AF [6 0 R] >>] >>")),
+            ("page of a tagged document", try Self.associating(Self.tagged, page: "/AF [6 0 R]")),
             ("marked content", try Self.associating(page: "/Group << /Properties << /M << /MCAF [6 0 R] >> >> >>")),
             ("behind objects that hold themselves", try Self.associating(page: "/PieceInfo 11 0 R")),
         ]
@@ -76,6 +81,20 @@ final class PageOrderTests: XCTestCase {
             XCTAssertFalse(none.keepsAttachedFiles(of: source), name)
             XCTAssertTrue(listed.keepsAttachedFiles(of: source), name)
             XCTAssertTrue(source.keepsAttachedFiles(of: source), name)
+        }
+    }
+
+    /// Compressing drops the tags as a whole, and a file only they hold is a part of them.
+    func testAFileOnlyTheTagsHoldIsNotAskedFor() throws {
+        let none = try XCTUnwrap(PDFDocument(url: Self.associating()))
+        let ways: [(name: String, source: URL)] = [
+            ("tag tree", try Self.associating(Self.tagged)),
+            ("bookmark of a tag", try Self.associating("\(Self.tagged) /Outlines << /First << /Title (a) /SE 14 0 R >> >>")),
+            ("link to a tag", try Self.associating(Self.tagged, page: "/Annots [<< /Type /Annot /Subtype /Link "
+                + "/Rect [0 0 9 9] /P 3 0 R /A << /S /GoTo /D [3 0 R /Fit] /SD [14 0 R /Fit] >> >>]")),
+        ]
+        for (name, url) in ways {
+            XCTAssertTrue(none.keepsAttachedFiles(of: try XCTUnwrap(PDFDocument(url: url))), name)
         }
     }
 
