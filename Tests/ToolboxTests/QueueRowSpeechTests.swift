@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -49,6 +50,11 @@ final class QueueRowSpeechTests: XCTestCase {
         XCTAssertTrue(speech.value.contains("didn’t open this file"), speech.value)
         speech.actions.first?.run()
         XCTAssertTrue(entered)
+    }
+
+    func testARowWaitingForItsPasswordIsNotSaidToNeedAttention() {
+        XCTAssertEqual(speech(.locked(link: action("Skip"))).value, "Waiting for a password")
+        XCTAssertEqual(speech(.locked(link: action("Skip"))).actions.map(\.title), ["Open", "Skip"])
     }
 
     func testPressingAFinishedRowOpensItsResult() {
@@ -112,6 +118,24 @@ final class QueueRowSpeechTests: XCTestCase {
 
         XCTAssertEqual(asking.value, "4 megabytes, 1 megabyte after, Needs a choice")
         XCTAssertEqual(asking.actions.map(\.title), ["Compare…"])
+    }
+
+    /// A row with nothing to press is no button, and must still say its state.
+    func testARowWithNothingToOpenStillHasItsValueInTheTree() async throws {
+        ViewProbe.listen(true)
+        let window = offScreenWindow(QueueRow(
+            name: "Lease.pdf", meta: "Needs a password to open",
+            speech: RowSpeech(value: "Waiting for a password")) { EmptyView() })
+        defer { ViewProbe.close(window) }
+        window.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let row = ViewProbe.elements(window).first {
+            ViewProbe.text($0, "accessibilityLabel") == "Lease.pdf, Needs a password to open"
+        }
+
+        XCTAssertEqual(row.map { ViewProbe.text($0, "accessibilityValue") }, "Waiting for a password",
+                       ViewProbe.dump(window))
     }
 
     func testSkippedRowNoLongerNeedsAttention() {

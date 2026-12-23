@@ -56,7 +56,8 @@ struct QueueHeaderView: View {
             .clipped()
             .onChange(of: state) { old, new in
                 guard Self.announces(from: old, to: new) else { return }
-                AccessibilityNotification.Announcement(Self.spoken(model.settled)).post()
+                AccessibilityNotification.Announcement(
+                    Self.spoken(model.settled, waitingScans: model.waitingScans.count)).post()
             }
     }
 
@@ -200,14 +201,18 @@ struct QueueHeaderView: View {
 
     @ViewBuilder
     private func links(_ list: SettledList) -> some View {
-        if list.offersAdd { LinkButton(title: "+ Add", action: onAdd) }
+        if list.offersAdd {
+            LinkButton(title: "+ Add", action: onAdd).accessibilityLabel("Add files")
+        }
         if model.canClearList { LinkButton(title: "Clear", action: onClear) }
         ellipsisMenu
     }
 
-    /// The headline, detail line and where the files are, as one thing to hear.
-    static func spoken(_ list: SettledList) -> String {
-        spoken(([list.headline] + list.details.map(\.text) + [list.place])
+    /// The headline, detail line, where the files are and any scans to be asked about, as one
+    /// thing to hear.
+    static func spoken(_ list: SettledList, waitingScans: Int = 0) -> String {
+        let question = waitingScans > 0 ? CompareSides.bannerTitle(waitingScans) : ""
+        return spoken(([list.headline] + list.details.map(\.text) + [list.place, question])
             .filter { !$0.isEmpty }.joined(separator: ". "))
     }
 
@@ -234,15 +239,19 @@ struct QueueHeaderView: View {
     @ViewBuilder
     private var saveDestinationMenu: some View {
         let folderName = model.outputFolder?.lastPathComponent
-        let destinationLabel = folderName ?? "Saving beside the originals"
+        // Cut in the string: a menu's label ignores a width limit and truncation mode.
+        let shown = folderName.map { Self.shortFolderName($0) }
+        // VoiceOver reads the words as shown, so a cut name is given in full beside them.
+        let spoken = shown == folderName ? "Save destination" : "Save destination, \(folderName ?? "")"
         Menu {
             Button("Beside the originals") { model.outputFolder = nil }
             Button("Choose folder…", action: onChooseFolder)
         } label: {
             HStack(spacing: 6) {
+                // A menu button takes its description from its picture and its title from the words.
                 Image(systemName: "arrow.down.doc").font(.system(size: 11))
-                // Cut in the string: a menu's label ignores a width limit and truncation mode.
-                Text(folderName.map { Self.shortFolderName($0) } ?? destinationLabel).themeFont(.body13)
+                    .accessibilityLabel(spoken)
+                Text(shown ?? "Saving beside the originals").themeFont(.body13)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
             // Handoff: `transition:color .15s`, hovering `text3` → `text2`.
@@ -252,7 +261,6 @@ struct QueueHeaderView: View {
         .fixedSize()
         .continuousHover($isHoveringDestination)
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringDestination)
-        .accessibilityLabel("Save destination, \(destinationLabel)")
         .accessibilityHint("Opens a menu to change where files are saved")
         .help(model.outputFolder?.path ?? "")
     }

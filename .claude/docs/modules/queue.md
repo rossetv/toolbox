@@ -29,6 +29,7 @@ own engine-facing surface of `QueueViewModel`; this doc owns the queue-wide mech
 | `Sources/Toolbox/Queue/QueueHeaderView.swift` | Top strip in every non-empty state — title, verb chips, save-destination row, working progress bar, finished/problems headlines, and the `⋯` menu |
 | `Sources/Toolbox/Queue/QueueRowsView.swift` | The scrollable list: one row shape (`QueueRow`) whose trailing content and copy are composed per row; `QueueByteFormat` is the byte formatting the header/rows/footer share |
 | `Sources/Toolbox/Queue/QueueFooterView.swift` | Bottom bar in every non-empty state — estimate + Start, saved-so-far + Cancel, save location + Show in Finder/Change quality/Add More |
+| `Sources/Toolbox/Queue/QueueViewModel.swift` (facts the rows draw) | `notPDFNotice` (clears after `noticeDuration`; drawn by `noticeLine(_:)`; calls to `add` within `additionGap` count as one), `notPDFRejections` (bumps each time the line is said), `isWaitingForPassword(_:)` (also a row a run left locked), `offersAnotherFolder(for:)`, `tryAgain(_:savingIn:)` (retries every file the same folder refused) and `pickFolder` (the panel; tests replace it) |
 | `Sources/Toolbox/Queue/EmptyStateView.swift` | First-run/idle screen: Choose Files…, the "nothing leaves this Mac" reassurance, and the two most recent batches |
 | `Sources/Toolbox/Queue/DragOverlayView.swift` | The full-bleed drag-over overlay, drawn atop whatever screen is underneath |
 | `Sources/Toolbox/Queue/RowInspection.swift` | `RowOverride` (sparse per-row settings) + `RowInspection` (what add-time inspection learned: page count, text layer, `RowProblem`) |
@@ -125,7 +126,7 @@ own engine-facing surface of `QueueViewModel`; this doc owns the queue-wide mech
   `AboutView` already draw their own dim + card, so a system sheet wrapped that in a second
   window-shaped container. `.disabled(activeSheet != nil)` +
   `.accessibilityHidden(activeSheet != nil)` on the screen underneath restore the modality a system
-  sheet gave for free (a focusable `QueueRow` answers Return by opening the file underneath the
+  sheet gave for free; `RootView` does the same to the update banner from `AppMenu.sheetOpen` (a focusable `QueueRow` answers Return by opening the file underneath the
   dim), and `escapeToDismiss` (see [DesignSystem](design-system.md)) restores Escape. Every drop
   entry point (`QueueDropDelegate.validateDrop`/`dropEntered`/`dropUpdated`/`performDrop`) now reads
   a live `sheetPresented` closure, not just `performDrop`: `QueueView.shouldAcceptDrop(modalWindowPresented:sheetPresented:)`

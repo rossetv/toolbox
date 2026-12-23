@@ -16,23 +16,28 @@ enum RowProblem: Equatable {
     case missing
     /// The file could not be opened as a PDF.
     case unreadable
+    /// The file is there and Toolbox isn't allowed to read it.
+    case notAllowed
     /// Ghostscript or output validation failed on a readable file — the compress-specific failure
     /// the OCR rescue is built on (spec §6.5): the row is degraded, never "failed".
     case compressFailed
+    /// The same, because compressing ran out of time.
+    case compressTimedOut
 
     /// The Problems screen's copy for this condition (spec §7/§6.6) — the one table both add-time
     /// inspection (`RowInspection.metaLine`) and the run-time second net (`QueueRowsView
     /// .describeFailed`) read, so a file caught locked/missing/unreadable at either moment reads
-    /// identically. `compressFailed` has no row copy here: it is a RUN outcome (the OCR rescue),
-    /// never a problem row.
-    /// `nil` for `.compressFailed`: it is a run outcome, never an add-time problem row, so it has
+    /// identically.
+    /// `nil` for `.compressFailed` and `.compressTimedOut`: they are run outcomes (the OCR rescue),
+    /// never add-time problem rows, so they have
     /// no copy here at all — never an empty-string stand-in a future caller could render blank.
     var problemCopy: String? {
         switch self {
         case .locked: return "Needs a password to open"
         case .missing: return "Moved or renamed since you added it"
         case .unreadable: return "This file can't be read as a PDF"
-        case .compressFailed: return nil
+        case .notAllowed: return OpenGuardError.notAllowed.errorDescription
+        case .compressFailed, .compressTimedOut: return nil
         }
     }
 
@@ -55,6 +60,7 @@ enum RowProblem: Equatable {
         case lockedMessage: return .locked
         case missingMessage: return .missing
         case unreadableMessage: return .unreadable
+        case OpenGuardError.notAllowed.errorDescription ?? "": return .notAllowed
         default: return nil
         }
     }

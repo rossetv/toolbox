@@ -25,13 +25,12 @@ import SwiftUI
 ///
 /// **Colors**: `bg`→`background`, `surface`→`surface`, `text`→`text`, `text2`→`textSecondary`,
 /// `text3`→`textTertiary`, `accent`→`accent` (gains a dark variant), `link`→`link`,
-/// `success`→`success` (gains a dark variant); no incumbent, so NEW: `warn`, `danger`,
-/// `stroke`, `sep`, `hairline`, `fill`, `track`. `documentBadge` is not a handoff token (PDF
+/// `success`→`success` (gains a dark variant); no incumbent, so NEW: `accentFill`, `warn`,
+/// `danger`, `stroke`, `sep`, `hairline`, `fill`, `track`. `documentBadge` is not a handoff token (PDF
 /// file-type iconography) and is untouched.
 ///
 /// **Radius**: `capsule`(980)→`pill`, `popover`(12)→`card`; no incumbent, so NEW: `row`(10),
-/// `sheet`(14). `input`(11) and `control`(8, already the handoff's `control` value) are
-/// untouched — neither has a handoff counterpart.
+/// `sheet`(14). `control`(8, already the handoff's `control` value) is untouched.
 ///
 /// **Typography**: the incumbent `caption` case is RE-VALUED to the handoff's small-caption
 /// size (11.5 — distinct from the new `meta` case's 12, so the two don't collide); every
@@ -55,17 +54,11 @@ enum Theme {
 
         /// Secondary text — captions, metadata (handoff `text2`: black 80% light / white 80%
         /// dark).
-        static let textSecondary = Color(
-            light: NSColor(hex: 0x000000, alpha: 0.8),
-            dark: NSColor(hex: 0xFFFFFF, alpha: 0.8)
-        )
+        static let textSecondary = ink(0.8, increasedContrast: 0.9)
 
-        /// Tertiary text — disabled states, fine print (handoff `text3`: black 48% light /
-        /// white 48% dark).
-        static let textTertiary = Color(
-            light: NSColor(hex: 0x000000, alpha: 0.48),
-            dark: NSColor(hex: 0xFFFFFF, alpha: 0.48)
-        )
+        /// Tertiary text — disabled states, fine print. Stronger than the handoff's 48%, which
+        /// is too faint to read as small text.
+        static let textTertiary = ink(0.56, increasedContrast: 0.72)
 
         /// Apple Blue — the single chromatic accent. Reserved for interactive elements only
         /// (DESIGN.md §7 Do/Don't). Handoff `accent`: `#0071e3` light / `#0a84ff` dark
@@ -73,42 +66,39 @@ enum Theme {
         /// earlier stub didn't have.
         static let accent = Color(light: NSColor(hex: 0x0071E3), dark: NSColor(hex: 0x0A84FF))
 
-        /// Inline text links (handoff `link`: `#0066cc` light / `#2997ff` dark) — distinct from
-        /// `accent`, used for "+ Add", "Clear", "Change…" style affordances.
-        static let link = Color(light: NSColor(hex: 0x0066CC), dark: NSColor(hex: 0x2997FF))
+        /// The fill under white words. The same in both appearances: white on the dark `accent`
+        /// is too faint to read. `accent` stays for rings and glyphs.
+        static let accentFill = Color(hex: 0x0071E3)
+
+        /// Inline text links and accent-coloured words — distinct from `accent`, used for
+        /// "+ Add", "Clear", "Change…" style affordances. Deeper in light and paler in dark than
+        /// the handoff's `link`, to stay readable on tinted rows.
+        static let link = Color(light: NSColor(hex: 0x0061C2), dark: NSColor(hex: 0x4BA8FF))
 
         /// Semantic success/complete state — a status colour, not the interactive accent; used
-        /// for saved badges and completion ticks. Handoff `success`: `#34c759` light /
-        /// `#32d74b` dark (system green) — gains a dark variant the earlier stub didn't have.
-        static let success = Color(light: NSColor(hex: 0x34C759), dark: NSColor(hex: 0x32D74B))
+        /// for saved badges and completion ticks. The light value is darker than system green so
+        /// it can be read as text on every row tint.
+        static let success = Color(light: NSColor(hex: 0x207836), dark: NSColor(hex: 0x32D74B))
 
         /// Partial-result / needs-attention tint (handoff `warn`, system orange). Identical in
         /// both appearances per the handoff's own token table — a single constant, not a
         /// `light:dark:` pair, is the correct reproduction; don't "helpfully" split it.
         static let warn = Color(hex: 0xFF9F0A)
 
-        /// Password/error row tint (handoff `danger`: `#d70015` light / `#ff453a` dark, system
-        /// red).
-        static let danger = Color(light: NSColor(hex: 0xD70015), dark: NSColor(hex: 0xFF453A))
+        /// Password/error row tint and words (handoff `danger`, system red; moved just far
+        /// enough to be read on every row tint). In dark, words in it do not belong on `fill`:
+        /// passing there would take a salmon pink.
+        static let danger = Color(light: NSColor(hex: 0xD40015), dark: NSColor(hex: 0xFF584E))
 
         /// Control border / inset ring (handoff `stroke`: black 16.8% light / white 16.8% dark).
-        static let stroke = Color(
-            light: NSColor(hex: 0x000000, alpha: 0.168),
-            dark: NSColor(hex: 0xFFFFFF, alpha: 0.168)
-        )
+        static let stroke = ink(0.168, increasedContrast: 0.45)
 
         /// 1px section separator (handoff `sep`: black 12% light / white 12% dark).
-        static let sep = Color(
-            light: NSColor(hex: 0x000000, alpha: 0.12),
-            dark: NSColor(hex: 0xFFFFFF, alpha: 0.12)
-        )
+        static let sep = ink(0.12, increasedContrast: 0.45)
 
         /// Inset hairline, fainter than `sep` (handoff `hairline`: black 9.6% light / white
         /// 9.6% dark).
-        static let hairline = Color(
-            light: NSColor(hex: 0x000000, alpha: 0.096),
-            dark: NSColor(hex: 0xFFFFFF, alpha: 0.096)
-        )
+        static let hairline = ink(0.096, increasedContrast: 0.45)
 
         /// Quiet control fill — hover backgrounds, capsule chips at rest (handoff `fill`: an
         /// off-black tint at 6% light, plain white at 10% dark — deliberately asymmetric, not a
@@ -129,6 +119,14 @@ enum Theme {
         /// single-accent rule and outside the handoff's token table; used only for the file-type
         /// badge in `PDFThumbnail` and the drag overlay.
         static let documentBadge = Color(hex: 0xFF3B30)
+
+        /// Black on light, white on dark, at a stronger alpha under Increase Contrast.
+        private static func ink(_ alpha: CGFloat, increasedContrast: CGFloat) -> Color {
+            Color(light: NSColor(hex: 0x000000, alpha: alpha),
+                  dark: NSColor(hex: 0xFFFFFF, alpha: alpha),
+                  highContrastLight: NSColor(hex: 0x000000, alpha: increasedContrast),
+                  highContrastDark: NSColor(hex: 0xFFFFFF, alpha: increasedContrast))
+        }
     }
 
     enum Radius {
@@ -137,9 +135,6 @@ enum Theme {
         static let pill: CGFloat = 980
         /// Standard card/popover corner (handoff `popover`, 12px).
         static let card: CGFloat = 12
-        /// Comfortable corner for controls (DESIGN.md "Comfortable") — preset cards, the
-        /// save-to row, search/filter-style inputs. No handoff counterpart; unchanged.
-        static let input: CGFloat = 11
         /// Control/chip corner (handoff `control`, 8px) — buttons, verb chips.
         static let control: CGFloat = 8
         /// Row and option-card corner (handoff, 10px) — `QueueRow`.
@@ -152,18 +147,6 @@ enum Theme {
         static let small: CGFloat = 8
         static let medium: CGFloat = 16
         static let large: CGFloat = 24
-    }
-
-    /// Generic elevation shadow retained from before the redesign. DESIGN.md §11 flags this
-    /// token as having no per-context counterpart in the handoff — every context §6 actually
-    /// names (popover/sheet/secondary-button/`PDFThumbnail`) sizes its own inline shadow — and
-    /// with `Card` deleted this has no current consumer; kept as-is pending that
-    /// follow-up. Never stack multiple shadows if it is ever revived.
-    enum Shadow {
-        static let color = Color.black.opacity(0.22)
-        static let radius: CGFloat = 15
-        static let x: CGFloat = 3
-        static let y: CGFloat = 5
     }
 
     /// DESIGN.md §3's type hierarchy. SwiftUI's system font already performs San Francisco's
@@ -368,9 +351,18 @@ extension Color {
     /// resolves lazily at draw time against the current effective appearance — so a single
     /// `static let` built once stays correct across live appearance switches (System Settings →
     /// Appearance, or per-window overrides) with no extra plumbing on the call site.
-    init(light: NSColor, dark: NSColor) {
+    ///
+    /// The high-contrast pair serves Increase Contrast; without one the ordinary colour stays.
+    init(light: NSColor, dark: NSColor,
+         highContrastLight: NSColor? = nil, highContrastDark: NSColor? = nil) {
         self.init(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            switch appearance.bestMatch(from: [.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                                               .accessibilityHighContrastDarkAqua]) {
+            case .darkAqua: return dark
+            case .accessibilityHighContrastAqua: return highContrastLight ?? light
+            case .accessibilityHighContrastDarkAqua: return highContrastDark ?? dark
+            default: return light
+            }
         })
     }
 }

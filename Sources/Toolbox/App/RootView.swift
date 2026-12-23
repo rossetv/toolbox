@@ -24,6 +24,7 @@ struct RootView: View {
     @AppStorage(UpdateBannerView.dismissKey) private var dismissedVersion = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var wiring: Set<AnyCancellable> = []
+    @State private var sheetOpen = false
 
     /// Weak boxes carry the forward reference without a strong retain cycle: `model`'s
     /// `isUpdating` closure reads `updaterBox.value` and `updater`'s `isBusy` closure reads
@@ -109,6 +110,15 @@ struct RootView: View {
                     UpdateBannerView(release: release, isBusy: model.isBusyForUpdate,
                                      hasList: !model.jobs.isEmpty, updater: updater,
                                      onClose: { close(release, $0) })
+                        // A sheet covers only the queue below, so the banner is put out of
+                        // reach here.
+                        .disabled(sheetOpen)
+                        .accessibilityHidden(sheetOpen)
+                        .overlay {
+                            Color.black.opacity(sheetOpen ? QueueView.sheetDim : 0)
+                                .allowsHitTesting(sheetOpen)
+                        }
+                        .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: sheetOpen)
                         .transition(reduceMotion ? .opacity : .move(edge: .top))
                 }
             }
@@ -133,6 +143,7 @@ struct RootView: View {
             wiring = AppWiring.connect(model: model, updater: updater, updateChecker: updateChecker)
         }
         .task { await updateChecker.check() }
+        .onReceive(AppMenu.shared.$sheetOpen) { sheetOpen = $0 }
     }
 }
 

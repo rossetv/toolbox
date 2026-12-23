@@ -5,6 +5,7 @@
 // This file is part of Toolbox, released under the GNU Affero General
 // Public License v3.0 or later. See the LICENSE file in the project root.
 
+import SwiftUI
 import XCTest
 @testable import Toolbox
 
@@ -221,6 +222,61 @@ final class CompareSidesTests: XCTestCase {
         let sides = try sides(situation)
         XCTAssertTrue(sides.left.detail.hasSuffix("You can search its text."))
         XCTAssertTrue(sides.right.detail.hasSuffix("You can’t search its text."))
+    }
+
+    // MARK: the screen
+
+    func testTheLineIsASliderThatSaysWhereItIs() async throws {
+        final class Held { var geometry = CompareGeometry() }
+        let held = Held()
+        let gone = CompareViewer.Source(url: URL(fileURLWithPath: "/nowhere.pdf"), stamp: nil,
+                                        problem: "Gone.", tag: "A")
+        ViewProbe.listen(true)
+        let window = offScreenWindow(CompareViewer(
+            left: gone, right: gone, page: 0, lineLabel: "Line between A and B",
+            geometry: Binding(get: { held.geometry }, set: { held.geometry = $0 }),
+            pageCount: .constant(1), stage: .constant(CompareViewer.Stage())))
+        defer { ViewProbe.close(window) }
+        window.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let tree = ViewProbe.dump(window)
+        let line = try XCTUnwrap(ViewProbe.elements(window).first {
+            ViewProbe.text($0, "accessibilityRole") == "AXSlider"
+        }, tree)
+        XCTAssertTrue(tree.contains("Line between A and B"), tree)
+        XCTAssertTrue(tree.contains("50 per cent"), tree)
+        _ = line.perform(NSSelectorFromString("accessibilityPerformIncrement"))
+        try await waitUntil(timeout: 2) { held.geometry.line > 50 }
+    }
+
+    func testTheNextScansNameIsNotCutOffByTheMoveOfFocus() {
+        let words = CompareView.nextScanAnnouncement("Lease.pdf")
+
+        XCTAssertEqual(String(words.characters), "Next scan: Lease.pdf")
+        XCTAssertEqual(words.accessibilitySpeechAnnouncementPriority, .high)
+    }
+
+    func testReturnIsDoneWhenChangingAVersionAndAnswersNoQuestion() async throws {
+        let env = try HeavyEnv()
+        let job = try await env.runToDone()
+        var closed = 0
+        func pressReturn() async throws -> Bool {
+            let window = offScreenWindow(CompareView(model: env.model, jobID: job.id, onClose: { closed += 1 }))
+            defer { ViewProbe.close(window) }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return try ViewProbe.pressReturn(in: window)
+        }
+
+        let tookItWhileAsking = try await pressReturn()
+        XCTAssertFalse(tookItWhileAsking)
+        XCTAssertTrue(env.model.isScanUnanswered(job.id))
+
+        await env.model.resolveConsent(job.id, keeping: .mrc)
+        let tookItAfter = try await pressReturn()
+
+        XCTAssertTrue(tookItAfter)
+        try await waitUntil(timeout: 2) { closed == 1 }
     }
 
     func testTheWordsAroundThePageCountWhatIsLeft() {

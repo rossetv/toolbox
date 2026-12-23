@@ -227,6 +227,24 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(list.nextStep, .addFiles)
     }
 
+    func testSkippedFilesAreNotSaidToHaveFailed() {
+        XCTAssertEqual(SettledList(files: [row("a", .skipped), row("b", .skipped)]).headline,
+                       "2 files skipped")
+        XCTAssertEqual(SettledList(files: [row("a", .skipped)]).headline, "1 file skipped")
+    }
+
+    func testAFileStillWaitingForItsPasswordIsNotSaidToHaveFailed() {
+        let list = SettledList(files: [waiting("a"), blocked("b", .unreadable)])
+
+        XCTAssertEqual(list.headline, "2 files need a look")
+    }
+
+    func testAFileThatMayNotBeReadIsCountedAmongTheReasons() {
+        let list = SettledList(files: [blocked("a", .notAllowed), blocked("b", .unreadable)])
+
+        XCTAssertEqual(texts(list), ["1 isn't a readable PDF", "1 can't be opened"])
+    }
+
     func testTheOnlyFileLeavesTheNextStepToItsRowWhenTheRowHasOne() {
         let moved = SettledList(files: [blocked("old", .missing)])
 
@@ -237,6 +255,13 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(SettledList(files: [blocked("a", nil)]).nextStep, .rowHasIt, "Try Again")
         XCTAssertEqual(SettledList(files: [blocked("a", .locked)]).nextStep, .addFiles)
         XCTAssertEqual(SettledList(files: [blocked("a", .unreadable)]).nextStep, .addFiles)
+    }
+
+    func testASkippedFileIsNotCountedAsOneThatCouldNotBeDone() {
+        let list = SettledList(files: [row("a", .skipped), blocked("b", .missing)])
+
+        XCTAssertEqual(list.headline, "1 file needs a look")
+        XCTAssertEqual(texts(list), ["1 moved or renamed", "1 skipped"])
     }
 
     private func waiting(_ name: String) -> SettledList.File {
@@ -274,7 +299,8 @@ final class SettledListTests: XCTestCase {
 
     func testOnlyAFileThatCouldNotBeDoneGetsTheRedMark() {
         XCTAssertEqual(SettledList(files: [row("a", .same), row("b", .skipped)]).mark, .note)
-        XCTAssertEqual(SettledList(files: [row("a", .same), blocked("b", .locked)]).mark, .blocked)
+        XCTAssertEqual(SettledList(files: [row("a", .same), blocked("b", .missing)]).mark, .blocked)
+        XCTAssertEqual(SettledList(files: [row("a", .same), waiting("b")]).mark, .note)
     }
 
     func testAFileThatGotNoNewFileAndANoteIsNotCalledNothingToDo() {
@@ -396,6 +422,9 @@ final class SettledListTests: XCTestCase {
 
         XCTAssertEqual(one.placeDetail, "Text will also be added to the file you already did.")
         XCTAssertEqual(two.placeDetail, "Text will also be added to 1 of the 2 files you already did.")
+
+        let all = SettledList(files: [unread, done("b", 3_000, 1_000, .notRead), ready("c", 3_200, guess: 1_400)])
+        XCTAssertEqual(all.placeDetail, "Text will also be added to the 2 files you already did.")
     }
 
     func testAddedFilesWaitAboveTheFinishedOnes() {

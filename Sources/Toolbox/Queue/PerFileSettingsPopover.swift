@@ -46,7 +46,9 @@ struct PerFileSettingsPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 if compresses { rebuildToggle(for: job) }
+                // With Compress off, reading the text is all there is to do, so it stays on.
                 ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
+                    .disabled(!compresses)
             }
             // With nothing to estimate, the way to drop the row's own settings stays.
             if compresses || hasOverride { footer(for: job, showsEstimate: compresses) }
@@ -142,16 +144,17 @@ struct PerFileSettingsPopover: View {
     // MARK: OCR toggle
 
     private var ocrStateLine: String {
-        guard model.effectiveVerbs(for: jobID).ocr else { return "Off" }
-        let code = model.ocrOptions.languages.first
-        let language = OCROptions.curatedLanguages.first { $0.code == code }?.display ?? "Automatic"
+        let verbs = model.effectiveVerbs(for: jobID)
+        guard verbs.ocr else { return "Off" }
+        guard verbs.compress else { return "Stays on while Compress is off" }
+        let language = OCRPopover.languageName(for: model.ocrOptions.languages)
         return "\(language) · \(model.ocrOptions.accuracy.title)"
     }
 
     /// Reads the row's EFFECTIVE verb, not its stored override: the verb floor
     /// (`QueueViewModel.effectiveVerbs`) refuses an OCR-off that would leave the row with nothing
     /// to do, and a switch sitting off while OCR runs anyway is the control lying about what it
-    /// did. Off-then-on under the floor therefore reads as "it snapped back", which is the truth.
+    /// did.
     private var ocrBinding: Binding<Bool> {
         Binding(
             get: { model.effectiveVerbs(for: jobID).ocr },

@@ -36,6 +36,9 @@ struct CompareView: View {
         var preference: ScanPreference?
     }
 
+    /// What one press of Up or Down moves a zoomed page by, in points.
+    private static let panStep: CGFloat = 80
+
     @AccessibilityFocusState private var isTitleFocused: Bool
     @State private var jobID: ToolJob.ID
     @State private var isAsking = false
@@ -104,7 +107,7 @@ struct CompareView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Colors.surface)
-        .background(arrowKeys)
+        .background(pageKeys)
         .allowsHitTesting(!isLeaving)
         .onAppear { show(jobID, isFirst: true) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -153,6 +156,8 @@ struct CompareView: View {
             SecondaryButton(title: isAsking ? "Decide later" : "Done") {
                 isAsking ? decideLater() : advance()
             }
+            // Return must not answer a question.
+            .keyboardShortcut(isAsking ? nil : .defaultAction)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
@@ -345,13 +350,30 @@ struct CompareView: View {
         .frame(minHeight: 42)
     }
 
-    /// The arrows move the line wherever the focus is, on buttons nobody sees.
-    private var arrowKeys: some View {
+    /// The keys that work wherever the focus is, on buttons nobody sees.
+    private var pageKeys: some View {
         Group {
             Button("Move the line left") { geometry.moveLine(to: geometry.line - CompareGeometry.lineStep) }
                 .keyboardShortcut(.leftArrow, modifiers: [])
             Button("Move the line right") { geometry.moveLine(to: geometry.line + CompareGeometry.lineStep) }
                 .keyboardShortcut(.rightArrow, modifiers: [])
+            Button("Move up the page") { pan(by: Self.panStep) }
+                .keyboardShortcut(.upArrow, modifiers: [])
+            Button("Move down the page") { pan(by: -Self.panStep) }
+                .keyboardShortcut(.downArrow, modifiers: [])
+            Button("Previous page") { turn(to: page - 1) }
+                .keyboardShortcut(.pageUp, modifiers: [])
+                .disabled(page == 0)
+            Button("Next page") { turn(to: page + 1) }
+                .keyboardShortcut(.pageDown, modifiers: [])
+                .disabled(page >= pageCount - 1)
+            Button("Zoom in") { zoom(by: CompareGeometry.zoomStep) }
+                .keyboardShortcut("+")
+            // The same key without Shift.
+            Button("Zoom in") { zoom(by: CompareGeometry.zoomStep) }
+                .keyboardShortcut("=")
+            Button("Zoom out") { zoom(by: 1 / CompareGeometry.zoomStep) }
+                .keyboardShortcut("-")
         }
         .focusable(false)
         .opacity(0)
@@ -375,6 +397,18 @@ struct CompareView: View {
         pageCount = 1
         load()
         isTitleFocused = true
+        // The title's words are the same for the next scan, so its name is said. `load` may have
+        // moved on again, and said that one.
+        if !isFirst, jobID == id, !isLeaving, let name = loaded?.name {
+            AccessibilityNotification.Announcement(Self.nextScanAnnouncement(name)).post()
+        }
+    }
+
+    static func nextScanAnnouncement(_ name: String) -> AttributedString {
+        var words = AttributedString("Next scan: \(name)")
+        // Focus moves to the title in the same breath, and would cut a plain announcement off.
+        words.accessibilitySpeechAnnouncementPriority = .high
+        return words
     }
 
     /// Reads the facts again, from the queue and the disk.
@@ -400,6 +434,11 @@ struct CompareView: View {
 
     private func zoom(by factor: CGFloat) {
         geometry.zoom(by: factor, page: stage.page, in: stage.viewport)
+    }
+
+    /// Down the screen for a positive distance, which shows what is higher up the page.
+    private func pan(by distance: CGFloat) {
+        geometry.pan(by: CGSize(width: 0, height: distance), page: stage.page, in: stage.viewport)
     }
 
     private func decideLater() {

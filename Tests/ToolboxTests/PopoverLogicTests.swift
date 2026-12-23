@@ -209,6 +209,14 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertFalse(OCRPopover.fastDisabled(languages: []), "auto-detect never disables Fast")
     }
 
+    func testOCRLanguageCanBeSetBackToAutomatic() {
+        XCTAssertEqual(OCRPopover.languageName(for: []), "Automatic")
+        XCTAssertEqual(OCRPopover.languageName(for: ["de-DE"]), "German")
+        XCTAssertEqual(OCRPopover.languages(named: "German"), ["de-DE"])
+        XCTAssertTrue(OCRPopover.languageDisplayNames.contains("Automatic"))
+        XCTAssertEqual(OCRPopover.languages(named: "Automatic"), [])
+    }
+
     // MARK: PerFileSettingsPopover — rebuild-toggle domain (spec §7, pinned)
 
     func testRebuildToggleHiddenOnNonScanColourRows() {
@@ -427,6 +435,26 @@ final class PopoverLogicTests: XCTestCase {
     func testEmptyStateSubtitleWithoutFailureNoteFallsBackToNeedsAttention() {
         let batch = historyBatch(failureNote: nil, problem: true)
         XCTAssertTrue(EmptyStateView.subtitle(for: batch).contains("needs attention"))
+    }
+
+    func testNoTotalIsShownUntilSomethingHasBeenSaved() {
+        XCTAssertNil(RecentBatchesSheet.totalSaved(0))
+        XCTAssertNotNil(RecentBatchesSheet.totalSaved(21_200_000))
+    }
+
+    func testAFolderThatIsGoneIsSaidToBeMissing() throws {
+        let folder = try Fixtures.uniqueURL("Contracts")
+        func message() -> String? {
+            EmptyStateView.missingFolderMessage(for: HistoryBatch(
+                folderName: "Contracts", folderURL: folder, fileCount: 1, presetTitle: nil, compressOn: true,
+                ocrOn: false, savedBytes: 0, searchableCount: 0, successCount: 1, failureNote: nil,
+                partial: false, problem: false, cancelled: false))
+        }
+        XCTAssertEqual(message()?.contains("Contracts"), true)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        XCTAssertNil(message())
     }
 
     /// Screen 01's icon parallax is driven by the pointer's offset from the centre of the whole

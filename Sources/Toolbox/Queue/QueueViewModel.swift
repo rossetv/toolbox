@@ -139,6 +139,21 @@ final class QueueViewModel: ObservableObject {
         didSet { updateActivity() }
     }
     @Published private(set) var loadError: String?
+    /// Says that files which are not PDFs were left out of what was just added; it goes by itself.
+    @Published private(set) var notPDFNotice: String?
+    /// Goes up each time the line is said anew, so that the same words twice can be said twice.
+    @Published private(set) var notPDFRejections = 0
+    var noticeDuration = Duration.seconds(5)
+    /// Calls to `add` closer together than this are one addition, as a drop hands its files over
+    /// one at a time.
+    var additionGap = Duration.seconds(1)
+    private var arrivals = (taken: 0, leftOut: 0)
+    private var lastArrival = ContinuousClock.now
+    private var noticeTask: Task<Void, Never>?
+    /// Asks the person for a folder. Tests replace it, as they must show no panel.
+    var pickFolder: @MainActor (_ message: String, _ prompt: String) -> URL? = FilePicker.chooseFolder
+    /// Rows whose new file was refused by the folder it was meant for, and which folder that was.
+    private var refusedByFolder: [ToolJob.ID: String] = [:]
     /// Rows whose delivered or parked files are being moved or written: a switch (the R10 re-run
     /// and every plain instant swap), a read added later, a re-run's commit. Membership is
     /// the re-entrancy/mutual-exclusion guard (`useVersion`, `compress`, `clearList`); only
@@ -1135,7 +1150,8 @@ final class QueueViewModel: ObservableObject {
         if case .failed(let message) = job.state, RowProblem.fromRunTimeFailure(message) == .locked { return .locked }
         // Looked at now: the file may have gone since it was added.
         if !FileManager.default.fileExists(atPath: job.url.path) { return .moved }
-        return inspections[job.id]?.problem == .unreadable ? .unreadable : .other
+        let problem = inspections[job.id]?.problem
+        return problem == .unreadable || problem == .notAllowed ? .unreadable : .other
     }
 
     /// The batch card's phrase for what did not go to plan (design screens 01/11), or nil.
@@ -1661,6 +1677,7 @@ final class QueueViewModel: ObservableObject {
         // `isFileURL` is required, not decorative: a drag can deliver a remote URL (http, ftp),
         // which would otherwise be handed to the engine as if it were a local path.
         let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
+        noteArrivals(taken: dropped.count, leftOut: urls.count - dropped.count)
         guard !dropped.isEmpty else { return }
         scanNotice = nil
         // A finished row still to be read, or not yet done with by this run, would give the same
@@ -1706,6 +1723,37 @@ final class QueueViewModel: ObservableObject {
             scheduleEstimate(for: job)
             inspect(job)
         }
+    }
+
+    private func noteArrivals(taken: Int, leftOut: Int) {
+        guard taken + leftOut > 0 else { return }
+        let now = ContinuousClock.now
+        if now - lastArrival >= additionGap { arrivals = (0, 0) }
+        lastArrival = now
+        arrivals.taken += taken
+        arrivals.leftOut += leftOut
+        guard arrivals.leftOut > 0 else { return }
+        var line = "Only PDFs can be added"
+        if arrivals.taken > 0 {
+            let were = arrivals.leftOut == 1 ? "was" : "were"
+            line += ". \(QueueByteFormat.count(arrivals.leftOut, "file")) \(were) left out."
+        }
+        // A PDF of the same addition changes the words; a later one leaves the line alone.
+        guard leftOut > 0 || line != notPDFNotice else { return }
+        notPDFNotice = line
+        notPDFRejections += 1
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self, noticeDuration] in
+            try? await Task.sleep(for: noticeDuration)
+            guard !Task.isCancelled else { return }
+            self?.forgetArrivals()
+        }
+    }
+
+    private func forgetArrivals() {
+        noticeTask?.cancel()
+        arrivals = (0, 0)
+        notPDFNotice = nil
     }
 
     private func hasChangedSinceResult(_ job: ToolJob) -> Bool {
@@ -1806,8 +1854,9 @@ final class QueueViewModel: ObservableObject {
     func lookForReturnedFiles() {
         lookForWaitingScans()
         for job in queue.jobs {
-            guard lookAtOriginal(of: job) != nil, isStillQueued(job),
-                  inspections[job.id]?.problem == .missing || isEstimateOutdated(job) else { continue }
+            guard lookAtOriginal(of: job) != nil, isStillQueued(job) else { continue }
+            let problem = inspections[job.id]?.problem
+            guard problem == .missing || problem == .notAllowed || isEstimateOutdated(job) else { continue }
             scheduleEstimate(for: job)
             inspect(job)
         }
@@ -1851,6 +1900,34 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
         // Start runs everything that waits, so it is pressed here only when this is all there is.
         if healthyQueuedCount == 0, armedCount == 0, unreadJobs.count == 1 { compress() }
+    }
+
+    // MARK: what a row offers
+
+    /// A locked file, one a run left locked included: it waits for its password and has not failed.
+    func isWaitingForPassword(_ job: ToolJob) -> Bool {
+        switch job.state {
+        case .queued, .analysing: return inspections[job.id]?.problem == .locked
+        case .failed(let message): return RowProblem.fromRunTimeFailure(message) == .locked
+        default: return false
+        }
+    }
+
+    /// Whether this row failed because of the folder it was saving to, so that another would do.
+    func offersAnotherFolder(for job: ToolJob) -> Bool {
+        guard case .failed = job.state, switchFailures[job.id] == nil else { return false }
+        return refusedByFolder[job.id] != nil
+    }
+
+    /// Saves in `folder` from now on, and tries again every file refused by the folder that
+    /// refused this one.
+    func tryAgain(_ id: ToolJob.ID, savingIn folder: URL) {
+        guard !isRunning, let refusing = refusedByFolder[id] else { return }
+        let again = jobs.filter {
+            refusedByFolder[$0.id] == refusing && offersAnotherFolder(for: $0) && !skippedRows.contains($0.id)
+        }
+        outputFolder = folder
+        startAgain(again.map { ($0.id, $0.url) })
     }
 
     // MARK: add-time inspection (spec §6.6)
@@ -2114,6 +2191,7 @@ final class QueueViewModel: ObservableObject {
         // discard the files that work is using.
         guard canClearList else { return }
         scanNotice = nil
+        forgetArrivals()
         // The sweep after the last removal drops each row's parked versions and reserved names.
         isClearing = true
         for job in queue.jobs { queue.remove(job.id) }
@@ -2278,8 +2356,16 @@ final class QueueViewModel: ObservableObject {
         publishJobs()
         Task {
             // Phase 1 — the queued rows, through the shared queue: one pass per file, both legs.
-            let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = {
-                try await self.runPass($0, engine: engine, report: $1)
+            let pass: (ToolJob, @escaping @Sendable (Double) -> Void) async throws -> JobResult = { job, report in
+                self.refusedByFolder[job.id] = nil
+                do {
+                    return try await self.runPass(job, engine: engine, report: report)
+                } catch let failure as SaveFailure
+                    where failure.reason == .noPermission || failure.reason == .folderGone {
+                    let folder = self.activeSettings.folder ?? job.url.deletingLastPathComponent()
+                    self.refusedByFolder[job.id] = folder.canonicalPath
+                    throw failure
+                }
             }
             // The reads owed are not kept waiting by the rest.
             async let reads: Void = runReadPhase(unread)
@@ -2759,9 +2845,14 @@ final class QueueViewModel: ObservableObject {
                     // skipped and the read runs against the original. With the verb off there is
                     // nothing to rescue it with.
                     guard readsText else { throw CompressLegFailure(cause: error) }
+                    var problem = RowProblem.compressFailed
+                    // How the engine words a run it gave up on, which has no case of its own.
+                    if case .ghostscriptFailed(let why, _) = error, why.hasPrefix("timed out") {
+                        problem = .compressTimedOut
+                    }
                     let bytes = fileBytes(job.url) ?? 0
                     state = PassState(outcome: RowOutcome(originalBytes: bytes, finalBytes: bytes,
-                                                          compress: .skipped(problem: .compressFailed)))
+                                                          compress: .skipped(problem: problem)))
                 case .encrypted, .corrupt, .sameInputOutput:
                     // `encrypted`/`corrupt`: OCR would fail identically, so the whole job fails.
                     // `sameInputOutput` is an internal guard and never rescues (spec §6.5's

@@ -45,7 +45,7 @@ struct RowInspection: Equatable {
     var pageCount: Int?
     var hasTextLayer: Bool?
     var contentType: PDFContentType?
-    /// Why this file cannot be worked on. `nil` for a healthy row; never `.compressFailed`, which
+    /// Why this file cannot be worked on. `nil` for a healthy row; never a compress failure, which
     /// is a RUN outcome (spec §6.5's rescue), not something an unopened file can exhibit.
     var problem: RowProblem?
     /// The kinds of scan the engine could rebuild this file as: attached files, bookmarks and more
@@ -76,8 +76,10 @@ struct RowInspection: Equatable {
             case .encrypted: return RowInspection(problem: .locked)
             case .corrupt: return RowInspection(problem: .unreadable)
             }
+        } catch OpenGuardError.notAllowed {
+            return RowInspection(problem: .notAllowed)
         } catch {
-            // `OpenGuard` throws for a file that is not there and for one with no pages at
+            // Otherwise `OpenGuard` throws for a file that is not there and for one with no pages at
             // all; only the first is a "moved or renamed" story.
             return RowInspection(problem: FileManager.default.fileExists(atPath: url.path) ? .unreadable : .missing)
         }
@@ -101,11 +103,11 @@ struct RowInspection: Equatable {
     /// degradation, so both are recorded divergences owned by this task.
     var metaLine: String {
         switch problem {
-        case .locked, .missing, .unreadable:
+        case .locked, .missing, .unreadable, .notAllowed:
             if let copy = problem?.problemCopy { return copy }
         // Unreachable from inspection — a compress failure is a run outcome. Naming it here would
         // poach the rescue's own copy, so this degrades to the file's plain description instead.
-        case .compressFailed, .none: break
+        case .compressFailed, .compressTimedOut, .none: break
         }
         guard let pageCount else { return "" }
         let pages = QueueByteFormat.count(pageCount, "page")

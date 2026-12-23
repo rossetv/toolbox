@@ -28,6 +28,7 @@ struct ChangeQualityView: View {
     @State private var frozen: QualityChange?
     @State private var cardsSettled = false
     @FocusState private var focus: Field?
+    @AccessibilityFocusState private var isTitleFocused: Bool
 
     private var change: QualityChange {
         frozen ?? model.qualityChange(of: model.repriced(files), to: picked,
@@ -58,6 +59,7 @@ struct ChangeQualityView: View {
         .allowsHitTesting(frozen == nil)
         .onAppear {
             load()
+            isTitleFocused = true
             withAnimation(Theme.Motion.standardCurve(reduceMotion: reduceMotion)) { cardsSettled = true }
         }
         .onDisappear { if frozen == nil { model.stopPricingFinished() } }
@@ -79,6 +81,7 @@ struct ChangeQualityView: View {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text("Change quality").themeFont(.windowHeadline).foregroundStyle(Theme.Colors.text)
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($isTitleFocused)
                 Text(change.summary).themeFont(.body13).foregroundStyle(Theme.Colors.textTertiary)
                 Spacer(minLength: 0)
             }

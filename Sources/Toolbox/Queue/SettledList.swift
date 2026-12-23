@@ -38,6 +38,8 @@ struct SettledList: Equatable {
         var hasNote = false
         /// A failed switch left the row with no new file it can point at.
         var lost = false
+        /// The row offers to try again, although its failure has a known cause.
+        var offersRetry = false
         /// Not read yet because Start has not been pressed since it was asked for again.
         var readQueued = false
         /// A scan's question is unanswered, whatever group the row is in.
@@ -226,12 +228,15 @@ struct SettledList: Equatable {
         var line: [Detail]
 
         if made.isEmpty, missed > 0 || !fruitless.isEmpty {
-            mark = rows.blocked.isEmpty ? .note : .blocked
+            mark = rows.blocked.allSatisfy(\.awaitsPassword) ? .note : .blocked
             // A file with a note was worked on, and may hold text already: "couldn't be done"
             // would not be true of it.
             headline = !fruitless.isEmpty ? (look?.text ?? "Nothing new was made")
+                : rows.skipped.count == total ? "\(QueueByteFormat.count(total, "file")) skipped"
                 : total == 1 ? "This file couldn't be done"
-                : !rows.same.isEmpty ? (look?.text ?? "Finished")
+                // A file skipped, or still waiting for its password, has not been tried.
+                : !rows.same.isEmpty || !rows.awaitingPassword.isEmpty || !rows.skipped.isEmpty
+                ? (look?.text ?? "Finished")
                 : "None of the \(total) files could be done"
             line = total == 1 ? lines("Your original hasn't been changed")
                 : rows.blocked.isEmpty ? lines("Your originals haven't been changed")
@@ -348,6 +353,7 @@ struct SettledList: Equatable {
         return lines(line(.locked, "needs a password", "need a password"),
                        line(.missing, "moved or renamed", "moved or renamed"),
                        line(.unreadable, "isn't a readable PDF", "aren't readable PDFs"),
+                       line(.notAllowed, "can't be opened", "can't be opened"),
                        line(nil, "couldn't be done", "couldn't be done"),
                        rows.skipped.isEmpty ? nil : "\(rows.skipped.count) skipped")
     }
@@ -435,6 +441,7 @@ struct SettledList: Equatable {
             let unread = rows.notRead.count
             let stays = unread > 0
                 ? "Text will also be added to " + (made.count == 1 ? "the file you already did."
+                    : unread == made.count ? "the \(made.count) files you already did."
                     : "\(unread) of the \(made.count) files you already did.")
                 : made.isEmpty || armed > 0 ? nil
                 : made.count == 1 ? "The file you already did stays as it is."
@@ -517,7 +524,7 @@ struct SettledList: Equatable {
         if canStart, !rows.notRead.isEmpty { return run("Finish Reading") }
         if !rows.made.isEmpty { return .showInFinder }
         if rows.files.count == 1, let only = rows.blocked.first,
-           only.problem == .missing || (only.problem == nil && !only.lost) {
+           only.offersRetry || only.problem == .missing || (only.problem == nil && !only.lost) {
             return .rowHasIt
         }
         return .addFiles

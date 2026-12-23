@@ -32,10 +32,11 @@ enum FilePicker {
     }
 
     /// Pick a destination folder. Returns nil if the user cancels.
-    static func chooseFolder() -> URL? {
+    static func chooseFolder(message: String = "", prompt: String = "Use Folder") -> URL? {
         let panel = NSOpenPanel()
         panel.title = "Choose an output folder"
-        panel.prompt = "Use Folder"
+        panel.message = message
+        panel.prompt = prompt
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true

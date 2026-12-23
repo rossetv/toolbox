@@ -10,7 +10,4 @@ import Foundation
 /// A pre-compression size prediction, shown to the user before a job runs.
 struct SizeEstimate: Equatable {
     let predictedBytes: Int
-    /// True when per-file analysis was abandoned (too slow, or too uncertain) and a
-    /// typical-range fallback was used instead. The UI marks such a figure as approximate.
-    let isFallback: Bool
 }

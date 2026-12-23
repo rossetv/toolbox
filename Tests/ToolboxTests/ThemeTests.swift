@@ -20,7 +20,10 @@ final class ThemeTests: XCTestCase {
     // MARK: - Colour resolution helper
 
     private func resolved(_ color: Color, _ appearance: NSAppearance.Name) -> (r: Double, g: Double, b: Double, a: Double) {
-        let appearance = NSAppearance(named: appearance)!
+        // `named:` hands back the plain appearance for a high-contrast name while Increase Contrast
+        // is off, and the app's own bundle yields none: only a bundle without resources builds it.
+        let appearance = NSAppearance(appearanceNamed: appearance, bundle: Bundle(path: "/var/empty"))
+            ?? NSAppearance(named: appearance)!
         var resolvedColor: NSColor!
         appearance.performAsCurrentDrawingAppearance {
             resolvedColor = NSColor(color).usingColorSpace(.sRGB)
@@ -69,7 +72,7 @@ final class ThemeTests: XCTestCase {
     }
 
     func testSuccessMatchesHandoffSuccessIncludingTheNewDarkVariant() {
-        assertColor(Theme.Colors.success, light: (0x34C759, 1), dark: (0x32D74B, 1))
+        assertColor(Theme.Colors.success, light: (0x207836, 1), dark: (0x32D74B, 1))
     }
 
     func testTextSecondaryMatchesHandoffText2() {
@@ -77,11 +80,11 @@ final class ThemeTests: XCTestCase {
     }
 
     func testTextTertiaryMatchesHandoffText3() {
-        assertColor(Theme.Colors.textTertiary, light: (0x000000, 0.48), dark: (0xFFFFFF, 0.48))
+        assertColor(Theme.Colors.textTertiary, light: (0x000000, 0.56), dark: (0xFFFFFF, 0.56))
     }
 
     func testLinkMatchesHandoffLink() {
-        assertColor(Theme.Colors.link, light: (0x0066CC, 1), dark: (0x2997FF, 1))
+        assertColor(Theme.Colors.link, light: (0x0061C2, 1), dark: (0x4BA8FF, 1))
     }
 
     // MARK: - Colours: NEW identifiers (no incumbent)
@@ -91,7 +94,7 @@ final class ThemeTests: XCTestCase {
     }
 
     func testDangerMatchesHandoffDanger() {
-        assertColor(Theme.Colors.danger, light: (0xD70015, 1), dark: (0xFF453A, 1))
+        assertColor(Theme.Colors.danger, light: (0xD40015, 1), dark: (0xFF584E, 1))
     }
 
     func testStrokeMatchesHandoffStroke() {
@@ -114,6 +117,107 @@ final class ThemeTests: XCTestCase {
 
     func testTrackMatchesHandoffTrack() {
         assertColor(Theme.Colors.track, light: (0x1D1D1F, 0.12), dark: (0xFFFFFF, 0.12))
+    }
+
+    func testAccentFillIsTheSameBlueInBothAppearances() {
+        assertColor(Theme.Colors.accentFill, light: (0x0071E3, 1), dark: (0x0071E3, 1))
+    }
+
+    // MARK: - Increase Contrast
+
+    func testIncreaseContrastStrengthensGreyTextAndLines() {
+        let expected: [(name: String, colour: Color, alpha: Double)] = [
+            ("textSecondary", Theme.Colors.textSecondary, 0.9),
+            ("textTertiary", Theme.Colors.textTertiary, 0.72),
+            ("stroke", Theme.Colors.stroke, 0.45),
+            ("sep", Theme.Colors.sep, 0.45),
+            ("hairline", Theme.Colors.hairline, 0.45),
+        ]
+        for token in expected {
+            let light = resolved(token.colour, .accessibilityHighContrastAqua)
+            let dark = resolved(token.colour, .accessibilityHighContrastDarkAqua)
+            XCTAssertEqual(light.a, token.alpha, accuracy: 0.004, "light \(token.name)")
+            XCTAssertEqual(light.r, 0, accuracy: 0.004, "light \(token.name)")
+            XCTAssertEqual(dark.a, token.alpha, accuracy: 0.004, "dark \(token.name)")
+            XCTAssertEqual(dark.r, 1, accuracy: 0.004, "dark \(token.name)")
+        }
+    }
+
+    func testAPopoverKeepsTheContrastTheMacAsksFor() {
+        func name(_ isDark: Bool, _ increaseContrast: Bool) -> NSAppearance.Name {
+            NonVibrantWindowAppearance.name(isDark: isDark, increaseContrast: increaseContrast)
+        }
+        XCTAssertEqual(name(false, false), .aqua)
+        XCTAssertEqual(name(true, false), .darkAqua)
+        XCTAssertEqual(name(false, true), .accessibilityHighContrastAqua)
+        XCTAssertEqual(name(true, true), .accessibilityHighContrastDarkAqua)
+    }
+
+    // MARK: - Contrast
+
+    private typealias Colour = (r: Double, g: Double, b: Double, a: Double)
+
+    private func over(_ top: Colour, _ bottom: Colour, opacity: Double = 1) -> Colour {
+        let a = top.a * opacity
+        return (top.r * a + bottom.r * (1 - a), top.g * a + bottom.g * (1 - a),
+                top.b * a + bottom.b * (1 - a), 1)
+    }
+
+    /// The WCAG contrast ratio of two opaque colours.
+    private func contrast(_ one: Colour, _ other: Colour) -> Double {
+        func luminance(_ colour: Colour) -> Double {
+            func linear(_ v: Double) -> Double { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            return 0.2126 * linear(colour.r) + 0.7152 * linear(colour.g) + 0.0722 * linear(colour.b)
+        }
+        let pair = [luminance(one), luminance(other)].sorted()
+        return (pair[1] + 0.05) / (pair[0] + 0.05)
+    }
+
+    func testEveryTextColourCanBeReadOnEverySurfaceItSitsOn() {
+        let appearances: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua,
+                                                .accessibilityHighContrastDarkAqua]
+        for appearance in appearances {
+            func colour(_ token: Color) -> Colour { resolved(token, appearance) }
+            let surface = colour(Theme.Colors.surface)
+            let background = colour(Theme.Colors.background)
+            let accent = colour(Theme.Colors.accent)
+            let danger = colour(Theme.Colors.danger)
+            let isDark = appearance == .darkAqua || appearance == .accessibilityHighContrastDarkAqua
+            // The update banner tints the window itself, not the app's own surface.
+            let shade = isDark ? 50.0 / 255 : 236.0 / 255
+            let window: Colour = (shade, shade, shade, 1)
+
+            let rows = [
+                ("surface", surface),
+                ("background", background),
+                ("problem row", over(danger, surface, opacity: 0.07)),
+                ("active row", over(accent, surface, opacity: 0.07)),
+                ("scan banner", over(accent, surface, opacity: 0.08)),
+                ("picked row", over(accent, surface, opacity: 0.09)),
+            ]
+            let filled = [
+                ("hover fill on surface", over(colour(Theme.Colors.fill), surface)),
+                ("hover fill on background", over(colour(Theme.Colors.fill), background)),
+            ]
+            let every = rows + filled + [("update banner", over(accent, window, opacity: 0.09))]
+            // No green or red word is drawn on the update banner, and no red one on a dark fill.
+            let words: [(name: String, colour: Color, surfaces: [(String, Colour)])] = [
+                ("text", Theme.Colors.text, every),
+                ("textSecondary", Theme.Colors.textSecondary, every),
+                ("textTertiary", Theme.Colors.textTertiary, every),
+                ("link", Theme.Colors.link, every),
+                ("success", Theme.Colors.success, rows + filled),
+                ("danger", Theme.Colors.danger, isDark ? rows : rows + filled),
+            ]
+            for word in words {
+                for (name, under) in word.surfaces {
+                    XCTAssertGreaterThanOrEqual(contrast(over(colour(word.colour), under), under), 4.5,
+                                                "\(word.name) on \(name), \(appearance.rawValue)")
+                }
+            }
+            XCTAssertGreaterThanOrEqual(contrast((1, 1, 1, 1), colour(Theme.Colors.accentFill)), 4.5,
+                                        "white on accentFill, \(appearance.rawValue)")
+        }
     }
 
     // MARK: - Radii
