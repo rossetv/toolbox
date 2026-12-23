@@ -80,8 +80,10 @@ struct VerbChip: View {
             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                 .strokeBorder(Theme.Colors.stroke, lineWidth: isOn ? 0 : 1)
         )
+        // Behind the fill above, so it shows on the off chip only: white words on a lighter blue
+        // could no longer be read.
         .background(
-            (isOn ? Color.white.opacity(isHoveringToggle ? 0.12 : 0) : Theme.Colors.fill.opacity(isHoveringToggle ? 1 : 0)),
+            Theme.Colors.fill.opacity(isHoveringToggle ? 1 : 0),
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
         // The suffix is laid out at full size at once; this reveals it as the pill widens.
@@ -1516,7 +1518,7 @@ struct PopoverChrome<Content: View>: View {
     }
 }
 
-/// Pins the host window to the plain (non-vibrant) appearance matching its own light/dark.
+/// Pins the host window to the non-vibrant appearance matching its own light/dark.
 ///
 /// A `.popover`'s window comes up as `NSAppearanceNameVibrantDark`/`VibrantLight` — its frame view
 /// is an `NSVisualEffectView` — and AppKit resolves NATIVE control colours against that vibrancy.
@@ -1527,7 +1529,15 @@ struct PopoverChrome<Content: View>: View {
 /// vibrancy behind it buys nothing — dropping it costs no visual and makes every native control in
 /// a popover draw exactly as it does in the main window. Our own `Color(light:dark:)` tokens are
 /// unaffected either way: they already `bestMatch` vibrant names down to `.aqua`/`.darkAqua`.
-private struct NonVibrantWindowAppearance: NSViewRepresentable {
+struct NonVibrantWindowAppearance: NSViewRepresentable {
+    /// A plain name would take the Mac's Increase Contrast away from the popover.
+    static func name(isDark: Bool, increaseContrast: Bool) -> NSAppearance.Name {
+        if increaseContrast {
+            return isDark ? .accessibilityHighContrastDarkAqua : .accessibilityHighContrastAqua
+        }
+        return isDark ? .darkAqua : .aqua
+    }
+
     func makeNSView(context: Context) -> NSView { AppearancePinningView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
 
@@ -1539,8 +1549,9 @@ private struct NonVibrantWindowAppearance: NSViewRepresentable {
             // pinned: once pinned, that window's `effectiveAppearance` reports back whatever this
             // code last wrote, so a popover window SwiftUI reuses across presentations would stay
             // latched to the appearance the system had the first time it opened.
-            let name: NSAppearance.Name =
-                NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .darkAqua : .aqua
+            let name = NonVibrantWindowAppearance.name(
+                isDark: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua,
+                increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
             guard window.appearance?.name != name else { return }
             window.appearance = NSAppearance(named: name)
         }

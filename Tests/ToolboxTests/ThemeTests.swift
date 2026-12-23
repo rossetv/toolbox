@@ -143,6 +143,16 @@ final class ThemeTests: XCTestCase {
         }
     }
 
+    func testAPopoverKeepsTheContrastTheMacAsksFor() {
+        func name(_ isDark: Bool, _ increaseContrast: Bool) -> NSAppearance.Name {
+            NonVibrantWindowAppearance.name(isDark: isDark, increaseContrast: increaseContrast)
+        }
+        XCTAssertEqual(name(false, false), .aqua)
+        XCTAssertEqual(name(true, false), .darkAqua)
+        XCTAssertEqual(name(false, true), .accessibilityHighContrastAqua)
+        XCTAssertEqual(name(true, true), .accessibilityHighContrastDarkAqua)
+    }
+
     // MARK: - Contrast
 
     private typealias Colour = (r: Double, g: Double, b: Double, a: Double)
