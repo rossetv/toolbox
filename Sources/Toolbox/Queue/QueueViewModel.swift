@@ -2842,6 +2842,21 @@ final class QueueViewModel: ObservableObject {
         }
     }
 
+    /// Why compressing failed, in the words a file's first run would use.
+    private static func cause(of error: Error) -> String? {
+        switch error {
+        case let failure as CompressError:
+            switch failure {
+            case .ghostscriptFailed, .validationFailed:
+                return CompressLegFailure(cause: failure).errorDescription
+            case .encrypted, .corrupt, .sameInputOutput:
+                return failure.errorDescription
+            }
+        default:
+            return (error as? LocalizedError)?.errorDescription
+        }
+    }
+
     /// Give back the `-compressed` name and take `<name>-ocr.pdf` instead — the ledger's ONE mid-run
     /// mutation (spec §6.5), through the same main-actor allocator every other reservation uses, so
     /// the rescue's name cannot collide with a concurrent add's.
@@ -3231,7 +3246,7 @@ final class QueueViewModel: ObservableObject {
             // exactly as it was. A no-gain row has no shipped file at all (`ingestCompletedJobs`'s
             // `.noGain` arm records `shipped: nil`), so it must not be told it "kept" a version it
             // never received.
-            let why = Self.words(for: error)
+            let why = Self.words(for: error) ?? Self.cause(of: error)
             if let shipped = versionStore.versions(for: plan.id)?.shipped {
                 let title = shipped.preset.title
                 if isFinishedFileThere(plan.id) {
@@ -3241,7 +3256,9 @@ final class QueueViewModel: ObservableObject {
                     noteKept(plan.id, why ?? "Recompress failed.")
                 }
             } else {
-                recompressErrors[plan.id] = why.map { "\($0) This file is unchanged." }
+                recompressErrors[plan.id] = why.map {
+                    $0.contains("unchanged") ? $0 : "\($0) This file is unchanged."
+                }
                     ?? "Recompress failed — this file is unchanged"
             }
         }
@@ -3757,13 +3774,25 @@ final class QueueViewModel: ObservableObject {
         !FileManager.default.fileExists(atPath: job.url.path)
     }
 
+    enum SizeForecast: Equatable {
+        case bytes(Int)
+        /// It would not beat the original, which leaves the file as it is.
+        case notSmaller
+    }
+
     /// The row's predicted size at `target`, or nil when no confident number can be given.
+    func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
+        if case .bytes(let bytes) = forecast(for: job, at: target) { return bytes }
+        return nil
+    }
+
+    /// What making the row again at `target` is expected to give, or nil when that is not known.
     ///
     /// The estimator's figure is calibrated by what the engine actually did, but only when the
     /// same path is expected to run again: the row's `rebuildScan` opt-out, `.scanColour` and a
     /// preset other than `.maximumQuality`. A ratio learned on one path does not transfer to the
     /// other.
-    func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
+    func forecast(for job: ToolJob, at target: CompressPreset) -> SizeForecast? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
               let row = versions(for: job) else { return nil }
@@ -3793,8 +3822,7 @@ final class QueueViewModel: ObservableObject {
             }
         }
         // A prediction that does not beat the original is never shown as a confident number.
-        guard predicted < row.originalBytes else { return nil }
-        return predicted
+        return predicted < row.originalBytes ? .bytes(predicted) : .notSmaller
     }
 
     // MARK: heavy-version switch (R8–R11)

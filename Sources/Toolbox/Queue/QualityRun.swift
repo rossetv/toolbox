@@ -95,8 +95,15 @@ extension QueueViewModel {
         var file = file
         file.isPricing = isPricing(job.id)
         file.estimates = [:]
+        file.notSmaller = []
         guard !file.isOriginalMissing else { return file }
-        for quality in CompressPreset.allCases { file.estimates[quality] = prediction(for: job, at: quality) }
+        for quality in CompressPreset.allCases {
+            switch forecast(for: job, at: quality) {
+            case .bytes(let bytes): file.estimates[quality] = bytes
+            case .notSmaller: file.notSmaller.insert(quality)
+            case nil: break
+            }
+        }
         return file
     }
 

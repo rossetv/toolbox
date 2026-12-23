@@ -31,6 +31,8 @@ struct QualityChange: Equatable, Sendable {
         /// Qualities already tried that made it no smaller.
         var tried: Set<CompressPreset> = []
         var isOriginalMissing = false
+        /// Qualities predicted to make it no smaller than the original, which leaves it as it is.
+        var notSmaller: Set<CompressPreset> = []
         /// The predicted size at each quality that has one.
         var estimates: [CompressPreset: Int] = [:]
         /// More estimates are still coming.
@@ -144,7 +146,10 @@ struct QualityChange: Equatable, Sendable {
         case .swap: line = ["Ready at once, kept from earlier", replaced].compactMap { $0 }.joined(separator: " · ")
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
-            let parts = [pages, time, replaced].compactMap { $0 }
+            // It would keep its own setting too, which is cleared only once a file is made.
+            let parts = picked.map(file.notSmaller.contains) == true
+                ? [pages, "likely stays as it is, no smaller than the original"].compactMap { $0 }
+                : [pages, time, replaced].compactMap { $0 }
             line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,
@@ -154,11 +159,11 @@ struct QualityChange: Equatable, Sendable {
             row.newSize = QueueByteFormat.string(held.bytes)
             row.hasNewFigure = true
         } else if outcome == .redo, let picked {
-            if let estimate = file.estimates[picked] {
+            if let estimate = file.notSmaller.contains(picked) ? file.currentBytes : file.estimates[picked] {
                 row.newSize = "≈" + QueueByteFormat.string(estimate)
                 row.hasNewFigure = true
             } else {
-                row.newSize = file.isPricing ? "Estimating…" : "Not known yet"
+                row.newSize = file.isPricing ? "Estimating…" : "Not known"
             }
         }
         return row
@@ -178,6 +183,9 @@ struct QualityChange: Equatable, Sendable {
         var remade: [File] = []
         var unknown = 0
         var pending = 0
+        /// The size now of the files whose new size is not known, to leave them out of "now" too.
+        var unknownNow = 0
+        var notSmaller = 0
 
         init(_ files: [File], at quality: CompressPreset, ticked ids: Set<ToolJob.ID>) {
             for file in files {
@@ -190,12 +198,16 @@ struct QualityChange: Equatable, Sendable {
                 case .redo:
                     changing += 1
                     remade.append(file)
-                    if let estimate = file.estimates[quality] {
+                    if file.notSmaller.contains(quality) {
+                        notSmaller += 1
+                        bytes += file.currentBytes
+                    } else if let estimate = file.estimates[quality] {
                         bytes += estimate
                     } else if file.isPricing {
                         pending += 1
                     } else {
                         unknown += 1
+                        unknownNow += file.currentBytes
                     }
                 case .idle, .unticked, .same, .tried, .missing:
                     bytes += file.currentBytes
@@ -261,7 +273,8 @@ struct QualityChange: Equatable, Sendable {
             let more = totals.unknown > 0
                 ? ", plus \(QueueByteFormat.count(totals.unknown, "file")) of unknown size" : ""
             let about = totals.isExact ? "" : "about "
-            size = "\(nowSize) \u{2192} \(about)\(QueueByteFormat.string(totals.bytes))\(more)"
+            let known = QueueByteFormat.string(now - totals.unknownNow)
+            size = "\(known) \u{2192} \(about)\(QueueByteFormat.string(totals.bytes))\(more)"
         }
         if isUpdating {
             return Footer(title: size, detail:
@@ -289,7 +302,9 @@ struct QualityChange: Equatable, Sendable {
                 : "\(kept) \(kept == 1 ? "is" : "are") kept from earlier, \(remade) "
                     + "\(remade == 1 ? "is" : "are") made again from your \(originals)\(time)."
         }
-        return Footer(title: size, detail: split + how)
+        let held = totals.notSmaller == 0 ? "" : " \(totals.notSmaller) may stay as "
+            + "\(totals.notSmaller == 1 ? "it is" : "they are")."
+        return Footer(title: size, detail: split + how + held)
     }
 
     /// `rows` are the ticked ones, none of which would change.

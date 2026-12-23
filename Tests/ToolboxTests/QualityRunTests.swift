@@ -345,6 +345,17 @@ final class QualityRunTests: XCTestCase {
         XCTAssertNil(model.overrides[id(0, model)]?.preset)
     }
 
+    func testAFileThatWouldComeOutNoSmallerIsToldApartFromOneNotPricedYet() async throws {
+        let env = try HeavyEnv(before: 1_000, contentType: .bornDigital)
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
+
+        let file = try XCTUnwrap(env.model.qualityFiles().first)
+
+        XCTAssertTrue(file.notSmaller.contains(.maximumQuality))
+        XCTAssertNil(file.estimates[.maximumQuality])
+    }
+
     // MARK: stopping
 
     /// Three files, those at `own` with a quality of their own, whose change to Smallest is stopped

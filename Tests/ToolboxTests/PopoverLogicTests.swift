@@ -36,6 +36,19 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .maximumQuality), 580)
     }
 
+    /// The totals are of the same files at every quality.
+    func testQualityPopoverCountsAFinishedFileAtItsOwnSizeWhereItWouldNotRunAgain() {
+        let estimate = [CompressPreset.smallestSize: SizeEstimate(predictedBytes: 100, isFallback: false)]
+        let rows = [
+            QualityPopover.RowInput(overridePreset: nil, estimates: estimate,
+                                    runsAt: [.smallestSize], currentBytes: 300),
+            QualityPopover.RowInput(overridePreset: nil, estimates: [:], runsAt: [], currentBytes: 40),
+        ]
+
+        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .smallestSize), 140)
+        XCTAssertEqual(QualityPopover.batchTotal(rows: rows, candidate: .balanced), 340)
+    }
+
     /// An overridden row never moves off its own preset, whichever candidate the popover is
     /// asking about — the override always wins (spec §6.1).
     func testQualityPopoverBatchTotalRespectsRowOverrides() {

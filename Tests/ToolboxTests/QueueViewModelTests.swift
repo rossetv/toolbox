@@ -1563,7 +1563,8 @@ final class QueueViewModelTests: XCTestCase {
         XCTAssertEqual(try fileSize(shippedURL), HeavyEnv.heavyBytes,
                        "the user's file must be exactly as it was")
         XCTAssertEqual(model.recompressErrors[job.id],
-                       "Recompress failed — kept your Balanced version")
+                       "Couldn’t compress this PDF safely. Your file is unchanged. "
+                       + "You still have your Balanced version.")
         XCTAssertEqual(model.versions(for: job)?.shipped?.preset, .balanced)
         XCTAssertNil(model.versions(for: job)?.previous, "a failed commit parks nothing")
         // The failure message and the armed state COEXIST: a failed recompress leaves the row's
