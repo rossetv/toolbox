@@ -195,6 +195,12 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "may be larger")
     }
 
+    func testWhereTextIsAddedATotalNotUnderTheSizeNowIsNotCalledSmaller() {
+        var ceiling = file("a", 4_000)
+        ceiling.claims = [.maximumQuality: .atMostBeforeText(4_000_000)]
+        XCTAssertEqual(card(change([ceiling], .maximumQuality), .maximumQuality).difference, "may be larger")
+    }
+
     /// Every kind of file at once, 40 of each.
     func testTwoHundredAndFortyMixedFilesAreTheSameOnBothSides() {
         let kinds: [(Int) -> QualityChange.File] = [
@@ -261,9 +267,10 @@ final class QualityChangeTests: XCTestCase {
         XCTAssertNil(change.disabledReason)
     }
 
-    func testWithOnlyTheUnchangedSizesKnownTheCardAndTheSentenceBothSayNotKnown() {
+    func testWithOnlyTheUnchangedSizesKnownTheCardGivesThoseAndNamesTheRest() {
         let change = change([file("there", quality: .smallestSize), file("unknown")])
-        XCTAssertEqual(card(change).total, "Size not known")
+        XCTAssertEqual(card(change).total, "4 MB")
+        XCTAssertEqual(card(change).difference, "plus 1 not known")
         XCTAssertEqual(change.footer.title, "8 MB → size not known until it's made")
     }
 

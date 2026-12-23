@@ -70,7 +70,7 @@ extension QueueViewModel {
             file.held = held(row, original: job.url)
             file.tried = Set(CompressPreset.allCases.filter { isFutileAttempt(job.id, at: $0) })
             file.isOriginalMissing = isOriginalMissing(for: job)
-            file.original = FileStamp(job.url)
+            lookAtOriginal(of: job)
             // Only the compressing was timed, so a file that is read as well has no honest figure.
             if !effectiveVerbs(for: job.id).ocr, let pages = file.pageCount {
                 file.seconds = measuredPageRate(for: job.id).map { $0 * Double(pages) }
@@ -98,7 +98,7 @@ extension QueueViewModel {
         file.claims = [:]
         guard !file.isOriginalMissing else { return file }
         for quality in CompressPreset.allCases {
-            file.claims[quality] = forecast(for: job, at: quality, original: file.original)
+            file.claims[quality] = forecast(for: job, at: quality)
         }
         return file
     }

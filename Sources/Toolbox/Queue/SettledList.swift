@@ -26,6 +26,8 @@ struct SettledList: Equatable {
         var deliveredBytes: Int?
         /// Nil when the row will not be compressed, or has no estimate.
         var claim: SizeClaim?
+        /// Its estimate is in, with nothing for the chosen quality.
+        var isSizeNotKnown = false
         var compressed = false
         var madeSearchable = false
         var alreadySearchable = false
@@ -485,10 +487,18 @@ struct SettledList: Equatable {
         let claims = ready.compactMap(\.claim)
         var after = SizeTotal()
         for claim in claims { after.add(claim) }
-        guard claims.count == ready.count, saving(before: before, after: after.bytes) != nil else {
-            return "\(QueueByteFormat.string(before)) total"
+        let total = "\(QueueByteFormat.string(before)) total"
+        let unknown = ready.filter(\.isSizeNotKnown).count
+        guard !claims.isEmpty, claims.count + unknown == ready.count else { return total }
+        if unknown > 0 {
+            let known = ready.filter { $0.claim != nil }.compactMap(\.originalBytes).reduce(0, +)
+            return "\(QueueByteFormat.string(known)) \u{2192} \(after.text), \(SizeTotal.leftOut(unknown))"
         }
-        return "\(QueueByteFormat.string(before)) \u{2192} \(after.text)"
+        if saving(before: before, after: after.bytes) != nil {
+            return "\(QueueByteFormat.string(before)) \u{2192} \(after.text)"
+        }
+        // Text goes on top, so a plain total would promise no growth.
+        return after.mayGrow ? after.text : total
     }
 
     // MARK: the next step

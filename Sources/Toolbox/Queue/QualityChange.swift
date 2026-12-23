@@ -31,8 +31,6 @@ struct QualityChange: Equatable, Sendable {
         /// Qualities already tried that made it no smaller.
         var tried: Set<CompressPreset> = []
         var isOriginalMissing = false
-        /// The original as it was when the disk was last looked at.
-        var original: FileStamp?
         /// What making it again is expected to give, at each quality that has an estimate.
         var claims: [CompressPreset: SizeClaim] = [:]
         /// More estimates are still coming.
@@ -157,13 +155,7 @@ struct QualityChange: Equatable, Sendable {
         case .swap: line = ["Ready at once, kept from earlier", replaced].compactMap { $0 }.joined(separator: " · ")
         case .redo:
             let time = file.seconds.map { "about \(duration($0))" }
-            let mayStay: String?
-            switch claim {
-            case .atMost?: mayStay = "may stay as it is"
-            case .atMostBeforeText?: mayStay = "may stay as it is, or grow with its text"
-            case .exact?, .about?, nil: mayStay = nil
-            }
-            let parts = [pages, time, replaced, mayStay].compactMap { $0 }
+            let parts = [pages, time, replaced, claim?.caveat].compactMap { $0 }
             line = parts.isEmpty ? "Made again from your original" : parts.joined(separator: " · ")
         }
         var row = Row(id: file.id, name: file.name, line: line, currentBytes: file.currentBytes,
@@ -223,7 +215,7 @@ struct QualityChange: Equatable, Sendable {
         let difference: String
         if totals.pending > 0 {
             (total, difference) = ("Estimating…", "")
-        } else if totals.unknown > 0, totals.unknown == totals.changing {
+        } else if totals.unknown > 0, totals.unknown == files.count {
             (total, difference) = ("Size not known", "")
         } else if totals.unknown > 0 {
             total = totals.size.text
@@ -235,7 +227,9 @@ struct QualityChange: Equatable, Sendable {
             let gap = abs(totals.size.bytes - now)
             let isLarger = totals.size.bytes > now
             if totals.size.ceilings > 0 {
-                difference = isLarger ? "may be larger"
+                // With text on top, a total no lower than the size now is no reason to say smaller.
+                let mayBeLarger = isLarger || (totals.size.mayGrow && totals.size.bytes == now)
+                difference = mayBeLarger ? "may be larger"
                     : totals.size.isRough ? "may be smaller" : "no larger than now"
             } else if gap * 100 < now {
                 difference = "about the same size"

@@ -440,6 +440,14 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(list.placeDetail, "Your originals stay exactly where they are.")
     }
 
+    /// Text goes on top, so the size the files have now would promise too much.
+    func testFilesThatMayOnlyGrowWithTheirTextAreNotGivenAPlainTotal() {
+        var file = row("a", .ready, 1_000)
+        file.claim = .atMostBeforeText(1_000_000)
+
+        XCTAssertEqual(SettledList(files: [file]).place, "up to about 1 MB")
+    }
+
     func testFilesNotYetReadOfferToFinish() {
         var files = five()
         files[0].standing = .notRead

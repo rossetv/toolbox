@@ -554,15 +554,25 @@ While either is up, drops are refused and files opened from Finder wait. Escape 
 popover line, predicted total and difference, and "Now" or "{n} now". None is picked at first.
 
 Each new size is one of three claims. "≈{size}" is a rough figure, given only while the estimate
-is under 85% of the original. Anything nearer is "≤{original's size}", with "may stay as it is":
-compressing never delivers more than the original, and may gain nothing. Where the run also adds
-text, which goes on top, that is no limit: "≈{original's size}", "may stay as it is, or grow with
-its text"; a locked or limited file gets no text, so its limit holds. A size already made is given
-as it is. A total with a figure in it reads "about {size}", with a ceiling in it "up to {size}",
-with both "up to about {size}". Against a ceiling the card says "may be larger" or "no larger
-than now" instead of a difference, or "may be smaller" with a rough figure in the total. A file with no estimate reads "Not known" and is left out of
-both sides: "plus {n} not known". So does one edited since it was estimated, until it has been
-estimated again. The ready list, its footer and the per-file settings make the same claims.
+is under 85% of the original. Anything nearer is "≤{size}", with "may stay as it is": compressing
+never delivers more than the original, and may gain nothing. The size is the original's, or that
+of a larger file already in use. Where the run also adds text, which goes on top, that is no
+limit: "≈{size}", "may stay as it is, or grow with its text". A locked or limited file gets no
+text, so its limit holds. A size already made is given as it is. A total with a figure in it reads
+"about {size}", with a ceiling in it "up to {size}", with both "up to about {size}". Against a ceiling the card says "may be larger" or "no larger than now"
+instead of a difference, or "may be smaller" with a rough figure in the total; with text to add
+and a total not under the size now, it says "may be larger".
+
+A file with no estimate reads "Not known" and is left out of both sides: "plus {n} not known". A
+card says "Size not known" only when no file's size is known. A file edited since it was estimated
+reads "Not known" too until it has been estimated again; the edit is noticed when a price is asked
+for, when the app comes forward or when a run starts.
+
+The ready list, its footer and the per-file settings make the same claims. A row that may not
+shrink and gets text says "may stay as it is, or grow with its text" on its meta line, and its
+per-file settings say it under the estimate. The footer reads "up to about {size}" when text is
+added and no saving can be promised, and names the files with no estimate after the total of the
+rest.
 
 Below, one row per file: tick, thumbnail, name, what would happen and size now → after. Every
 file starts ticked (shift-click ticks a run; ⌘A all); one file has no tick. More than eight
@@ -670,6 +680,8 @@ stands for.
 | Ready — save destination | "Saving beside the originals ⌄" |
 | Ready — drop hint | "Drop more PDFs anywhere in this window" |
 | Ready — footer note | "Your originals stay exactly where they are." |
+| Ready — footer sizes | "{size} total" / "{size} → {total}" / "up to about {size}" / "{size} → {total}, plus {n} not known" |
+| Ready — row and per-file settings, text to add | "may stay as it is, or grow with its text" |
 | Quality popover — Smallest | "For email limits. Photographs soften." |
 | Quality popover — Balanced | "Indistinguishable on screen." |
 | Quality popover — High quality | "Safe to print at full size." |
@@ -697,6 +709,7 @@ stands for.
 | Change quality — title and buttons | "Change quality" / "Cancel" / "Change {n} files" |
 | Change quality — row lines | "Ready at once, kept from earlier" / "Already {quality}" / "Tried before, can't get any smaller" / "Not ticked, stays {quality}" / "The original was moved or deleted, so this stays as it is" / "… · may stay as it is" / "… · may stay as it is, or grow with its text" |
 | Change quality — sizes | "≈{size}" / "≤{size}" / "Not known" / "Estimating…"; totals "about {size}" / "up to {size}" / "up to about {size}" / "plus {n} not known" |
+| Change quality — cards | "Size not known" / "may be larger" / "may be smaller" / "no larger than now" |
 | Compare — titles | "Which one do you want to keep?" / "Change version" |
 | Compare — what each version is | "Letters stay crisp. The paper turns plain: no grain, stains or shadows." / "A picture of the sheet itself. Best for stamps and signatures." / "The scan as you gave it to Toolbox." ("file" where it is no scan) |
 | Compare — made from an earlier original | "Made from the original before it changed." |

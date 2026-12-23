@@ -146,7 +146,9 @@ final class PopoverLogicTests: XCTestCase {
 
     /// Far down a long list only the chosen quality is priced, which is not the same as not known.
     func testAQualityNotPricedYetShowsADash() {
-        XCTAssertEqual(totals([row([.balanced: .about(200_000)])]), ["—", "about 200 KB", "—"])
+        var alone = row([.balanced: .about(200_000)])
+        alone.isPricedAlone = true
+        XCTAssertEqual(totals([alone]), ["—", "about 200 KB", "—"])
     }
 
     /// A link's own few bytes would make a ceiling of every estimate.

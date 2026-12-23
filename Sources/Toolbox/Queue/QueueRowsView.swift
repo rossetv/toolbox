@@ -941,12 +941,14 @@ struct QueueRowsView: View {
         let isOverridden = model.differsFromBatch(job.id)
         let current = inputBytes.map(QueueByteFormat.string) ?? "—"
         let trailing: RowDescriptor.Trailing
+        var textCaveat: String?
         if !model.effectiveVerbs(for: job.id).compress {
             // No compress leg, so no size-change projection to promise: OCR alone never shrinks a
             // file, and advertising a drop the row will not deliver is dishonest.
             trailing = .sizeColumn(current: current, target: current, sameSize: true)
         } else if let claim = model.forecast(for: job, at: model.effectivePreset(for: job.id)), inputBytes != nil {
             trailing = .sizeColumn(current: current, target: claim.text)
+            textCaveat = claim.textCaveat
         } else {
             trailing = .sizeColumn(current: current, target: "—")
         }
@@ -978,6 +980,7 @@ struct QueueRowsView: View {
             descriptor.meta = "Not started"
             descriptor.spokenState = "Not started"
         }
+        if let textCaveat { descriptor.meta += " \u{00B7} \(textCaveat)" }
         return descriptor
     }
 

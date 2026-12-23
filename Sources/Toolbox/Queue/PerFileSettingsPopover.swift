@@ -57,6 +57,12 @@ struct PerFileSettingsPopover: View {
     private func footer(for job: ToolJob, showsEstimate: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Divider()
+            estimateRow(job, showsEstimate: showsEstimate)
+        }
+    }
+
+    private func estimateRow(_ job: ToolJob, showsEstimate: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 if showsEstimate {
                     (Text("Estimate ").themeFont(.body13)
@@ -73,6 +79,9 @@ struct PerFileSettingsPopover: View {
                     // gear: hidden must also mean unfocusable, not merely unclickable.
                     .disabled(!hasOverride)
                     .accessibilityHidden(!hasOverride)
+            }
+            if showsEstimate, let note = model.forecast(for: job, at: model.effectivePreset(for: job.id))?.textCaveat {
+                Text(note).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
             }
         }
     }
