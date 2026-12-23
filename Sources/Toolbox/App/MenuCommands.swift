@@ -93,11 +93,20 @@ final class AppMenu: ObservableObject {
         if now != file { file = now }
     }
 
-    /// Asks again whether the item applies, and refuses under a file panel, which a shortcut
-    /// would otherwise reach past.
+    /// An alert hangs from its window as a sheet, which `NSApp.modalWindow` does not see.
+    private var isAlertUp: Bool { NSApp.windows.contains { $0.attachedSheet != nil } }
+
+    /// Asks again whether the item applies, and refuses under a file panel or an alert, which a
+    /// shortcut would otherwise reach past.
     private func run(_ item: KeyPath<FileMenu, Bool>, _ action: (QueueViewModel) -> Void) {
-        guard let model, NSApp.modalWindow == nil, current()[keyPath: item] else { return }
+        guard let model, NSApp.modalWindow == nil, !isAlertUp, current()[keyPath: item] else { return }
         action(model)
+    }
+
+    func showAbout(_ show: () -> Void) {
+        guard NSApp.modalWindow == nil, !isAlertUp else { return }
+        WindowSetup.bringBack()
+        show()
     }
 
     func addFiles() {
@@ -127,6 +136,8 @@ final class AppMenu: ObservableObject {
 
     /// The sheet in front closes first: closing the only window quits the app and loses the list.
     func close(window: NSWindow? = NSApp.keyWindow) {
+        // An alert is answered first: closing what is under it would take its question along.
+        guard !isAlertUp else { return }
         if sheetOpen, NSApp.modalWindow == nil {
             closeSheet()
         } else {
@@ -147,8 +158,7 @@ struct ToolboxCommands: Commands {
         // give the app two different About surfaces.
         CommandGroup(replacing: .appInfo) {
             Button("About Toolbox") {
-                WindowSetup.bringBack()
-                showAbout = true
+                menu.showAbout { showAbout = true }
             }
             .disabled(!menu.file.canShowAbout)
             Button("Check for Updates…") {
