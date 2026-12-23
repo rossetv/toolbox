@@ -86,7 +86,7 @@ extension OCREngine: OCRing {}
 
 /// Makes image-only PDFs searchable by adding an invisible Vision text layer (spec §6).
 ///
-/// Per page: pages that already carry extractable text are skipped (`PDFService.pageHasText`);
+/// Per page: pages that already carry text, or a layer of ours, are skipped (`hasText`);
 /// image pages are rendered upright at 300 DPI (**per-page render/release** — one raster resident
 /// at a time, whatever the page count), recognised with `VisionOCR`, and the results handed to
 /// `PDFWriter` to embed. The recognised *text* is not per-page — it accumulates for the whole
@@ -262,7 +262,7 @@ struct OCREngine {
             guard let page = doc.page(at: i) else { throw OCRError.corrupt }
             geometry[i] = PageGeometry(mediaBox: page.bounds(for: .mediaBox), rotation: page.rotation)
 
-            if service.pageHasText(page) {
+            if hasText(page) {
                 skipped += 1                                   // already searchable — leave it (spec §6)
             } else {
                 // A page that cannot be rasterised cannot be recognised, so the file is declined
@@ -314,11 +314,16 @@ struct OCREngine {
         guard !doc.isEncrypted else { throw OCRError.validationFailed }
 
         let unwritable = recognised.unwritablePages
-        let pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
+        var pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
         var geometry: [Int: PageGeometry] = [:]
         var pages: [Int: CGPDFDictionaryRef] = [:]
         for index in pageText.keys {
             guard let page = doc.page(at: index) else { throw OCRError.corrupt }
+            // The target may be a copy that was given the text before: it gets no second layer.
+            guard !hasText(page) else {
+                pageText[index] = nil
+                continue
+            }
             geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox),
                                            rotation: page.rotation)
             pages[index] = page.pageRef?.dictionary
@@ -347,6 +352,24 @@ struct OCREngine {
         sound = true
     }
 
+    private func hasText(_ page: PDFPage) -> Bool {
+        service.pageHasText(page) || Self.hasTextLayer(page)
+    }
+
+    /// Whether the page already draws a layer of ours, by the name `PDFWriter` gives its font.
+    /// `page.string` leaves out words outside the crop box, so it cannot tell.
+    private static func hasTextLayer(_ page: PDFPage) -> Bool {
+        var contents: CGPDFArrayRef?
+        var stream: CGPDFStreamRef?
+        var format = CGPDFDataFormat.raw
+        guard let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetArray(dictionary, "Contents", &contents), let contents,
+              CGPDFArrayGetStream(contents, CGPDFArrayGetCount(contents) - 1, &stream), let stream,
+              // Ours says only how long it is, so no packed stream is ever unpacked here.
+              let entries = CGPDFStreamGetDictionary(stream), CGPDFDictionaryGetCount(entries) == 1,
+              let data = CGPDFStreamCopyData(stream, &format) else { return false }
+        return (data as Data).range(of: Data("/PDFTBox".utf8)) != nil
+    }
 
     /// OCR-specific fail-loud net, run before the output is ever placed.
     ///
@@ -370,10 +393,22 @@ struct OCREngine {
         for i in textPages.sorted() {
             guard let page = result.page(at: i) else { throw OCRError.validationFailed }
             _ = try service.render(page, maxDimension: 200)      // per-page render, then released
-            guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if service.pageHasText(page) { continue }
+            // The words may all lie outside the crop box. Text the target already had out there
+            // proves nothing, so the whole sheet must read differently from the target's.
+            guard let after = Self.wholeSheetText(of: output, page: i),
+                  let before = Self.wholeSheetText(of: input, page: i), after != before else {
                 throw OCRError.validationFailed
             }
         }
+    }
+
+    /// All the text on a page, cropped away or not. The file is opened afresh: a page goes on
+    /// answering with the text it first read, and the widened crop box must never be saved.
+    private static func wholeSheetText(of url: URL, page index: Int) -> String? {
+        guard let page = PDFDocument.inPageOrder(url, page: index)?.page(at: index) else { return nil }
+        page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+        return (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Byte-compares `input` against the head of `output` in bounded chunks — never loads either

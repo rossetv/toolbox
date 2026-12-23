@@ -588,8 +588,63 @@ extension OCREngineTests {
         XCTAssertEqual(result.page(at: 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", "")
     }
 
-    private static func recognised(_ runs: [String]) -> RecognisedDocument {
-        let boxes = runs.map { PositionedText(text: $0, boundingBox: .zero) }
+    // MARK: pages that have their text, and words outside the crop
+
+    func testTextIsAddedToAPageOnceWhereverThePageIsCropped() throws {
+        for crop in ["[0 0 300 300]", "[0 0 300 100]"] {
+            let once = try addText(to: Self.blankPage(crop: crop))
+            let twice = once.deletingLastPathComponent().appendingPathComponent("twice.pdf")
+
+            try OCREngine().append(Self.recognised(["Invoice"], box: Self.upperHalf), to: once, output: twice)
+
+            XCTAssertEqual(try Self.wholeText(of: twice).components(separatedBy: "Invoice").count, 2, crop)
+        }
+    }
+
+    func testWordsOutsideTheCropAreAddedAndTheFileKeepsItsCrop() throws {
+        let output = try addText(to: Self.blankPage(crop: "[0 0 300 100]"))
+
+        XCTAssertEqual(try Self.wholeText(of: output), "Invoice")
+        XCTAssertEqual(PDFDocument(url: output)?.page(at: 0)?.bounds(for: .cropBox).height, 100)
+    }
+
+    func testAPageWhoseAddedWordsAreAllCroppedAwayCountsAsSearchable() async throws {
+        let output = try addText(to: Self.blankPage(crop: "[0 0 300 100]"))
+
+        let again = try await OCREngine().recognise(output, options: OCROptions()) { _ in }
+
+        XCTAssertEqual(again.outcome, .alreadySearchable)
+    }
+
+    func testTextThatWasAlreadyOutsideTheCropDoesNotProveTheLayerLanded() throws {
+        let input = try addText(to: Self.blankPage(crop: "[0 0 300 100]"))
+        let output = input.deletingLastPathComponent().appendingPathComponent("unchanged.pdf")
+        try FileManager.default.copyItem(at: input, to: output)
+
+        XCTAssertThrowsError(try OCREngine().validateOCROutput(XCTUnwrap(PDFDocument(url: output)),
+                                                               input: input, output: output, textPages: [0]))
+    }
+
+    /// Above the 100-point crop the tests put on a 300-point page.
+    private static let upperHalf = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1)
+
+    private static func blankPage(crop: String) throws -> Data {
+        var pdf = RevisedPDF()
+        try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                     (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                     (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox \(crop) >>")],
+                    root: 1)
+        return pdf.data
+    }
+
+    private static func wholeText(of url: URL) throws -> String {
+        let page = try XCTUnwrap(PDFDocument(url: url)?.page(at: 0))
+        page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+        return (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func recognised(_ runs: [String], box: CGRect = .zero) -> RecognisedDocument {
+        let boxes = runs.map { PositionedText(text: $0, boundingBox: box) }
         return RecognisedDocument(pageText: [0: boxes], geometry: [:], pagesRecognised: 1,
                                   pagesSkipped: 0, pageCount: 1)
     }
