@@ -345,6 +345,12 @@ private struct Squares {
             before.depths[square] > limit
                 && left(square) < before.depths[square] * OutputValidator.minRetainedInk
         }
+        /// Whether a square touches nothing about as dark that is still there. Beside what stays, it may
+        /// be the soft edge of a photo or a line, drawn again a little sharper.
+        func standsClear(_ square: Int) -> Bool {
+            let brightest = levels[square] + leastRise
+            return !neighbours(of: square).contains { output.levels[$0] < brightest }
+        }
         for start in gone.indices where gone[start] {
             var pending = [start], patch = Set([start]), around = Set<Int>()
             gone[start] = false
@@ -357,7 +363,7 @@ private struct Squares {
                     pending.append(next)
                 }
             }
-            guard patch.count >= Self.smallestMark else { continue }
+            guard patch.filter(standsClear).count >= Self.smallestMark else { continue }
             let had = patch.reduce(0) { $0 + before.depths[$1] }
             // The mark may have moved or blurred into the squares around it, so what they gained
             // counts. What they had is other ink, such as the line a signature stands on.

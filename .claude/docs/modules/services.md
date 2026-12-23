@@ -80,13 +80,16 @@ output re-validation, and the hand-written PDF incremental-update writer. Both
   - A page is refused when something drawn on it is **gone**, never when it is paler
     (`Squares.haveLostAMark`): connected squares darker than the paper on both sides of
     them keep under 30% of that depth. Ink beside a mark that was never at risk, such as the
-    line under a signature, does not count as kept.
+    line under a signature, does not count as kept. At least five of the squares must also
+    touch nothing about as dark that stays, or the soft edge of a photo that is drawn again
+    would count as lost.
   - Both checks see only what is inside the crop box, since Ghostscript drops the rest.
   - These losses still pass: marks under 12 levels (more on grainy paper) or smaller than
-    five touching squares; faint marks within text or on a signing line; very pale or fine
-    ruled, squared or dotted paper; blocks over about seven inches both ways; bands that
-    touch the page's edge; white words on a dark page or title bar; and pale colour on
-    tinted paper of the same darkest channel, such as light blue on manila.
+    five touching squares; marks with little of them clear of the text or the signing line
+    they lie on; very pale or fine ruled, squared or dotted paper; blocks over about seven
+    inches both ways; bands that touch the page's edge; white words on a dark page or title
+    bar; and pale colour on tinted paper of the same darkest channel, such as light blue on
+    manila.
   - Three pages are sampled, so a cause on any page must be stopped where it arises, as
     `BilevelScan` does for pale marks.
 - `PDFWriter.appendTextLayer` never rewrites the original bytes — it only appends new

@@ -378,12 +378,38 @@ final class OutputValidatorTests: XCTestCase {
         let strokes = (0..<5).map { Mark(CGRect(x: 200 + $0 * 12, y: 280, width: 4, height: 52), 40) }
         let words = (0..<8).map { Mark(CGRect(x: 100 + $0 * 40, y: 212, width: 28, height: 8), 40) }
         let box = Mark(CGRect(x: 88, y: 200, width: 328, height: 32), 225)
-        for (what, marks, left) in [("signature", [line] + strokes, [line]), ("box", [box] + words, words)] {
+        // Each square of this stroke is close to a bullet or to a square that is.
+        let bullets = (0..<6).map { Mark(CGRect(x: 104, y: 100 + $0 * 24, width: 8, height: 8), 40) }
+        let stroke = Mark(CGRect(x: 100, y: 100, width: 4, height: 136), 60)
+        let cases = [("signature", [line] + strokes, [line]), ("box", [box] + words, words),
+                     ("stroke", [stroke] + bullets, bullets)]
+        for (what, marks, left) in cases {
             let input = try Self.scanPDF(paper: 255, marks: Self.lines + marks)
             XCTAssertTrue(try validator.validate(input: input, output: input), what)
             XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(paper: 255, marks: Self.lines + left)),
                            what)
         }
+    }
+
+    /// Drawn again, the soft edge of a photo is sharper, and the squares it runs through get brighter.
+    func testAPhotoWithMarginsMayBeDrawnAgain() throws {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let photo = try XCTUnwrap(CGContext(data: nil, width: 1700, height: 2200, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let colours = [CGColor(red: 0.85, green: 0.35, blue: 0.2, alpha: 1),
+                       CGColor(red: 0.15, green: 0.4, blue: 0.75, alpha: 1)]
+        let gradient = try XCTUnwrap(CGGradient(colorsSpace: space, colors: colours as CFArray, locations: nil))
+        photo.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 1700, y: 2200), options: [])
+
+        let input = try Fixtures.uniqueURL("photo.pdf"), output = try Fixtures.uniqueURL("drawn-again.pdf")
+        var page = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+        let context = try XCTUnwrap(CGContext(input as CFURL, mediaBox: &page, nil))
+        context.beginPDFPage(nil)
+        context.draw(try XCTUnwrap(photo.makeImage()), in: page.insetBy(dx: 36, dy: 36))
+        context.endPDFPage()
+        context.closePDF()
+        try TestSupport.tinyValidPDF(matching: input, maxDimension: 842 / 72 * 200).write(to: output)
+        XCTAssertTrue(try validator.validate(input: input, output: output))
     }
 
     private static func cropped(to area: CGRect, rotation: Int, marks: [Mark]) throws -> URL {
