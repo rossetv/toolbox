@@ -161,6 +161,14 @@ final class BilevelScanTests: XCTestCase {
             ("a grainy stamp close to the threshold", 236, 18, Self.grey(137), { x, y in
                 (300..<500).contains(x) && (680..<740).contains(y)
             }),
+            ("a bar down the page's edge", 244, 2, Self.grey(222), { x, _ in x < 40 }),
+            ("a line in the margin that stops short of a corner", 244, 2, pencil, { x, y in
+                (40..<44).contains(x) && y > 36
+            }),
+            ("a tinted half of a page, with text past it", 248, 2, Self.grey(230), { _, y in y < 470 }),
+            ("a tinted panel that holds all the text", 248, 2, Self.grey(230), { x, y in
+                (60..<840).contains(x) && (60..<700).contains(y)
+            }),
             ("a stamp on pure white paper", 255, 0, pencil, { x, y in
                 (300..<500).contains(x) && (680..<700).contains(y)
             }),
@@ -170,6 +178,24 @@ final class BilevelScanTests: XCTestCase {
             XCTAssertTrue(BilevelScan.isNearBilevel(image), "\(mark.name): the page as a whole must look two-tone")
             XCTAssertNil(BilevelScan.binarise(image), "\(mark.name) would be erased")
         }
+    }
+
+    /// The light part would be a scanner's lid beside a smaller sheet if nothing lay on it.
+    func testASignatureOnTheLightPartOfAPageIsNotBinarised() throws {
+        func page(signed: Bool) throws -> CGImage {
+            try scan(paper: 250, grain: 2) { x, y in
+                if signed, (300..<600).contains(x), (740..<752).contains(y) { return Self.grey(205) }
+                return y < 640 ? Self.grey(238) : nil
+            }
+        }
+        XCTAssertNotNil(BilevelScan.binarise(try page(signed: false)), "a sheet shorter than the lid")
+        XCTAssertNil(BilevelScan.binarise(try page(signed: true)), "the signature would be erased")
+    }
+
+    /// So would the rest of the page be, but a sheet that small is as likely a tinted heading.
+    func testATintedHeadingOverABlankPageIsNotBinarised() throws {
+        let image = try scan(paper: 250, grain: 2, height: 1400) { _, y in y < 580 ? Self.grey(236) : nil }
+        XCTAssertNil(BilevelScan.binarise(image))
     }
 
     /// Single-spaced text leaves hardly any blank paper around a mark, wherever its lines fall.
@@ -222,9 +248,11 @@ final class BilevelScanTests: XCTestCase {
                 y > 560 && y % 80 < 30 ? Self.grey(241) : nil
             }),
             ("soft shading toward one side", 244, 2, 900, 300, { x, _ in x < 260 ? Self.grey(218 + x / 10) : nil }),
+            ("a shadow that fades from the edge", 244, 2, 900, 300, { x, _ in x < 104 ? Self.grey(219 + x / 4) : nil }),
             ("the line where the sheet ends", 244, 2, 900, 300, { x, _ in
                 (40..<44).contains(x) ? Self.grey(180) : nil
             }),
+            ("a sheet narrower than the scanner's lid", 236, 2, 900, 300, { x, _ in x >= 850 ? Self.grey(248) : nil }),
             ("a slightly turned sheet on a white page", 236, 2, 900, 300, { x, y in
                 let inset = [x - y / 40, y + x / 40 - 22, 899 - x + y / 40 - 22, 899 - y - x / 40].min() ?? 0
                 return inset < 50 ? Self.grey(255) : nil
@@ -236,20 +264,20 @@ final class BilevelScanTests: XCTestCase {
         }
     }
 
-    /// Up to three inches square, laid out in pixels of 300 dpi: lines of black bars in the upper half,
+    /// Three inches square or so, laid out in pixels of 300 dpi: lines of black bars at the top,
     /// `extra` over the paper, and grain of four pixels and up to `grain` levels on all but ink and pure
     /// white.
-    private func scan(paper: Int, grain: Int, width: Int = 900, dpi: Int = 300,
+    private func scan(paper: Int, grain: Int, width: Int = 900, height: Int = 900, dpi: Int = 300,
                       _ extra: (Int, Int) -> Colour?) throws -> CGImage {
         var rng = Fixtures.RNG()
         let grains = (0..<225 * 225).map { _ in Int((rng.next() * 2 - 1) * Double(grain)) }
         let scale = dpi / 300
-        return try TestImages.rgb(width: width * scale, height: 900 * scale) { column, row in
+        return try TestImages.rgb(width: width * scale, height: height * scale) { column, row in
             let x = column / scale, y = row / scale
             if (90..<540).contains(y), y % 75 < 30, (80..<820).contains(x), x % 24 < 8 { return Self.grey(20) }
             let (r, g, b) = extra(x, y) ?? Self.grey(paper)
             if min(r, g, b) == 255 || max(r, g, b) == 20 { return (r, g, b) }
-            let speck = grains[y / 4 * 225 + x / 4]
+            let speck = grains[(y / 4 * 225 + x / 4) % grains.count]
             return (r + speck, g + speck, b + speck)
         }
     }

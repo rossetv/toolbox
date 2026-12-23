@@ -235,7 +235,7 @@ private struct PaleMarks {
     private static let speckledShare = 1.0 / 3
     /// Fewest touching cells that make a mark. A speck of dust can touch four, at a corner.
     private static let smallestMark = 5
-    /// Averages from which a cell can be the blank white around a scan, with the noise JPEG leaves there.
+    /// The average from which what surrounds a scan is a white page, with the noise JPEG leaves there.
     private static let white = 252.0
     /// The outer cells of a page, a quarter of an inch, where the edge of the sheet can show as a line.
     private static let sheetEdge = 5
@@ -243,6 +243,8 @@ private struct PaleMarks {
     private let columns: Int, rows: Int
     /// The average of each cell's pixels clear of ink, and the share of a whole cell they make up.
     private var level: [Double], clear: [Double]
+    /// The same average for each quarter of each cell: upper left, upper right, lower left, lower right.
+    private var quarterLevel: [Double]
     /// The average of all of each cell's pixels that turned white, and the share that turned black.
     private var white: [Double], black: [Double]
     private let threshold: Double
@@ -294,6 +296,7 @@ private struct PaleMarks {
 
         level = [Double](repeating: 0, count: columns * rows)
         clear = level
+        quarterLevel = quarters.map { $0.count > 0 ? Double($0.sum) / Double($0.count) : 255 }
         white = level
         black = level
         var spreads: [Double] = []
@@ -367,41 +370,98 @@ private struct PaleMarks {
         return brightest
     }
 
-    /// The pure white around a scan placed on a larger page, with the cells its edge runs through. None
-    /// when there is ink on that white, as it is then the paper itself.
+    /// The blank surface around a scan's sheet, lighter than the sheet, with the cells its edge runs
+    /// through: the white of a larger page, or a scanner's lid. None when anything lies on it, as it is
+    /// then paper itself, and none when the sheet may be a tinted area of a lighter page.
     private func beyondTheSheet() -> [Bool] {
-        var beyond = [Bool](repeating: false, count: level.count)
-        let isPaper = level.indices.contains {
-            black[$0] > 0 && clear[$0] >= 2 * Self.clearShare && level[$0] >= Self.white
-        }
-        guard !isPaper else { return beyond }
-        var found = level.indices.filter { cell in
+        let none = [Bool](repeating: false, count: level.count)
+        let besideInk = level.indices.filter { black[$0] > 0 && clear[$0] >= 2 * Self.clearShare }
+        guard !besideInk.isEmpty else { return none }
+        let paper = besideInk.map { level[$0] }.sorted()[besideInk.count / 2]
+        let lighter = paper + max(Self.depth, grainLimit)
+        guard besideInk.filter({ level[$0] > lighter }).count < Self.smallestMark else { return none }
+
+        func isAtPageEdge(_ cell: Int) -> Bool {
             let column = cell % columns, row = cell / columns
-            return (column == 0 || row == 0 || column == columns - 1 || row == rows - 1) && level[cell] >= Self.white
+            return column == 0 || row == 0 || column == columns - 1 || row == rows - 1
         }
-        for cell in found { beyond[cell] = true }
-        var next = 0
-        while next < found.count {
-            for cell in around(found[next]) where !beyond[cell] && level[cell] >= Self.white {
-                beyond[cell] = true
-                found.append(cell)
+        /// The cells that touch those of `found`, one after another, for which `belongs` holds.
+        func spread(from found: [Int], _ seen: inout [Bool], _ belongs: (Int) -> Bool) -> [Int] {
+            var found = found, next = 0
+            for cell in found { seen[cell] = true }
+            while next < found.count {
+                for cell in around(found[next]) where !seen[cell] && belongs(cell) {
+                    seen[cell] = true
+                    found.append(cell)
+                }
+                next += 1
             }
-            next += 1
+            return found
         }
-        for cell in found { for edge in around(cell) { beyond[edge] = true } }
+        var beyond = none
+        let blank = spread(from: level.indices.filter { isAtPageEdge($0) && level[$0] > lighter }, &beyond) {
+            level[$0] > lighter
+        }
+        guard !blank.isEmpty else { return none }
+
+        // Only the sheet may be left, in one piece.
+        var seen = beyond, pieces: [[Int]] = []
+        for cell in level.indices where !seen[cell] {
+            let piece = spread(from: [cell], &seen) { _ in true }
+            if piece.count >= Self.smallestMark { pieces.append(piece) }
+        }
+        guard pieces.count == 1 else { return none }
+        let isWhite = blank.map { level[$0] }.reduce(0, +) / Double(blank.count) >= Self.white
+        let isMostOfThePage = pieces[0].count * 2 > level.count && pieces[0].contains(where: isAtPageEdge)
+        guard isWhite || isMostOfThePage else { return none }
+        for cell in blank { for edge in around(cell) { beyond[edge] = true } }
         return beyond
     }
 
-    /// Takes out a line or a shadow that runs along most of one side of the page: the sheet's own edge.
+    /// Takes out what runs unbroken along the whole of one side of the page, close to it, and is either
+    /// a thin line, the sheet's own edge, or a shadow that fades inwards.
     private func clearSheetEdges(_ marked: inout [Bool]) {
-        func clear(_ band: Range<Int>, along length: Int, _ cell: (Int, Int) -> Int) {
-            let hits = (0..<length).filter { place in band.contains { marked[cell($0, place)] } }
-            guard hits.count * 2 > length else { return }
-            for place in hits { for line in band { marked[cell(line, place)] = false } }
+        /// - Parameters:
+        ///   - across: how far apart in a cell the two quarters are that lie side by side across the line.
+        ///   - cell: the cell of a line of the band at a place along it.
+        func takeOut(_ band: Range<Int>, of lines: Int, along length: Int, across: Int, _ cell: (Int, Int) -> Int) {
+            let isFirst = band.lowerBound == 0
+            let outward = isFirst ? Array(band) : band.reversed()
+            let further = (1...Self.reach).map { outward[outward.count - 1] + (isFirst ? $0 : -$0) }
+                .filter { (0..<lines).contains($0) }
+            let limit = max(Self.depth, grainLimit)
+            let found = (0..<length).filter { place in
+                let cells = outward.map { cell($0, place) }
+                guard cells.contains(where: { marked[$0] }) else { return false }
+                // As far as the text, whose cells are not whole.
+                let inner = further.map { cell($0, place) }.prefix { clear[$0] == 1 }
+                let paper = (cells + inner).map { level[$0] }.max() ?? 0
+                func halves(_ cells: [Int]) -> [Double] {
+                    cells.flatMap { cell in
+                        (isFirst ? [0, across] : [across, 0]).map {
+                            (quarterLevel[cell * 4 + $0] + quarterLevel[cell * 4 + $0 + 3 - across]) / 2
+                        }
+                    }
+                }
+                // A line is at most two half cells wide, some four points. More is a bar that someone drew.
+                if halves(cells).filter({ $0 < paper - limit }).count <= 2 { return true }
+                // The edge of a bar is one step, at most split over two half cells.
+                // A last cell cut short by the page can have an empty half, which reads 255.
+                let steps = halves(cells + inner).drop { $0 == 255 }
+                let depth = paper - (steps.first ?? paper)
+                return depth > limit && zip(steps, steps.dropFirst()).allSatisfy { abs($1 - $0) < depth / 3 + grainLimit / 2 }
+            }
+            guard let first = found.first, let last = found.last, first <= 1, last >= length - 2,
+                  found.count * 10 >= length * 9 else { return }
+            for place in found { for line in band { marked[cell(line, place)] = false } }
         }
         let wide = min(Self.sheetEdge, columns), high = min(Self.sheetEdge, rows)
-        for band in [0..<wide, columns - wide..<columns] { clear(band, along: rows) { $1 * columns + $0 } }
-        for band in [0..<high, rows - high..<rows] { clear(band, along: columns) { $0 * columns + $1 } }
+        for band in [0..<wide, columns - wide..<columns] {
+            takeOut(band, of: columns, along: rows, across: 1) { $1 * columns + $0 }
+        }
+        for band in [0..<high, rows - high..<rows] {
+            takeOut(band, of: rows, along: columns, across: 2) { $0 * columns + $1 }
+        }
     }
 
     private func around(_ cell: Int) -> [Int] {
