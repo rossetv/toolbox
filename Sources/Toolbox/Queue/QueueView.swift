@@ -141,7 +141,7 @@ struct QueueView: View {
         .overlay {
             if let sheet = activeSheet {
                 ZStack {
-                    if !sheet.fillsWindow { Color.black.opacity(0.22).ignoresSafeArea() }
+                    if !sheet.fillsWindow { Color.black.opacity(Self.sheetDim).ignoresSafeArea() }
                     sheetContent(sheet)
                         .id(sheet.id)
                         .transition(.identity)
@@ -174,7 +174,8 @@ struct QueueView: View {
         }
         .onChange(of: activeSheet, initial: true) { _, sheet in
             AppMenu.shared.follow(sheetOpen: sheet != nil, closeSheet: { activeSheet = nil },
-                                  showRecentBatches: { activeSheet = .recentBatches })
+                                  showRecentBatches: { activeSheet = .recentBatches },
+                                  changeQuality: { activeSheet = .changeQuality })
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.lookForReturnedFiles()
@@ -316,6 +317,8 @@ struct QueueView: View {
         if hasCleanPending, !hasFailed, !hasUnresolvedProblem { return .ready }
         return (hasFailed || hasUnresolvedProblem) ? .problems : .finished
     }
+
+    static let sheetDim = 0.22
 
     /// The rows area's opacity while the Quality or OCR popover is open (spec §7, DESIGN.md §9
     /// 04/04b — "the queue behind dims to 40% while open"; the handoff HTML dims the rows list

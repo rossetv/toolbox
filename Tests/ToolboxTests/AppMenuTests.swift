@@ -59,6 +59,34 @@ final class AppMenuTests: XCTestCase {
         XCTAssertFalse(file.canStart)
         XCTAssertFalse(file.canClear)
         XCTAssertFalse(file.canShowRecentBatches)
+        XCTAssertFalse(file.canShowAbout)
+        XCTAssertTrue(menu(model).canShowAbout)
+    }
+
+    func testChangeQualityIsOnlyOfferedOnAFinishedListWithNoSheetOverIt() async throws {
+        let (model, _) = makeModel()
+        try addFile(to: model)
+        let appMenu = AppMenu(openedFiles: OpenedFiles())
+        appMenu.connect(model, UpdateChecker())
+        var opened = 0
+        func follow(sheetOpen: Bool) {
+            appMenu.follow(sheetOpen: sheetOpen, closeSheet: {}, showRecentBatches: {},
+                           changeQuality: { opened += 1 })
+        }
+        follow(sheetOpen: false)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 0, "nothing is compressed yet")
+
+        model.compress()
+        try await waitUntil(timeout: 5) { !model.isRunning && appMenu.file.canChangeQuality }
+
+        follow(sheetOpen: true)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 0)
+
+        follow(sheetOpen: false)
+        appMenu.changeQuality()
+        XCTAssertEqual(opened, 1)
     }
 
     func testASheetKeepsCancelFromStoppingTheRunBehindIt() async throws {
@@ -84,13 +112,15 @@ final class AppMenuTests: XCTestCase {
         let menu = AppMenu(openedFiles: OpenedFiles())
         let window = ClosableWindow()
         var sheetCloses = 0
-        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.follow(sheetOpen: true, closeSheet: { sheetCloses += 1 }, showRecentBatches: {},
+                    changeQuality: {})
 
         menu.close(window: window)
         XCTAssertEqual(sheetCloses, 1)
         XCTAssertEqual(window.closes, 0, "closing the window quits the app and loses the list")
 
-        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {})
+        menu.follow(sheetOpen: false, closeSheet: { sheetCloses += 1 }, showRecentBatches: {},
+                    changeQuality: {})
         menu.close(window: window)
         XCTAssertEqual(sheetCloses, 1)
         XCTAssertEqual(window.closes, 1)

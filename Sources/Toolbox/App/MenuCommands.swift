@@ -16,18 +16,23 @@ struct FileMenu: Equatable {
     var canCancel = false
     var canClear = false
     var canShowRecentBatches = false
+    var canChangeQuality = false
+    var canShowAbout = false
     var canClose = false
 
     init() {}
 
     @MainActor
     init(model: QueueViewModel, sheetOpen: Bool, isMinimised: Bool = false) {
+        let isRedoing = model.isRebuildingVersion || model.isPuttingKeptVersionsBack
         canAdd = !sheetOpen
         canStart = !sheetOpen && model.canStart
-        canCancel = !sheetOpen
-            && (model.isRunning || model.isRebuildingVersion || model.isPuttingKeptVersionsBack)
+        canCancel = !sheetOpen && (model.isRunning || isRedoing)
         canClear = !sheetOpen && model.canClearList
         canShowRecentBatches = !sheetOpen
+        canChangeQuality = !sheetOpen && !model.isRunning && !isRedoing
+            && model.settled.offersChangeQuality
+        canShowAbout = !sheetOpen
         canClose = !isMinimised
     }
 }
@@ -41,13 +46,14 @@ final class AppMenu: ObservableObject {
     /// Published only when an item really changes, so progress does not rebuild the menu bar.
     @Published private(set) var file = FileMenu()
     @Published private(set) var updateChecker: UpdateChecker?
+    @Published private(set) var sheetOpen = false
 
     private let openedFiles: OpenedFiles
     private weak var model: QueueViewModel?
     private var changes: AnyCancellable?
-    private var sheetOpen = false
     private var closeSheet: () -> Void = {}
     private var openRecentBatches: () -> Void = {}
+    private var openChangeQuality: () -> Void = {}
 
     init(openedFiles: OpenedFiles = .shared) { self.openedFiles = openedFiles }
 
@@ -65,10 +71,12 @@ final class AppMenu: ObservableObject {
     }
 
     /// Told by the queue screen, which alone knows its sheets.
-    func follow(sheetOpen: Bool, closeSheet: @escaping () -> Void, showRecentBatches: @escaping () -> Void) {
+    func follow(sheetOpen: Bool, closeSheet: @escaping () -> Void, showRecentBatches: @escaping () -> Void,
+                changeQuality: @escaping () -> Void) {
         self.sheetOpen = sheetOpen
         self.closeSheet = closeSheet
         openRecentBatches = showRecentBatches
+        openChangeQuality = changeQuality
         // Files opened from Finder wait for the same sheets.
         openedFiles.sheetOpen = sheetOpen
         refresh()
@@ -110,6 +118,13 @@ final class AppMenu: ObservableObject {
         }
     }
 
+    func changeQuality() {
+        run(\.canChangeQuality) { _ in
+            WindowSetup.bringBack()
+            openChangeQuality()
+        }
+    }
+
     /// The sheet in front closes first: closing the only window quits the app and loses the list.
     func close(window: NSWindow? = NSApp.keyWindow) {
         if sheetOpen, NSApp.modalWindow == nil {
@@ -135,6 +150,7 @@ struct ToolboxCommands: Commands {
                 WindowSetup.bringBack()
                 showAbout = true
             }
+            .disabled(!menu.file.canShowAbout)
             Button("Check for Updates…") {
                 if let updateChecker = menu.updateChecker { Self.checkForUpdates(updateChecker) }
             }
@@ -147,6 +163,8 @@ struct ToolboxCommands: Commands {
             item("Cancel", ".", enabled: menu.file.canCancel, action: menu.cancel)
             item("Clear List", "k", modifiers: [.command, .shift], enabled: menu.file.canClear,
                  action: menu.clearList)
+            Button("Change Quality\u{2026}") { menu.changeQuality() }
+                .disabled(!menu.file.canChangeQuality)
             Divider()
             item("Recent Batches", "y", enabled: menu.file.canShowRecentBatches,
                  action: menu.showRecentBatches)
