@@ -82,9 +82,13 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     private let quit: @MainActor () -> Void
     private let later: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     private let leaveDock: @MainActor () -> Void
+    private let noneRunning: @MainActor () -> Bool
+    private let startOwn: @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Void
     private var waiting: [URL] = []
     private var passed: Set<URL> = []
     private var hasTold = false
+    /// Stays true: the copy this one then starts is running, but later files must not go to the old path.
+    private var firstHasQuit = false
 
     init(running: Running, version: String?,
          leaveDock: @escaping @MainActor () -> Void = { NSApp.setActivationPolicy(.accessory) },
@@ -92,6 +96,10 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
          quit: @escaping @MainActor () -> Void = { exit(0) },
          later: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, block in
              DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { block() } }
+         },
+         noneRunning: @escaping @MainActor () -> Bool = SecondCopy.noCopyIsRunning,
+         startOwn: @escaping @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Void = {
+             SecondCopy.send($0, to: Bundle.main.bundleURL, asNewInstance: true, answer: $1)
          }) {
         self.running = running
         self.version = version
@@ -99,6 +107,14 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         self.tell = tell
         self.quit = quit
         self.later = later
+        self.noneRunning = noneRunning
+        self.startOwn = startOwn
+    }
+
+    private static func noCopyIsRunning() -> Bool {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        return runningCopy(among: apps.map { ($0.processIdentifier, $0.activationPolicy) },
+                           me: ProcessInfo.processInfo.processIdentifier) == nil
     }
 
     /// The copy to yield to: the earliest launched, so no two later ones pick each other. Not one
@@ -138,20 +154,30 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         let files = waiting.filter { passed.insert($0).inserted }
         waiting = []
         guard !files.isEmpty else { return finish(lost: 0) }
-        guard running.takesFiles else { return finish(lost: files.count) }
+        firstHasQuit = firstHasQuit || noneRunning()
+        guard firstHasQuit || running.takesFiles else {
+            // Opened again, a file that did not get through is tried and said again.
+            passed.subtract(files)
+            return finish(lost: files.count)
+        }
         var answered = false
         let answer: @MainActor (Bool, Bool) -> Void = { delivered, timedOut in
             guard !answered else { return }
             answered = true
             // More may have been opened while these were on their way.
-            if delivered { self.handOver() } else { self.finish(lost: files.count, mayArrive: timedOut) }
+            if delivered { return self.handOver() }
+            // Not after a timeout: the files may still arrive, and would be in the list twice.
+            if !timedOut { self.passed.subtract(files) }
+            self.finish(lost: files.count, mayArrive: timedOut)
         }
         later(Self.limit) { answer(false, true) }
-        running.open(files) { answer($0, false) }
+        let open = firstHasQuit ? startOwn : running.open
+        open(files) { answer($0, false) }
     }
 
     private func finish(lost: Int, mayArrive: Bool = false) {
-        let otherVersion = ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
+        let otherVersion = firstHasQuit ? nil
+            : ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
         var notice = hasTold ? nil : otherVersion
         if lost > 0 {
             let (files, was, them) = lost == 1 ? ("Your PDF", "was", "it") : ("Your PDFs", "were", "them")
@@ -167,18 +193,21 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
             tell(notice.title, notice.detail)
             running.bringForward()
         }
-        // The notice runs the event loop, so more may have been opened under it. Only files not yet
-        // tried lead to another notice, so this ends.
+        // The notice runs the event loop, so more may have been opened under it. Each further notice
+        // takes files opened since the last, so this ends.
         if waiting.isEmpty { quit() } else { handOver() }
     }
 
     /// Hands `files` to the copy at `app`, and answers whether a copy other than this one got them.
-    static func send(_ files: [URL], to app: URL?, answer: @escaping @MainActor (Bool) -> Void) {
+    static func send(_ files: [URL], to app: URL?, asNewInstance: Bool = false,
+                     answer: @escaping @MainActor (Bool) -> Void) {
         guard let app else { return answer(false) }
         let configuration = NSWorkspace.OpenConfiguration()
         // Otherwise any running app with this bundle id may be given them, this one included.
         configuration.allowsRunningApplicationSubstitution = false
         configuration.addsToRecentItems = false
+        // To the app this copy runs from, they would otherwise come back here.
+        configuration.createsNewApplicationInstance = asNewInstance
         let me = ProcessInfo.processInfo.processIdentifier
         NSWorkspace.shared.open(files, withApplicationAt: app, configuration: configuration) { opened, error in
             let delivered = error == nil && opened != nil && opened?.processIdentifier != me
@@ -191,6 +220,9 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
+        // Asking for the front may be refused, and with no Dock icon a hidden notice cannot be found.
+        alert.window.level = .floating
+        alert.window.orderFrontRegardless()
         alert.runModal()
     }
 }

@@ -8,6 +8,11 @@
 import XCTest
 @testable import Toolbox
 
+/// Fails the test, rather than crashing the run, when there is nothing to take.
+private func takeFirst<T>(_ list: inout [T]) throws -> T {
+    try XCTUnwrap(list.isEmpty ? nil : list.removeFirst())
+}
+
 @MainActor
 final class OpenedFilesTests: XCTestCase {
 
@@ -63,7 +68,7 @@ final class OpenedFilesTests: XCTestCase {
         XCTAssertEqual(NSApp.windows.filter(\.isVisible), shown)
     }
 
-    func testFilesOpenedUnderASheetWaitForItToClose() {
+    func testFilesOpenedUnderASheetWaitForItToClose() throws {
         let files = makeFiles()
         files.connect { self.added.append($0) }
         files.sheetOpen = true
@@ -71,11 +76,11 @@ final class OpenedFilesTests: XCTestCase {
         XCTAssertEqual(added, [])
 
         files.sheetOpen = false
-        deferred.removeFirst()()
+        try takeFirst(&deferred)()
         XCTAssertEqual(added, [[file]])
     }
 
-    func testFilesOpenedUnderAFilePanelWaitForItToClose() {
+    func testFilesOpenedUnderAFilePanelWaitForItToClose() throws {
         let files = makeFiles()
         files.connect { self.added.append($0) }
         modal = true
@@ -83,7 +88,7 @@ final class OpenedFilesTests: XCTestCase {
         XCTAssertEqual(added, [])
 
         modal = false
-        deferred.removeFirst()()
+        try takeFirst(&deferred)()
         XCTAssertEqual(added, [[file]])
     }
 }
@@ -100,6 +105,8 @@ final class SecondCopyTests: XCTestCase {
     private var inDock = true
     private var toldFromDock: [Bool] = []
     private var openedDuringNotice: [[URL]] = []
+    private var noneRunning = false
+    private var quitsUnderNotice = false
     private weak var copy: SecondCopy?
 
     private func secondCopy(takesFiles: Bool = true, running: String = "1.0", opening: String = "1.0") -> SecondCopy {
@@ -116,13 +123,19 @@ final class SecondCopyTests: XCTestCase {
             tell: {
                 self.told.append(($0, $1))
                 self.toldFromDock.append(self.inDock)
+                if self.quitsUnderNotice { self.noneRunning = true }
                 // The alert runs the event loop, so files can be opened while it shows.
                 if !self.openedDuringNotice.isEmpty, let copy = self.copy {
                     self.open(self.openedDuringNotice.removeFirst(), in: copy)
                 }
             },
             quit: { self.events.append("quit") },
-            later: { _, block in self.timeouts.append(block) })
+            later: { _, block in self.timeouts.append(block) },
+            noneRunning: { self.noneRunning },
+            startOwn: { files, answer in
+                self.events.append("start " + files.map(\.lastPathComponent).joined(separator: " "))
+                self.answers.append(answer)
+            })
         copy = second
         return second
     }
@@ -135,13 +148,13 @@ final class SecondCopyTests: XCTestCase {
         copy.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
     }
 
-    func testTheFilesItWasOpenedWithArePassedOnBeforeItQuits() {
+    func testTheFilesItWasOpenedWithArePassedOnBeforeItQuits() throws {
         let second = secondCopy()
         open([one, two], in: second)
         launch(second)
         XCTAssertEqual(events, ["forward", "open a.pdf b.pdf"])
 
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
 
         XCTAssertEqual(events, ["forward", "open a.pdf b.pdf", "quit"])
         XCTAssertTrue(told.isEmpty)
@@ -154,44 +167,44 @@ final class SecondCopyTests: XCTestCase {
         XCTAssertTrue(told.isEmpty)
     }
 
-    func testAFileOpenedWhileTheFirstAreOnTheirWayFollowsAndNoneGoesTwice() {
+    func testAFileOpenedWhileTheFirstAreOnTheirWayFollowsAndNoneGoesTwice() throws {
         let second = secondCopy()
         open([one], in: second)
         launch(second)
         open([one, two], in: second)
 
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
         XCTAssertEqual(events, ["forward", "open a.pdf", "open b.pdf"])
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
 
         XCTAssertEqual(events, ["forward", "open a.pdf", "open b.pdf", "quit"])
     }
 
-    func testAFailedHandOverIsSaidBeforeItQuits() {
+    func testAFailedHandOverIsSaidBeforeItQuits() throws {
         let second = secondCopy()
         open([one], in: second)
         launch(second)
 
-        answers.removeFirst()(false)
+        try takeFirst(&answers)(false)
 
         XCTAssertEqual(told.map(\.title), ["Toolbox is already running"])
         XCTAssertEqual(told.map(\.detail), ["Your PDF was not passed to it. Add it in the Toolbox window."])
         XCTAssertEqual(events, ["forward", "open a.pdf", "forward", "quit"])
     }
 
-    func testAHandOverThatIsNeverAnsweredIsGivenUpAndSaid() {
+    func testAHandOverThatIsNeverAnsweredIsGivenUpAndSaid() throws {
         let second = secondCopy()
         open([one, two], in: second)
         launch(second)
 
-        timeouts.removeFirst()()
+        try takeFirst(&timeouts)()
 
         XCTAssertEqual(told.map(\.detail), [
             "Your PDFs may not have been passed to it. Add any that are missing from the Toolbox window.",
         ])
         XCTAssertEqual(events.last, "quit")
         // An answer that comes after all changes nothing.
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
         XCTAssertEqual(events.filter { $0 == "quit" }.count, 1)
     }
 
@@ -207,27 +220,82 @@ final class SecondCopyTests: XCTestCase {
                        ["Your PDF was not passed to it. Quit it first, then open version 1.0 again."])
     }
 
-    func testAnotherVersionIsStillNamedWhenTheFilesArrived() {
+    func testAnotherVersionIsStillNamedWhenTheFilesArrived() throws {
         let second = secondCopy(running: "0.9")
         open([one], in: second)
         launch(second)
 
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
 
         XCTAssertEqual(told.map(\.detail), ["Quit it first, then open version 1.0 again."])
     }
 
-    func testAFileOpenedWhileTheNoticeShowsIsHandedOverBeforeItQuits() {
+    func testAFileOpenedWhileTheNoticeShowsIsHandedOverBeforeItQuits() throws {
         let second = secondCopy(running: "0.9")
         openedDuringNotice = [[two]]
         launch(second)
 
         XCTAssertEqual(events, ["forward", "forward", "open b.pdf"])
-        answers.removeFirst()(true)
+        try takeFirst(&answers)(true)
 
         XCTAssertEqual(events, ["forward", "forward", "open b.pdf", "quit"])
         // The other version has been named once, and is not named again.
         XCTAssertEqual(told.count, 1)
+    }
+
+    func testAFileThatFailedAndIsOpenedAgainUnderTheNoticeIsTriedAgain() throws {
+        let second = secondCopy()
+        open([one], in: second)
+        openedDuringNotice = [[one]]
+        launch(second)
+
+        try takeFirst(&answers)(false)
+        XCTAssertEqual(events, ["forward", "open a.pdf", "forward", "open a.pdf"])
+        try takeFirst(&answers)(true)
+
+        XCTAssertEqual(events.last, "quit")
+        XCTAssertEqual(told.count, 1)
+    }
+
+    /// It may still arrive, and would then be in the list twice.
+    func testAFileWhoseHandOverWasOnlyLateIsNotSentAgain() throws {
+        let second = secondCopy()
+        open([one], in: second)
+        openedDuringNotice = [[one]]
+        launch(second)
+
+        try takeFirst(&timeouts)()
+
+        XCTAssertEqual(events, ["forward", "open a.pdf", "forward", "quit"])
+    }
+
+    /// Sent to the path of the copy that quit, the files would start that release again.
+    func testOnceTheRunningCopyHasQuitUnderTheNoticeThisOneIsStartedWithTheFiles() throws {
+        let second = secondCopy(takesFiles: false, running: "0.9")
+        openedDuringNotice = [[two]]
+        quitsUnderNotice = true
+        launch(second)
+
+        XCTAssertEqual(events, ["forward", "forward", "start b.pdf"])
+        try takeFirst(&answers)(true)
+        XCTAssertEqual(events.last, "quit")
+        XCTAssertEqual(told.count, 1)
+    }
+
+    func testLaterFilesDoNotGoBackToTheCopyThatQuit() throws {
+        let second = secondCopy(running: "0.9")
+        noneRunning = true
+        open([one], in: second)
+        launch(second)
+        // The copy just started is now one that runs.
+        noneRunning = false
+        open([two], in: second)
+
+        try takeFirst(&answers)(true)
+        try takeFirst(&answers)(true)
+
+        XCTAssertEqual(events, ["forward", "start a.pdf", "start b.pdf", "quit"])
+        XCTAssertTrue(told.isEmpty, "a copy that has quit is not said to be running")
     }
 
     func testAFileOpenedWhileTheNoticeShowsIsCountedWhenTheRunningCopyCannotTakeIt() {
@@ -236,9 +304,10 @@ final class SecondCopyTests: XCTestCase {
         openedDuringNotice = [[one, two]]
         launch(second)
 
-        XCTAssertEqual(told.map(\.detail),
-                       Array(repeating: "Your PDF was not passed to it. Quit it first, then open version 1.0 again.",
-                             count: 2))
+        XCTAssertEqual(told.map(\.detail), [
+            "Your PDF was not passed to it. Quit it first, then open version 1.0 again.",
+            "Your PDFs were not passed to it. Quit it first, then open version 1.0 again.",
+        ])
         XCTAssertEqual(events.filter { $0 == "quit" }.count, 1)
         XCTAssertEqual(events.last, "quit")
     }
