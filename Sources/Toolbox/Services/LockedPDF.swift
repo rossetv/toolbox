@@ -108,10 +108,6 @@ struct LockedPDF {
 
     /// - Parameter password: nil for a file that opens for anyone.
     init(opening url: URL, password: String? = nil) throws {
-        if let password {
-            guard password.utf8.allSatisfy((0x20...0x7E).contains) else { throw Failure.unusablePassword }
-            guard !password.isEmpty else { throw Failure.wrongPassword }
-        }
         self.url = url.canonical
         self.password = password
         document = try Self.open(url, password: password)
@@ -205,6 +201,8 @@ struct LockedPDF {
                 return document
             }
             guard let password else { throw Failure.needsPassword }
+            guard password.utf8.allSatisfy((0x20...0x7E).contains) else { throw Failure.unusablePassword }
+            guard !password.isEmpty else { throw Failure.wrongPassword }
             guard document.unlock(withPassword: password), !document.isLocked else {
                 throw Failure.wrongPassword
             }

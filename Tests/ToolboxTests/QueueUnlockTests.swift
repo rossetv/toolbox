@@ -172,17 +172,20 @@ final class QueueUnlockTests: XCTestCase {
         }
     }
 
-    func testAFileReplacedByOneWithoutALockBecomesOrdinary() async throws {
-        let env = try LockedEnv()
-        let id = try await env.addLocked()
-        let url = try XCTUnwrap(env.model.jobs.first).url
-        try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1)).write(to: url)
+    func testAFileReplacedByOneThatNeedsNoPasswordIsTakenWhateverIsTyped() async throws {
+        for (typed, file) in [(password, try Fixtures.bornDigitalPDF(pages: 1)), ("", try LockedFixtures.pdf(user: "")),
+                              ("mad\u{E9}up", try LockedFixtures.pdf(user: ""))] {
+            let env = try LockedEnv()
+            let id = try await env.addLocked()
+            let url = try XCTUnwrap(env.model.jobs.first).url
+            try Data(contentsOf: file).write(to: url)
 
-        let opened = await env.model.unlock(id, with: password)
+            let opened = await env.model.unlock(id, with: typed)
 
-        XCTAssertEqual(opened, [])
-        try await waitUntil(timeout: 5) { env.model.healthyQueuedCount == 1 }
-        XCTAssertNil(env.model.passwordRefusals[id])
+            XCTAssertEqual(opened, [], typed)
+            XCTAssertNil(env.model.passwordRefusals[id], typed)
+            try await waitUntil(timeout: 5) { env.model.healthyQueuedCount == 1 }
+        }
     }
 
     // MARK: - Secrecy

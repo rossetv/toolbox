@@ -372,16 +372,11 @@ final class LockedPDFTests: XCTestCase {
     /// Nothing could tell whether it is right, and locking with it would shut the person out.
     func testAPasswordNobodyAskedForIsNotTaken() throws {
         for file in [try Fixtures.bornDigitalPDF(pages: 1), try LockedFixtures.pdf(user: "")] {
-            XCTAssertThrowsError(try LockedPDF(opening: file, password: "madeup-typo")) {
-                XCTAssertEqual($0 as? LockedPDF.Failure, .needsNoPassword)
+            for typed in ["madeup-typo", "", "mad\u{E9}up"] {
+                XCTAssertThrowsError(try LockedPDF(opening: file, password: typed)) {
+                    XCTAssertEqual($0 as? LockedPDF.Failure, .needsNoPassword, typed)
+                }
             }
-        }
-    }
-
-    func testNoPasswordIsNotTakenForOne() throws {
-        let file = try Fixtures.bornDigitalPDF(pages: 1)
-        XCTAssertThrowsError(try LockedPDF(opening: file, password: "")) {
-            XCTAssertEqual($0 as? LockedPDF.Failure, .wrongPassword)
         }
     }
 
