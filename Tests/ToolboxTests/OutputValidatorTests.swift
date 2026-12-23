@@ -22,7 +22,13 @@ final class OutputValidatorTests: XCTestCase {
     /// The file is whole, so nothing else gives it away: only page 5 is not where it belongs.
     func testOutputPDFKitWouldShowInTheWrongOrderFails() throws {
         let output = try Fixtures.wrongPageOrderPDF()
-        XCTAssertFalse(try validator.validate(input: output, output: output, samplePages: 1))
+        let passes = try validator.validate(input: output, output: output, samplePages: 1)
+        if #available(macOS 26, *) {
+            XCTAssertFalse(passes)
+        } else {
+            // Here PDFKit returns these pages in order, so the file is sound.
+            XCTAssertTrue(passes)
+        }
     }
 
     /// Trees a damaged file can hold must neither hang the check nor fail a file that passed before.
@@ -40,7 +46,13 @@ final class OutputValidatorTests: XCTestCase {
             let bodies = ["<< /Type /Catalog /Pages 2 0 R >>"] + tree.objects
             let file = try Fixtures.rawPDF(bodies.enumerated().map { Fixtures.rawObject($0 + 1, $1) },
                                            root: 1, name: "tree.pdf")
-            XCTAssertTrue(try validator.validate(input: file, output: file), tree.name)
+            let passes = try validator.validate(input: file, output: file)
+            if #available(macOS 26, *) {
+                XCTAssertTrue(passes, tree.name)
+            } else {
+                // Here PDFKit cannot open some of these, and what cannot be opened does not pass.
+                XCTAssertEqual(passes, PDFDocument(url: file) != nil, tree.name)
+            }
         }
     }
 

@@ -743,11 +743,19 @@ extension CompressEngineTests {
     /// An empty group holds no page, and a page need not say that it is one.
     func testEmptyPageGroupsAreNotCountedAsPages() async throws {
         let input = try Fixtures.emptyPageGroupsPDF()
-        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
         let output = input.deletingLastPathComponent().appendingPathComponent("groups-out.pdf")
 
         // Not through Ghostscript, which cannot read a page without a `/Type`.
         let engine = CompressEngine(runner: TestSupport.BytesRunner(bytes: try Data(contentsOf: input)))
+        guard #available(macOS 26, *) else {
+            // Here Core Graphics cannot open a tree with a group that has no `/Kids`.
+            do {
+                _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
+                XCTFail("a file that cannot be opened was delivered")
+            } catch CompressError.corrupt {}
+            return
+        }
+        XCTAssertEqual(PDFDocument(url: input)?.hasSoundPageTree, true)
         _ = try await engine.compress(input, preset: .balanced, to: output) { _ in }
     }
 
