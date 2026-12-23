@@ -670,21 +670,19 @@ final class QueueViewStateTests: XCTestCase {
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
         job.state = .failed(CompressError.encrypted.localizedDescription)
         let runningDescriptor = QueueRowsView.describe(job: job, model: env.model, state: .working)
-        guard case .problem(let runningFix, let runningSkip) = runningDescriptor.trailing else {
-            return XCTFail("expected .problem trailing, got \(runningDescriptor.trailing)")
+        guard case .locked(let runningSkip) = runningDescriptor.trailing else {
+            return XCTFail("expected .locked trailing, got \(runningDescriptor.trailing)")
         }
         XCTAssertNil(runningSkip, "Skip must not appear mid-run since setSkipped refuses while isRunning")
-        XCTAssertNil(runningFix)
 
         await gate.open()
         try await waitUntil(timeout: 15) { !env.model.isRunning }
 
         let doneDescriptor = QueueRowsView.describe(job: job, model: env.model, state: .problems)
-        guard case .problem(let doneFix, let doneSkip) = doneDescriptor.trailing else {
-            return XCTFail("expected .problem trailing, got \(doneDescriptor.trailing)")
+        guard case .locked(let doneSkip) = doneDescriptor.trailing else {
+            return XCTFail("expected .locked trailing, got \(doneDescriptor.trailing)")
         }
         XCTAssertEqual(doneSkip?.title, "Skip", "Skip must return once the run ends")
-        XCTAssertNil(doneFix, "nothing here can unlock it")
     }
 
     /// Same rule again, applied to Undo on an already-skipped problem row: `setSkipped(false, …)`
@@ -725,19 +723,18 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(doneUndo?.title, "Undo", "Undo must return once the run ends")
     }
 
-    /// A run-time locked failure gets the same "Needs a password to open" copy and danger tint as
-    /// add-time inspection — Skip only, never "Locate…" (D3: no password entry).
-    func testRunTimeLockedFailureGetsPasswordCopyAndDangerTint() {
+    /// A run-time locked failure reads like a locked file before the run: the same "Needs a password
+    /// to open" words, no tint, and Skip only, never "Locate…".
+    func testRunTimeLockedFailureGetsPasswordCopyAndNoTint() {
         let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
         var job = ToolJob(url: URL(fileURLWithPath: "/tmp/locked.pdf"))
         job.state = .failed(CompressError.encrypted.localizedDescription)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .problems)
         XCTAssertEqual(descriptor.meta, "Needs a password to open")
-        XCTAssertEqual(descriptor.emphasis, .problemDanger)
-        guard case .problem(let button, let link) = descriptor.trailing else {
-            return XCTFail("expected .problem (Skip only), got \(descriptor.trailing)")
+        XCTAssertEqual(descriptor.emphasis, .none)
+        guard case .locked(let link) = descriptor.trailing else {
+            return XCTFail("expected .locked, got \(descriptor.trailing)")
         }
-        XCTAssertNil(button)
         XCTAssertEqual(link?.title, "Skip")
     }
 
@@ -809,7 +806,7 @@ final class QueueViewStateTests: XCTestCase {
 
         XCTAssertEqual(titles(row), ["Choose Folder…", "Skip"])
         let help = try XCTUnwrap(row.actions.button?.help)
-        XCTAssertTrue(help.contains("whole list"), help)
+        XCTAssertTrue(help.contains("couldn't be saved"), help)
     }
 
     func testARowSeenToHaveBeenSavedOverGetsANewStampAndOnlyThen() throws {
