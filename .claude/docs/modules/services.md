@@ -25,7 +25,7 @@ output re-validation, and the hand-written PDF incremental-update writer. Both
 | `Sources/Toolbox/Services/SeatbeltProfile.swift` | `SeatbeltProfile.profile(gsPath:readPaths:writePaths:)` — builds the SBPL string |
 | `Sources/Toolbox/Services/PDFService.swift` | `pageCount`, `classify`, `pageHasText`, `renderSample`, `render` — page-sampled inspection, per-page render/release |
 | `Sources/Toolbox/Services/OpenGuard.swift` | `OpenGuard.inspect(_:)` — up-front encrypted/corrupt detection, shared by both engines |
-| `Sources/Toolbox/Services/OutputValidator.swift` | `OutputValidator.validate(input:output:samplePages:)` — page-count + per-sample-page ink-retention check |
+| `Sources/Toolbox/Services/OutputValidator.swift` | `OutputValidator.validate(input:output:samplePages:)` — page-count + per-sample-page checks for lost marks and for ink kept |
 | `Sources/Toolbox/Services/PDFWriter.swift` | `PDFWriter.appendTextLayer(to:output:pageText:geometry:)` — hand-written PDF incremental update; owns the Vision→PDF coordinate transform |
 | `Sources/Toolbox/Services/PDFSyntax.swift` | `PDFSyntax` — byte-level PDF lexical scanner (PDF 32000-1 §7.2–§7.3): token/dictionary/array/string boundaries, name-escape decoding, bounds-checked integer/reference parsing; `PDFWriter`'s only means of reading PDF structure |
 | `Sources/Toolbox/Services/PDFFlate.swift` | `PDFFlate.inflate(_:limit:)` — bounded `FlateDecode` (zlib) inflate; used by `PDFWriter` to read compressed object streams |
@@ -72,6 +72,18 @@ output re-validation, and the hand-written PDF incremental-update writer. Both
   (a few lines, wide margins) would otherwise be falsely rejected; pages with no real
   input content (`inInk < contentFloor = 0.005`) skip that comparison but are still
   checked for flooding (`floodedInkCeiling`).
+  - Paper near the fixed ink limit (245) crosses it after an invisible change, so a page
+    that fails is judged again with ink measured from each page's own paper
+    (`keepsInkOnItsPaper`). Paper that moved more than 10 levels gets no second look: a
+    tinted page may not come back white.
+  - A page is refused when something drawn on it is **gone**, never when it is paler
+    (`Squares.haveLostAMark`): connected squares darker than the paper on both sides of
+    them keep under 30% of that depth. Only what is inside the crop box counts, since
+    Ghostscript drops the rest. Unseen: marks under 12 levels, or finer than about five
+    1.5 mm squares, marks within text, and on tinted paper pale areas over two inches wide and
+    high.
+  - Three pages are sampled, so a cause on any page must be stopped where it arises, as
+    `BilevelScan` does for pale marks.
 - `PDFWriter.appendTextLayer` never rewrites the original bytes — it only appends new
   objects, a new classic xref section, and a trailer with `/Prev` pointing at the
   previous `startxref`. The original page's image XObject streams are untouched, so
