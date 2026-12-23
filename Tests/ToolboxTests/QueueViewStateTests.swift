@@ -1272,6 +1272,26 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertFalse(QueueListItem.staysAtTop(from: working, to: stopped, isAtTop: false))
     }
 
+    /// The scroll place creeps by a point or two on its own while the header glides, and a list then
+    /// taken for a scrolled one leaves its first row under a group's name.
+    func testAListIsAtItsTopWhileItsFirstRowIsWholeInView() {
+        XCTAssertTrue(QueueListItem.isAtTop(contentMinY: 0))
+        XCTAssertTrue(QueueListItem.isAtTop(contentMinY: -3.5), "moved by the header, not by the person")
+        XCTAssertFalse(QueueListItem.isAtTop(contentMinY: -20), "the first row is cut")
+    }
+
+    func testAListAtItsTopGoesBackToItAsARunStartsOrEndsWithTheSameLines() {
+        let a = QueueListItem.ID.row(UUID()), b = QueueListItem.ID.row(UUID())
+        let ready = QueueListItem.Shown(ids: [a, b], top: .ready)
+        let working = QueueListItem.Shown(ids: [a, b], top: nil)
+
+        XCTAssertTrue(QueueListItem.staysAtTop(from: ready, to: working, isAtTop: true))
+        XCTAssertTrue(QueueListItem.staysAtTop(from: working, to: ready, isAtTop: true))
+        XCTAssertFalse(QueueListItem.staysAtTop(from: ready, to: working, isAtTop: false))
+        XCTAssertFalse(QueueListItem.staysAtTop(from: ready, to: .init(ids: [a], top: .ready), isAtTop: true),
+                       "one file removed")
+    }
+
     func testTheListReturnsToTheTopOnlyToShowWhatNeedsSomeone() {
         XCTAssertTrue(QueueListItem.returnsToTop(from: nil, to: .needsLook), "a run ended with problems")
         XCTAssertTrue(QueueListItem.returnsToTop(from: .finished, to: .ready), "new files were added")

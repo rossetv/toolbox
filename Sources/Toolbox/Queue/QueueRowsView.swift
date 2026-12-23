@@ -147,11 +147,24 @@ enum QueueListItem: Identifiable {
         return !isAtTop && returnsToTop(from: old.top, to: new.top)
     }
 
-    /// Whether group names come or go. A list at its top is then scrolled back to it, or it would
-    /// keep its first row in place and leave that row under the pinned name.
+    /// The empty line above the first one.
+    static func lead(hasHeadings: Bool) -> CGFloat {
+        (hasHeadings ? GroupHeading.space : Theme.Spacing.medium) - spacing
+    }
+
+    /// Whether the list is at its top: some of its empty first line is in view. Not at exactly 0,
+    /// since the scroll place creeps by a few points on its own while the header above changes
+    /// height.
+    static func isAtTop(contentMinY: CGFloat) -> Bool {
+        contentMinY > -lead(hasHeadings: true)
+    }
+
+    /// Whether group names come or go, or a run starts or ends. A list at its top is then scrolled
+    /// back to it, or it would keep its first row in place and leave that row under the pinned
+    /// name. At every start and end, so that what the header adds to the scroll place never sums up.
     static func staysAtTop(from old: Shown, to new: Shown, isAtTop: Bool) -> Bool {
         func headings(_ ids: [ID]) -> [ID] { ids.filter { if case .heading = $0 { true } else { false } } }
-        return isAtTop && headings(old.ids) != headings(new.ids)
+        return isAtTop && (headings(old.ids) != headings(new.ids) || (old.top == nil) != (new.top == nil))
     }
 
     /// Whether the list changes at once, with no travel and no fade: with Reduce Motion as a run
@@ -271,8 +284,12 @@ private final class ListHistory {
 }
 
 private struct GroupHeading: View {
+    static let space: CGFloat = 14
+
     let group: SettledList.Group
     let isWide: Bool
+    /// The space above the name.
+    var space = Self.space
     let onSkipAll: () -> Void
 
     var body: some View {
@@ -287,7 +304,7 @@ private struct GroupHeading: View {
             if isWide { Spacer(minLength: 0) }
         }
         .padding(.horizontal, 12)
-        .padding(.top, 14)
+        .padding(.top, space)
         .padding(.bottom, 8)
     }
 }
@@ -366,10 +383,17 @@ struct QueueRowsView: View {
                 // Lazy, so a long queue builds and animates only the rows on screen. One flat
                 // `ForEach`: a row changing `Section` would be removed and built again.
                 LazyVStack(spacing: QueueListItem.spacing) {
+                    // A lazy stack keeps its first line in view where it is when others come above
+                    // it. This one is always first, so a list at its top stays there.
+                    Color.clear.frame(height: QueueListItem.lead(hasHeadings: hasHeadings))
                     ForEach(items) { item in
-                        line(item, isFirst: item.id == ids.first, isWide: isWide)
+                        let isFirst = item.id == ids.first
+                        line(item, isFirst: isFirst, isWide: isWide)
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: {
-                                edge.move(item.id, to: $0)
+                                // The first name's space is the empty line: with it, the name
+                                // starts where the pinned one does.
+                                edge.move(item.id, to: isFirst && hasHeadings
+                                    ? $0.offsetBy(dx: 0, dy: -GroupHeading.space) : $0)
                             }
                             .onDisappear { edge.move(item.id, to: nil) }
                             .zIndex(Self.depth(of: item, risen: risen))
@@ -380,10 +404,11 @@ struct QueueRowsView: View {
                     }
                 }
                 .padding(.horizontal, Theme.Spacing.large)
-                .padding(.top, hasHeadings ? 0 : Theme.Spacing.medium)
                 .padding(.bottom, Theme.Spacing.medium)
                 .id(Self.topID)
-                .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY >= -1 } action: {
+                .onGeometryChange(for: Bool.self) {
+                    QueueListItem.isAtTop(contentMinY: $0.frame(in: .scrollView).minY)
+                } action: {
                     edge.isAtTop = $0
                     onAtTop($0)
                 }
@@ -394,11 +419,7 @@ struct QueueRowsView: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { edge.listHeight = $0 }
             .onAppear { keep(place, in: height, with: scroller) }
             .onChange(of: history.holds) { keep(place, in: height, with: scroller) }
-            // A turn later, once the new lines are laid out: asked at once, the list may keep its old
-            // first row in place, under the pinned name.
-            .onChange(of: history.tops) {
-                DispatchQueue.main.async { scroller.scrollTo(Self.topID, anchor: .top) }
-            }
+            .onChange(of: history.tops) { scroller.scrollTo(Self.topID, anchor: .top) }
         }
         // On the scroll view, not its content: the clamp after a removal at the bottom of a
         // long list must move with the rows.
@@ -446,8 +467,8 @@ struct QueueRowsView: View {
     private func line(_ item: QueueListItem, isFirst: Bool, isWide: Bool) -> some View {
         switch item {
         case .heading(let group):
-            GroupHeading(group: group, isWide: isWide, onSkipAll: model.skipAllBlocked)
-                .padding(.top, isFirst ? 0 : 8)
+            GroupHeading(group: group, isWide: isWide, space: isFirst ? 0 : GroupHeading.space + 8,
+                         onSkipAll: model.skipAllBlocked)
                 .background(Theme.Colors.surface)
                 .transition(.opacity)
         case .row(let job):
