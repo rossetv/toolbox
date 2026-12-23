@@ -52,6 +52,22 @@ final class BilevelPDFComposerTests: XCTestCase {
         return total > 0 ? Double(dark) / Double(total) : 0
     }
 
+    /// Characters beyond the first Unicode plane take two units each, in a line on its side too.
+    func testComposedTextCanHoldAnyCharacter() throws {
+        let encoded = try XCTUnwrap(CCITTEncoder.encode(barsImage()))
+        func part(_ text: String, rotation: Int) -> TurnedText {
+            TurnedText(rotation: rotation, runs: [
+                PositionedText(text: text, boundingBox: CGRect(x: 0.2, y: 0.5, width: 0.2, height: 0.03))])
+        }
+        let data = try BilevelPDFComposer.compose(pages: [
+            .init(image: encoded, size: CGSize(width: 612, height: 792),
+                  text: [part("smile\u{1F600}", rotation: 0), part("\u{2018}side\u{2019}", rotation: 90)]),
+        ])
+        let doc = try XCTUnwrap(PDFDocument(data: data))
+        let words = (doc.page(at: 0)?.string ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
+        XCTAssertEqual(Set(words), ["smile\u{1F600}", "\u{2018}side\u{2019}"])
+    }
+
     /// A page given an OCR text layer must emit it as recoverable invisible text on the rebuilt
     /// page — this is what lets a Rung-2 rebuild keep a scan searchable. Mixed with a text-free
     /// page to prove the shared font object and per-page `/Font` wiring stay consistent.
