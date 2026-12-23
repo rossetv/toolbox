@@ -216,6 +216,9 @@ struct CompressEngine {
             }
         }
 
+        // Nothing made here has a lock. Asked of the copy, as the input can be replaced meanwhile.
+        guard !LockedPDF.isProtected(workIn) else { throw CompressError.encrypted }
+
         // 4. Run gs sandboxed, scoped to the work dir only (Rung 1). For a `.scanBilevel`
         //    document this is the baseline Rung 2 is raced against (step 4b) rather than the sole
         //    result — Ghostscript's mono settings only apply to images that are ALREADY 1-bit, so
@@ -599,10 +602,10 @@ struct CompressEngine {
     }
 
     /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
-    /// as a whole: every page, the bookmarks and the attached files.
+    /// as a whole: every page, the bookmarks, the attached files and the lock.
     private static func carriesOver(_ document: PDFDocument, maxPages: Int) -> Bool {
         hasEveryPage(document, maxPages: maxPages)
-            && document.outlineRoot == nil && document.attachedFileCount == 0
+            && document.outlineRoot == nil && document.attachedFileCount == 0 && !document.isEncrypted
     }
 
     /// Rung 2: binarise every page and re-encode it as CCITT G4. Returns the output size, or nil

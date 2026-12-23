@@ -71,7 +71,7 @@ struct LockedPDF {
             case .unreadable:
                 return "The PDF is corrupt or could not be opened."
             case .needsPassword:
-                return "Needs a password to open."
+                return RowProblem.lockedMessage
             case .wrongPassword:
                 return "That password didn't open this file. Try again."
             case .needsNoPassword:
@@ -131,6 +131,9 @@ struct LockedPDF {
     /// Every lock before AES-256 takes this much of a password and ignores the rest. So one this long
     /// already opens with anything added to it.
     private static let maxPasswordBytes = 32
+
+    /// Whether the file is encrypted, with a password or only to limit what may be done with it.
+    static func isProtected(_ url: URL) -> Bool { PDFDocument(url: url)?.isEncrypted == true }
 
     static func protection(of url: URL) -> Protection {
         guard let document = PDFDocument(url: url) else { return .unknown }

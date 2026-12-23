@@ -133,7 +133,7 @@ final class LockedRunTests: XCTestCase {
             (notAPDF, password, RowProblem.unreadableMessage),
             (locked.deletingLastPathComponent().appendingPathComponent("gone.pdf"), password, RowProblem.missingMessage),
             (locked, "madeup-pass-2", "didn't open this file"),
-            (locked, nil, "Needs a password"),
+            (locked, nil, RowProblem.lockedMessage),
         ]
         for (source, typed, reason) in refusals {
             let runner = StubRunner(result: try Data(contentsOf: locked))

@@ -959,23 +959,27 @@ final class EstimatorTests: XCTestCase {
     // MARK: locked files
 
     /// Three pages of which two are sampled, the file being too large to run whole.
-    func testALockedFileIsMeasuredWithoutWritingAnUnlockedSample() async throws {
+    func testAProtectedFileIsMeasuredWithoutWritingAnUnlockedSample() async throws {
         let filler = String(repeating: "x", count: 600_000)
-        let input = try LockedFixtures.adding([(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
-                                              to: LockedFixtures.pdf(.aes(bits: 256), pages: 3, hasImage: true))
-        let runner = WatchingRunner(real: try GhostscriptRunner())
-        let before = temporaryFolders()
+        for password in [LockedFixtures.password, nil] {
+            let input = try LockedFixtures.adding(
+                [(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
+                to: LockedFixtures.pdf(.aes(bits: 256), user: password ?? "", pages: 3, hasImage: true))
+            let runner = WatchingRunner(real: try GhostscriptRunner(), password: password)
+            let before = temporaryFolders()
 
-        var last = CompressEstimator.Analysis()
-        for await analysis in CompressEstimator(engine: CompressEngine(runner: runner)).analyse(
-            input, mrcEligible: true, keeps: nil, first: .balanced,
-            password: FilePassword(text: LockedFixtures.password)) { last = analysis }
+            var last = CompressEstimator.Analysis()
+            for await analysis in CompressEstimator(engine: CompressEngine(runner: runner)).analyse(
+                input, mrcEligible: true, keeps: nil, first: .balanced,
+                password: password.map { FilePassword(text: $0) }) { last = analysis }
 
-        XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count)
-        XCTAssertEqual(runner.samples.map(\.pages), [2, 2, 2])
-        XCTAssertTrue(runner.samples.allSatisfy(\.isLocked), "an unlocked file was written")
-        XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
-        XCTAssertTrue(temporaryFolders().subtracting(before).isEmpty)
+            let what = password == nil ? "limits only" : "locked"
+            XCTAssertEqual(last.estimates.count, CompressPreset.allCases.count, what)
+            XCTAssertEqual(runner.samples.map(\.pages), [2, 2, 2], what)
+            XCTAssertTrue(runner.samples.allSatisfy(\.isLocked), "\(what): an unlocked file was written")
+            XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
+            XCTAssertTrue(temporaryFolders().subtracting(before).isEmpty, what)
+        }
     }
 
     /// Runs the real Ghostscript, noting what it is given.
@@ -984,7 +988,12 @@ final class EstimatorTests: XCTestCase {
         private(set) var samples: [(pages: Int, isLocked: Bool)] = []
         private(set) var arguments: [String] = []
 
-        init(real: GhostscriptRunner) { self.real = real }
+        private let password: String?
+
+        init(real: GhostscriptRunner, password: String?) {
+            self.real = real
+            self.password = password
+        }
 
         func run(arguments: [String], readPaths: [URL], writePaths: [URL],
                  onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
@@ -995,8 +1004,11 @@ final class EstimatorTests: XCTestCase {
                  onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
             self.arguments += arguments
             let files = try FileManager.default.contentsOfDirectory(at: writePaths[0], includingPropertiesForKeys: nil)
-            let isLocked = files.allSatisfy { PDFDocument(url: $0)?.isLocked == true }
-            let sample = try LockedPDF(opening: readPaths[0], password: LockedFixtures.password).document
+            let isLocked = files.allSatisfy {
+                guard let file = PDFDocument(url: $0) else { return false }
+                return file.isEncrypted && file.isLocked == (password != nil)
+            }
+            let sample = try LockedPDF(opening: readPaths[0], password: password).document
             samples.append((sample.pageCount, isLocked))
             return try await real.run(arguments: arguments, script: script, readPaths: readPaths,
                                       writePaths: writePaths, onProgress: onProgress)

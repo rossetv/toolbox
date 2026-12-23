@@ -65,6 +65,23 @@ final class LockedCompressTests: XCTestCase {
         }
     }
 
+    /// What the ordinary way makes has no lock, and a rebuild starts a new file.
+    func testAFileWithLimitsOnlyIsRefusedByWhatWouldLoseThem() async throws {
+        let output = folder.appendingPathComponent("out.pdf")
+        do {
+            _ = try await CompressEngine(runner: GhostscriptRunner()).compress(
+                LockedFixtures.pdf(user: "", hasImage: true), preset: .balanced, to: output) { _ in }
+            XCTFail("compressed")
+        } catch CompressError.encrypted {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+
+        let scan = try XCTUnwrap(PDFDocument(url: Fixtures.imagePDF()))
+        let limited = folder.appendingPathComponent("limited.pdf")
+        XCTAssertTrue(scan.write(to: limited, withOptions: [.ownerPasswordOption: ownerPassword]))
+        XCTAssertTrue(try CompressEngine.canRebuildMRC(scan))
+        XCTAssertFalse(try CompressEngine.canRebuildMRC(XCTUnwrap(PDFDocument(url: limited))))
+    }
+
     func testPasswordsThatPostScriptCouldMisreadGoBackOnWhole() async throws {
         let long = "madeup-" + String(repeating: "abcdefgh", count: 4)
         let cases: [(LockedPDF.Lock.Cipher, String)] = [

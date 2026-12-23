@@ -86,7 +86,8 @@ struct CompressEstimator {
     ///     call site states it.
     ///   - keeps: the version of a scan delivered even when the other is smaller; nil for the smaller.
     ///   - onlyFirst: measure `first` and no other.
-    ///   - password: what opens the file, when it is locked. What is written to disk is then locked too.
+    ///   - password: what opens the file, when it is locked. What is written to disk is then locked too,
+    ///     as it is for a file that only limits what may be done with it.
     func analyse(_ input: URL, mrcEligible: Bool, keeps: EngineVariant?,
                  first: CompressPreset, onlyFirst: Bool = false, password: FilePassword? = nil) -> AsyncStream<Analysis> {
         AsyncStream { continuation in
@@ -97,13 +98,13 @@ struct CompressEstimator {
                     defer { spent = Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9 }
                     return await within(timeBudget, of: continuation) { await inspect(input, password: password) }
                 }
-                if let (pages, type) = inspected ?? nil {
+                if let (pages, type, isProtected) = inspected ?? nil {
                     continuation.yield(Analysis(contentType: type))
                     _ = await samples.hold(grace: Self.stoppingGrace, timer: timer) {
                         await within(max(0, timeBudget - spent), of: continuation) {
                             await measure(input, pageCount: pages, type: type, mrcEligible: mrcEligible,
                                           keeps: keeps, first: first, onlyFirst: onlyFirst,
-                                          password: password) { continuation.yield($0) }
+                                          isProtected: isProtected, password: password) { continuation.yield($0) }
                         }
                     }
                 }
@@ -122,22 +123,23 @@ struct CompressEstimator {
         return await work()
     }
 
-    private func inspect(_ input: URL, password: FilePassword?) async -> (pages: Int, type: PDFContentType)? {
+    private func inspect(_ input: URL, password: FilePassword?) async
+        -> (pages: Int, type: PDFContentType, isProtected: Bool)? {
         let analyser = self.analyser
-        return await Self.offPool { () -> (pages: Int, type: PDFContentType)? in
-            if let password {
-                guard let document = try? LockedPDF(opening: input, password: password.text).document else { return nil }
-                return (document.pageCount, PDFService().classify(document))
+        return await Self.offPool { () -> (pages: Int, type: PDFContentType, isProtected: Bool)? in
+            if password != nil || LockedPDF.isProtected(input) {
+                guard let document = try? LockedPDF(opening: input, password: password?.text).document else { return nil }
+                return (document.pageCount, PDFService().classify(document), true)
             }
             guard Self.fileSize(input) > 0, let pages = try? analyser.pageCount(input),
                   let type = try? analyser.classify(input) else { return nil }
-            return (pages, type)
+            return (pages, type, false)
         }
     }
 
     /// Reports after each preset. The engine is never started once the task is cancelled.
     private func measure(_ input: URL, pageCount: Int, type: PDFContentType, mrcEligible: Bool,
-                         keeps: EngineVariant?, first: CompressPreset, onlyFirst: Bool,
+                         keeps: EngineVariant?, first: CompressPreset, onlyFirst: Bool, isProtected: Bool,
                          password: FilePassword?, report: (Analysis) -> Void) async {
         guard let engine else { return }
         let inputSize = Self.fileSize(input)
@@ -149,7 +151,7 @@ struct CompressEstimator {
             try fm.createDirectory(at: work, withIntermediateDirectories: true,
                                    attributes: [.posixPermissions: 0o700])
             let compress: (CompressPreset) async throws -> Double
-            if let password {
+            if isProtected {
                 guard let engine = engine as? CompressEngine, let sample = await Self.offPool({
                     Self.lockedSample(of: input, size: inputSize, password: password, in: work)
                 }) else { return }
@@ -210,22 +212,25 @@ struct CompressEstimator {
         }
     }
 
-    /// The same for a file opened with its password. It is locked before it is written.
-    private static func lockedSample(of input: URL, size: Int, password: FilePassword, in folder: URL) -> LockedPDF? {
+    /// The same for a protected file. It is locked before it is written.
+    ///
+    /// - Parameter password: nil for a file that opens for anyone.
+    private static func lockedSample(of input: URL, size: Int, password: FilePassword?, in folder: URL) -> LockedPDF? {
         let copy = folder.appendingPathComponent(LockedPDF.copyName)
-        guard let document = try? LockedPDF(opening: input, password: password.text).document else { return nil }
+        guard let document = try? LockedPDF(opening: input, password: password?.text).document else { return nil }
         switch sample(of: document, size: size, isRebuilt: false) {
         case nil: return nil
         case .whole:
             guard (try? FileManager.default.copyItem(at: input, to: copy)) != nil else { return nil }
             FileManager.default.unlockCopy(at: copy)
         case .pages(let sample):
-            let lock: [PDFDocumentWriteOption: Any] = [.userPasswordOption: password.text,
-                                                       .ownerPasswordOption: UUID().uuidString]
-            guard let data = sample.dataRepresentation(options: lock), PDFDocument(data: data)?.isLocked == true,
+            var lock: [PDFDocumentWriteOption: Any] = [.ownerPasswordOption: UUID().uuidString]
+            lock[.userPasswordOption] = password?.text
+            guard let data = sample.dataRepresentation(options: lock), let written = PDFDocument(data: data),
+                  written.isEncrypted, written.isLocked == (password != nil),
                   (try? data.write(to: copy)) != nil else { return nil }
         }
-        return try? LockedPDF(opening: copy, password: password.text)
+        return try? LockedPDF(opening: copy, password: password?.text)
     }
 
     private enum Sample {
