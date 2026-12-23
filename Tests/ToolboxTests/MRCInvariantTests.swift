@@ -228,9 +228,9 @@ final class MRCInvariantTests: XCTestCase {
     /// applies `/Rotate`, so this is the viewer-true orientation, deliberately NOT the `render()`
     /// under test. Returns the grid (mean darkness per cell, 0…1), the whole-page ink mean, and the
     /// thumbnail's pixel dimensions (aspect).
-    static func viewerInkGrid(_ page: PDFPage, cells: Int = 8)
+    static func viewerInkGrid(_ page: PDFPage, cells: Int = 8, box: PDFDisplayBox = .mediaBox)
         -> (grid: [Double], ink: Double, w: Int, h: Int) {
-        let thumb = page.thumbnail(of: NSSize(width: 400, height: 400), for: .mediaBox)
+        let thumb = page.thumbnail(of: NSSize(width: 400, height: 400), for: box)
         guard let cg = thumb.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return ([], 0, 0, 0)
         }

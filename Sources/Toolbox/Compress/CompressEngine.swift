@@ -531,6 +531,20 @@ struct CompressEngine {
         }
     }
 
+    /// How many points one unit of the page's own space measures, from its `/UserUnit`.
+    private static func userUnit(of page: PDFPage) -> CGFloat {
+        var unit: CGPDFReal = 1
+        guard let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetNumber(dictionary, "UserUnit", &unit), unit >= 0.0001, unit.isFinite else { return 1 }
+        return unit
+    }
+
+    /// The page's longest side in points, which its resolution is judged by. A unit below one point
+    /// does not count, so that it never makes the picture coarser.
+    private static func longestSide(of page: PDFPage, box: CGRect) -> CGFloat {
+        max(box.width, box.height) * max(1, userUnit(of: page))
+    }
+
     /// Whether a rebuild, which writes a fresh document, would keep what belongs to the document
     /// as a whole: every page, the bookmarks and the attached files.
     private static func carriesOver(_ document: PDFDocument, maxPages: Int) -> Bool {
@@ -569,6 +583,28 @@ struct CompressEngine {
         (1...maxPages).contains(document.pageCount) && document.hasSoundPageTree
     }
 
+    /// The page's crop box where a rebuilt page, upright and starting at 0,0, needs it; nil when the
+    /// page has none. The box is taken as the file has it, even where it reaches outside the page or
+    /// is empty: viewers differ on those, and each then shows what it showed of the source.
+    private static func displayedCrop(of page: PDFPage, mediaBox: CGRect) -> CGRect? {
+        guard let crop = page.pageRef?.getBoxRect(.cropBox), crop != mediaBox,
+              [crop.minX, crop.minY, crop.maxX, crop.maxY].allSatisfy(\.isFinite) else { return nil }
+        return turned(crop, on: mediaBox, by: page.rotation)
+    }
+
+    /// Where `box` lies once the page is turned clockwise by `rotation` and starts at 0,0.
+    static func turned(_ box: CGRect, on mediaBox: CGRect, by rotation: Int) -> CGRect {
+        // Turning a point is the inverse of `userPoint`, which is `userPoint` with the opposite
+        // rotation on the page as displayed.
+        let upright = CGRect(origin: .zero, size: PDFWriter.displayedSize(mediaBox: mediaBox, rotation: rotation))
+        func turned(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            PDFWriter.userPoint(displayed: CGPoint(x: x - mediaBox.minX, y: y - mediaBox.minY),
+                                mediaBox: upright, rotation: -rotation)
+        }
+        let a = turned(box.minX, box.minY), b = turned(box.maxX, box.maxY)
+        return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    }
+
     private func bilevelCompress(_ input: URL,
                                  preset: CompressPreset,
                                  to work: URL,
@@ -589,23 +625,17 @@ struct CompressEngine {
             let box = page.bounds(for: .mediaBox)
             guard box.width > 0, box.height > 0 else { return nil }
 
-            // Preserve an OCR text layer if the page carries one. A page with extractable text that
-            // cannot be faithfully re-embedded declines the whole document to gs (which keeps it):
-            // a rotated page (text placement on the baked-in-rotation raster is deferred), a layer
-            // outside WinAnsi (`extractTextLayer` returns nil), or one that yields no runs at all.
-            let ocrText: [PositionedText]
-            if page.string?.isEmpty == false {
-                guard ((page.rotation % 360) + 360) % 360 == 0,
-                      let runs = Self.extractTextLayer(from: page, mediaBox: box) else { return nil }
-                ocrText = runs
-                textPageIndices.append(index)
-            } else {
-                ocrText = []
-            }
+            // Read before the text, which widens the page's crop box.
+            let crop = Self.displayedCrop(of: page, mediaBox: box)
+
+            // Preserve an OCR text layer if the page carries one. Text that cannot be faithfully
+            // re-embedded declines the whole document to gs, which keeps it.
+            guard let ocrText = ScanTextLayer.text(on: page) else { return nil }
+            if !ocrText.isEmpty { textPageIndices.append(index) }
 
             // Render at the preset's bilevel DPI, bounded so a hostile /MediaBox cannot blow memory.
             let scale = CGFloat(preset.bilevelDPI) / 72.0
-            let longestSide = max(box.width, box.height)
+            let longestSide = Self.longestSide(of: page, box: box)
             let maxDimension = min(longestSide * scale, Self.maxBilevelPixels)
 
             // That cap is a memory guard and must never double as a silent quality decision. On a
@@ -626,6 +656,8 @@ struct CompressEngine {
             // displayed size (swapped at 90°/270°) and carries no `/Rotate` — see `BilevelPDFComposer.Page`.
             pages.append(.init(image: encoded,
                                size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
+                               crop: crop,
+                               userUnit: Self.userUnit(of: page),
                                text: ocrText))
             progress(Double(index + 1) / Double(document.pageCount))
         }
@@ -642,35 +674,11 @@ struct CompressEngine {
         if !textPageIndices.isEmpty {
             guard let rebuilt = PDFDocument(url: staged) else { return nil }
             for index in textPageIndices {
-                guard let page = rebuilt.page(at: index),
-                      !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard let page = rebuilt.page(at: index), ScanTextLayer.text(on: page)?.isEmpty == false
                 else { return nil }
             }
         }
         return data.count
-    }
-
-    /// Extract a page's text as normalised per-line runs for re-embedding on the Rung-2 rebuild, or
-    /// `nil` to decline the whole document. Returns `nil` when a run cannot be faithfully re-emitted
-    /// through the WinAnsi text layer (`PDFWriter.winAnsiWouldLose`) or when the page yields no runs
-    /// despite carrying text — both preserve the user's content by falling back to gs. Boxes are
-    /// normalised to the page's **displayed** space; the caller guarantees rotation 0, so displayed
-    /// space is the media box and this simple origin/size normalisation is exact.
-    private static func extractTextLayer(from page: PDFPage, mediaBox: CGRect) -> [PositionedText]? {
-        guard mediaBox.width > 0, mediaBox.height > 0,
-              let selection = page.selection(for: mediaBox) else { return nil }
-        var runs: [PositionedText] = []
-        for line in selection.selectionsByLine() {
-            guard let text = line.string, !text.isEmpty else { continue }
-            if PDFWriter.winAnsiWouldLose(text) { return nil }
-            let b = line.bounds(for: page)
-            let norm = CGRect(x: (b.minX - mediaBox.minX) / mediaBox.width,
-                              y: (b.minY - mediaBox.minY) / mediaBox.height,
-                              width: b.width / mediaBox.width,
-                              height: b.height / mediaBox.height)
-            runs.append(PositionedText(text: text, boundingBox: norm))
-        }
-        return runs.isEmpty ? nil : runs
     }
 
     /// Rung 3: per-page MRC with own-render JPEG fallback (spec §5). Returns the composed hybrid's
@@ -715,7 +723,7 @@ struct CompressEngine {
             // while paying only the honest byte count. Absent (non-single-image page — never on this
             // path) it does not constrain.
             let scale = CGFloat(preset.bilevelDPI) / 72.0
-            let longestSide = max(box.width, box.height)
+            let longestSide = Self.longestSide(of: page, box: box)
             let sourceCap = MRCClassifier.sourceImageLongEdge(of: page).map(CGFloat.init)
                 ?? .greatestFiniteMagnitude
             let maxDimension = min(longestSide * scale, Self.maxBilevelPixels, sourceCap)
@@ -740,7 +748,9 @@ struct CompressEngine {
             // The layers are rendered upright (rotation baked into the pixels), so the composed page
             // uses the displayed size (swapped at 90°/270°) and carries no `/Rotate` — see `MRCComposer.Page`.
             pages.append(MRCComposer.Page(content: content,
-                                          size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation)))
+                                          size: PDFWriter.displayedSize(mediaBox: box, rotation: page.rotation),
+                                          crop: Self.displayedCrop(of: page, mediaBox: box),
+                                          userUnit: Self.userUnit(of: page)))
             verdicts.append(verdict)
             if case .mrcEncoded = verdict { anyMRC = true }
             progress(Double(index + 1) / Double(document.pageCount))
@@ -817,7 +827,7 @@ struct CompressEngine {
         let scale = CGFloat(preset.imageDPI) / 72.0
         let sourceCap = MRCClassifier.sourceImageLongEdge(of: page).map(CGFloat.init)
             ?? .greatestFiniteMagnitude
-        let maxDimension = min(max(box.width, box.height) * scale, Self.maxBilevelPixels, sourceCap)
+        let maxDimension = min(Self.longestSide(of: page, box: box) * scale, Self.maxBilevelPixels, sourceCap)
         guard let image = try? service.render(page, maxDimension: maxDimension),
               let jpeg = MRCPageEncoder.encodeJPEG(image, quality: MRCPageEncoder.fallbackQuality(for: preset))
         else { throw MRCDecline() }
