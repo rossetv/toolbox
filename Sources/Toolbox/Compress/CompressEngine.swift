@@ -736,7 +736,7 @@ struct CompressEngine {
             progress(Double(index + 1) / Double(document.pageCount))
         }
 
-        let data = try BilevelPDFComposer.compose(pages: pages)
+        let data = try BilevelPDFComposer.compose(pages: pages, details: SourceDetails(of: document))
         let staged = work.appendingPathComponent("bilevel.pdf")
         try data.write(to: staged, options: .atomic)
 
@@ -831,7 +831,7 @@ struct CompressEngine {
         }   // per-page rasters go out of scope here — only the encoded payloads are retained (R13)
 
         guard anyMRC else { return nil }                // R7: no MRC page → nothing to gain over gs
-        let data = try MRCComposer.compose(pages: pages)
+        let data = try MRCComposer.compose(pages: pages, details: SourceDetails(of: document))
         let out = work.appendingPathComponent("mrc.pdf")
         try data.write(to: out, options: .atomic)
         return (out, data.count, MRCDocumentReport(verdicts: verdicts))

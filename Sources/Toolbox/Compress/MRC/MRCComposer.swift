@@ -55,7 +55,8 @@ enum MRCComposer {
         case invalidPageSize(CGSize)
     }
 
-    static func compose(pages: [Page]) throws -> Data {
+    /// - Parameter details: what the source says about itself, which the new document says too.
+    static func compose(pages: [Page], details: SourceDetails? = nil) throws -> Data {
         guard !pages.isEmpty else { throw Failure.noPages }
 
         // A jpeg page is 3 objects (page, content, image); an mrc page is 5 (page, content,
@@ -87,7 +88,7 @@ enum MRCComposer {
         let kids = pageObjectNumbers.map { "\($0) 0 R" }.joined(separator: " ")
 
         beginObject(1)
-        append("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        append("<< /Type /Catalog /Pages 2 0 R\(details?.catalog(pageObjects: pageObjectNumbers) ?? "") >>\nendobj\n")
 
         beginObject(2)
         append("<< /Type /Pages /Kids [\(kids)] /Count \(pages.count) >>\nendobj\n")
@@ -106,6 +107,7 @@ enum MRCComposer {
             let width = Self.number(page.size.width)
             let height = Self.number(page.size.height)
             let boxes = BilevelPDFComposer.boxEntries(crop: page.crop, userUnit: page.userUnit)
+                + (details?.pageEntries[index] ?? "")
 
             switch page.content {
             case .jpeg(let image):
@@ -162,6 +164,13 @@ enum MRCComposer {
             }
         }
 
+        let information = details?.information
+        if let information {
+            beginObject(offsets.count)
+            append("\(information)\nendobj\n")
+        }
+        let infoEntry = information == nil ? "" : " /Info \(offsets.count - 1) 0 R"
+
         let objectCount = offsets.count            // includes the free object 0
         let startxref = out.count
         append("xref\n0 \(objectCount)\n")
@@ -169,7 +178,7 @@ enum MRCComposer {
         for offset in offsets.dropFirst() {
             append(xrefEntry(offset: offset))
         }
-        append("trailer\n<< /Size \(objectCount) /Root 1 0 R >>\nstartxref\n\(startxref)\n%%EOF\n")
+        append("trailer\n<< /Size \(objectCount) /Root 1 0 R\(infoEntry) >>\nstartxref\n\(startxref)\n%%EOF\n")
         return out
     }
 
