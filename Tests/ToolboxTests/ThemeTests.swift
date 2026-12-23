@@ -20,7 +20,10 @@ final class ThemeTests: XCTestCase {
     // MARK: - Colour resolution helper
 
     private func resolved(_ color: Color, _ appearance: NSAppearance.Name) -> (r: Double, g: Double, b: Double, a: Double) {
-        let appearance = NSAppearance(named: appearance)!
+        // `named:` hands back the plain appearance for a high-contrast name while Increase Contrast
+        // is off, and the app's own bundle yields none: only a bundle without resources builds it.
+        let appearance = NSAppearance(appearanceNamed: appearance, bundle: Bundle(path: "/var/empty"))
+            ?? NSAppearance(named: appearance)!
         var resolvedColor: NSColor!
         appearance.performAsCurrentDrawingAppearance {
             resolvedColor = NSColor(color).usingColorSpace(.sRGB)
