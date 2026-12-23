@@ -432,7 +432,7 @@ struct CompareView: View {
         pressed = Pressed(note: model.recompressErrors[id], shipped: nil, kind: kind)
         let answer = Task { [model] in
             await model.resolveConsent(id, keeping: kind)
-            if let preference { await model.setScanPreference(preference) }
+            if let preference { await model.setScanPreference(preference, announcing: true) }
         }
         if waitsItsTurn { return advance() }
         Task {
@@ -463,7 +463,7 @@ struct CompareView: View {
         let shipped = job.flatMap { model.versions(for: $0)?.shipped }
         let isDone = pressed.kind.map { shipped?.variant == $0 } ?? (shipped != pressed.shipped)
         if isDone, let preference = pressed.preference {
-            Task { [model] in await model.setScanPreference(preference) }
+            Task { [model] in await model.setScanPreference(preference, announcing: true) }
         }
         let isAnswered = !model.isScanUnanswered(jobID)
         let note = model.recompressErrors[jobID]

@@ -125,6 +125,9 @@ final class QueueViewModel: ObservableObject {
     }
 
     private let defaults: UserDefaults
+    /// Set when every scan is chosen for along with an answer, and dropped once something newer
+    /// has been done.
+    @Published private(set) var scanNotice: ScanNotice?
 
     @Published private(set) var jobs: [ToolJob] = []
     @Published private(set) var isRunning = false {
@@ -703,8 +706,12 @@ final class QueueViewModel: ObservableObject {
 
     /// Remember what to do with such scans. Anything but asking also answers every waiting one
     /// whose versions are there. What the person chose for a file is never taken back.
-    func setScanPreference(_ preference: ScanPreference) async {
+    ///
+    /// `announcing` has the footer say so, for a choice made where nothing else shows it.
+    func setScanPreference(_ preference: ScanPreference, announcing: Bool = false) async {
+        let others = isUpdating() ? 0 : waitingScans.count
         scanPreference = preference
+        scanNotice = announcing ? preference.variant.map { ScanNotice(kept: $0, alsoWaiting: others) } : nil
         guard let kept = preference.variant, !isUpdating() else { return }
         defer { lookForWaitingScans() }
         // A file being read or made again can take minutes, which the others need not wait for.
@@ -833,6 +840,7 @@ final class QueueViewModel: ObservableObject {
         // Ahead of the removal: a choice refused here is still the user's to make. A question
         // already answered is not: two taps on the buttons must land one switch.
         guard !isUpdating(), let place = pendingConsents.firstIndex(of: id) else { return }
+        scanNotice = nil
         pendingConsents.remove(at: place)
         answersUnderWay.insert(id)
         let quality = versionStore.versions(for: id)?.shipped?.preset
@@ -1856,6 +1864,7 @@ final class QueueViewModel: ObservableObject {
         // A row being redone or switched still shows as done in the queue, and removing it would
         // discard the files that work is using.
         guard canClearList else { return }
+        scanNotice = nil
         // The sweep after the last removal drops each row's parked versions and reserved names.
         isClearing = true
         for job in queue.jobs { queue.remove(job.id) }
@@ -1914,6 +1923,7 @@ final class QueueViewModel: ObservableObject {
     /// quality is those alone; any other run takes the waiting files and the owed reads as well.
     private func start(_ redos: [(job: ToolJob, target: CompressPreset)], isQualityChange: Bool,
                        engine: any Compressing) {
+        scanNotice = nil
         // The run's settings lock here, before anything reads them (spec §6.5): every job of this
         // batch — including any added while it is live — resolves its destination, verb set and
         // preset through `activeSettings`, so a control the user moves mid-run cannot retarget
@@ -3856,6 +3866,7 @@ final class QueueViewModel: ObservableObject {
     /// - `.originalReference` is this type's own sequence, and takes the guard itself — no
     ///   `rerunForSwitch` hand-off exists on that path, so nothing else would ever clear it.
     func useCard(_ key: VersionCardKey, for job: ToolJob) async {
+        if key != .shipped { scanNotice = nil }
         switch key {
         case .shipped: return
         case .runnerUp: await useVersion(.runnerUp, for: job)

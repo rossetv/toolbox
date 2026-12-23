@@ -152,6 +152,43 @@ final class ScanChoiceTests: XCTestCase {
                        "a saved answer never takes back what was chosen by hand")
     }
 
+    // MARK: what is said once every scan is chosen for
+
+    func testChoosingForEveryScanWithAnAnswerSaysSoAndCountsTheOthersWaiting() async throws {
+        let env = try env()
+        let model = env.model
+        let first = try await finishedRow(env)
+        _ = try await finishedRow(env, try Fixtures.blankPDF())
+
+        await model.resolveConsent(first, keeping: .plain)
+        await model.setScanPreference(.realPaper, announcing: true)
+
+        XCTAssertEqual(model.scanNotice, ScanNotice(kept: .plain, alsoWaiting: 1))
+    }
+
+    func testWhatWasSaidGoesOnceItIsOutOfDate() async throws {
+        let env = try env()
+        let model = env.model
+        let id = try await finishedRow(env)
+        func says(until act: () async throws -> Void) async throws -> ScanNotice? {
+            await model.setScanPreference(.realPaper, announcing: true)
+            XCTAssertNotNil(model.scanNotice, "precondition")
+            try await act()
+            return model.scanNotice
+        }
+
+        var after = try await says { await model.setScanPreference(.ask) }
+        XCTAssertNil(after, "back to asking")
+        after = try await says { await model.setScanPreference(.sharpText) }
+        XCTAssertNil(after, "chosen from the menu, which shows its own tick")
+        after = try await says { await model.useCard(.runnerUp, for: try job(model, id)) }
+        XCTAssertNil(after, "a version chosen by hand")
+        after = try await says { _ = try await finishedRow(env, try Fixtures.blankPDF()) }
+        XCTAssertNil(after, "a new run reports itself")
+        after = try await says { model.clearList() }
+        XCTAssertNil(after, "the list it spoke of has gone")
+    }
+
     // MARK: a choice by hand beside a saved answer
 
     private func untilSwitching(_ model: QueueViewModel) async {
