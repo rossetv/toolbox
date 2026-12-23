@@ -24,17 +24,21 @@ enum BilevelPDFComposer {
         /// these displayed dimensions and a viewer shows it the right way up. Re-stamping the
         /// source `/Rotate` here would turn the already-upright scan a second time.
         let size: CGSize
-        /// An invisible OCR text layer to re-embed on this page, its boxes **normalised to the
-        /// composed page's own displayed space** (bottom-left origin, 0…1). Empty for a scan with
-        /// no text. Because the composed page has origin (0,0), no `/Rotate`, and MediaBox equal to
-        /// `size`, the identity geometry `PageGeometry(mediaBox: [0 0 size], rotation: 0)` maps
-        /// these straight through `PDFWriter.contentStream` — the same emitter the OCR tool uses,
-        /// so a scan that was OCR'd keeps its searchable layer through a Rung-2 rebuild.
-        let text: [PositionedText]
+        /// The page's `/CropBox`, in the composed page's own space. Nil when the source has none.
+        let crop: CGRect?
+        /// The source page's `/UserUnit`, so that the page keeps its size on paper.
+        let userUnit: CGFloat
+        /// An invisible OCR text layer to re-embed on this page. Empty for a scan with no text.
+        /// `PDFWriter.contentStream` — the same emitter the OCR tool uses — sets text that reads
+        /// upright on a turned page, so each part is written with its own rotation as the page's.
+        let text: [TurnedText]
 
-        init(image: CCITTEncoder.Encoded, size: CGSize, text: [PositionedText] = []) {
+        init(image: CCITTEncoder.Encoded, size: CGSize, crop: CGRect? = nil, userUnit: CGFloat = 1,
+             text: [TurnedText] = []) {
             self.image = image
             self.size = size
+            self.crop = crop
+            self.userUnit = userUnit
             self.text = text
         }
     }
@@ -101,7 +105,7 @@ enum BilevelPDFComposer {
             let fontEntry = page.text.isEmpty ? "" : " /Font << /\(fontResource) \(fontObject) 0 R >>"
             beginObject(pageObject)
             append("""
-            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)] \
+            << /Type /Page /Parent 2 0 R /MediaBox [0 0 \(width) \(height)]\(boxEntries(crop: page.crop, userUnit: page.userUnit)) \
             /Resources << /XObject << /Im0 \(imageObject) 0 R >>\(fontEntry) >> \
             /Contents \(contentObject) 0 R >>
             endobj
@@ -109,13 +113,12 @@ enum BilevelPDFComposer {
             """)
 
             // Paint the image across the whole page, then the invisible OCR layer (render mode 3)
-            // on top via the shared emitter. The page has origin (0,0), no `/Rotate` and MediaBox
-            // = displayed size, so an identity geometry maps the normalised boxes straight through.
+            // on top via the shared emitter.
             var content = "q\n\(width) 0 0 \(height) 0 0 cm\n/Im0 Do\nQ\n"
-            if !page.text.isEmpty {
+            for part in page.text {
                 content += "\n" + PDFWriter.contentStream(
-                    for: page.text,
-                    geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: 0),
+                    for: part.runs,
+                    geometry: PageGeometry(mediaBox: CGRect(origin: .zero, size: page.size), rotation: part.rotation),
                     fontResource: fontResource)
             }
             // WinAnsi text carries bytes 0x80…0xFF that must be emitted **one byte each**, not
@@ -125,10 +128,13 @@ enum BilevelPDFComposer {
             guard let contentBytes = content.data(using: .isoLatin1) else {
                 throw Failure.textNotLatin1                 // unreachable: all scalars ≤ 0xFF
             }
+            // A layer placed word by word can be as large as the page's picture, so it is packed.
+            let packed = page.text.isEmpty ? nil : Self.zlib(contentBytes)
+            let body = packed ?? contentBytes
             beginObject(contentObject)
-            append("<< /Length \(contentBytes.count) >>\nstream\n")
-            out.append(contentBytes)
-            append("endstream\nendobj\n")
+            append("<< /Length \(body.count)\(packed == nil ? "" : " /Filter /FlateDecode") >>\nstream\n")
+            out.append(body)
+            append("\nendstream\nendobj\n")
 
             beginObject(imageObject)
             append("""
@@ -158,6 +164,30 @@ enum BilevelPDFComposer {
         }
         append("trailer\n<< /Size \(objectCount) /Root 1 0 R >>\nstartxref\n\(startxref)\n%%EOF\n")
         return out
+    }
+
+    /// The page dictionary's `/CropBox` and `/UserUnit` entries, each left out when it says nothing.
+    static func boxEntries(crop: CGRect?, userUnit: CGFloat) -> String {
+        var entries = ""
+        if let crop {
+            let corners = [crop.minX, crop.minY, crop.maxX, crop.maxY].map(number).joined(separator: " ")
+            entries += " /CropBox [\(corners)]"
+        }
+        if userUnit != 1 { entries += " /UserUnit \(number(userUnit))" }
+        return entries
+    }
+
+    /// `data` as `/FlateDecode` reads it: Apple gives bare DEFLATE, which zlib wraps in a two-byte
+    /// header and a checksum.
+    private static func zlib(_ data: Data) -> Data? {
+        guard let deflated = try? (data as NSData).compressed(using: .zlib) else { return nil }
+        var a: UInt32 = 1, b: UInt32 = 0
+        for byte in data {
+            a = (a + UInt32(byte)) % 65521
+            b = (b + a) % 65521
+        }
+        let checksum = [b >> 8, b & 0xFF, a >> 8, a & 0xFF].map { UInt8($0) }
+        return Data([0x78, 0x9C]) + (deflated as Data) + Data(checksum)
     }
 
     /// A single 20-byte classic-xref entry for an in-use object. `%ld` (not `%d`) is required:

@@ -64,7 +64,8 @@ final class BilevelPDFComposerTests: XCTestCase {
                            boundingBox: CGRect(x: 0.1, y: 0.4, width: 0.4, height: 0.03)),
         ]
         let data = try BilevelPDFComposer.compose(pages: [
-            .init(image: encoded, size: CGSize(width: 612, height: 792), text: runs),
+            .init(image: encoded, size: CGSize(width: 612, height: 792),
+                  text: [TurnedText(rotation: 0, runs: runs)]),
             .init(image: encoded, size: CGSize(width: 612, height: 792)),   // text-free page
         ])
         let doc = try XCTUnwrap(PDFDocument(data: data))
