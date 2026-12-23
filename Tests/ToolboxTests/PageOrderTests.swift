@@ -106,6 +106,26 @@ final class PageOrderTests: XCTestCase {
         }
     }
 
+    private static let note = "/Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] /FS 6 0 R >>]"
+
+    func testANoteCountsOnlyOnAPageOfThePageTree() throws {
+        let none = try XCTUnwrap(PDFDocument(url: Self.associating()))
+        let elsewhere = [
+            ("removed page a link targets", "/OpenAction << /S /GoTo /D [<< /Type /Page \(Self.note) >> /Fit] >>"),
+            ("template page", "/Names << /Templates << /Names [(t) << /Type /Template \(Self.note) >>] >> >>"),
+        ]
+        for (name, catalog) in elsewhere {
+            let source = try XCTUnwrap(PDFDocument(url: Self.associating(catalog)), name)
+            XCTAssertTrue(none.keepsAttachedFiles(of: source), name)
+        }
+    }
+
+    func testAPageIsNotTakenForATag() throws {
+        let none = try XCTUnwrap(PDFDocument(url: Self.associating()))
+        let source = try XCTUnwrap(PDFDocument(url: Self.associating(Self.tagged, page: "/P 15 0 R \(Self.note)")))
+        XCTAssertFalse(none.keepsAttachedFiles(of: source))
+    }
+
     // MARK: a search given up, as one through very long arrays is before macOS 26
 
     /// An array of 100 entries, which costs 10,000 to read.
@@ -117,6 +137,14 @@ final class PageOrderTests: XCTestCase {
         XCTAssertThrowsError(try OutputValidator(maxSearchWork: 5_000).validate(input: file, output: file)) {
             guard case CompressError.validationFailed = $0 else { return XCTFail("\($0)") }
         }
+    }
+
+    /// Such a list is read twice: for the files it names, and for what else it holds.
+    func testAListOfAssociatedFilesCountsTowardsTheLimit() throws {
+        let file = try Self.associating(page: "/AF [\(String(repeating: "null ", count: 100))]")
+        let document = try XCTUnwrap(PDFDocument(url: file))
+        XCTAssertTrue(try document.hasEveryAttachedFile(of: document, maxSearchWork: 25_000))
+        XCTAssertThrowsError(try document.hasEveryAttachedFile(of: document, maxSearchWork: 15_000))
     }
 
     /// The answer also words why a result was refused, so it must not blame files never looked for.
