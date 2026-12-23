@@ -1763,7 +1763,7 @@ final class QueueViewModel: ObservableObject {
         let isAnotherFile = unlockedFiles[id].map { $0.stamp != FileStamp(url) } == true
         if isAnotherFile { unlockedFiles[id] = nil }
         passwordChecks[id] = nil
-        passwordRefusals[id] = isAnotherFile ? Self.passwordNoLongerOpens : nil
+        passwordRefusals[id] = isAnotherFile ? Self.changedSincePasswordTyped : nil
         inspections[id] = nil
         skippedRows.remove(id)
         stoppedRows.remove(id)
@@ -1887,11 +1887,16 @@ final class QueueViewModel: ObservableObject {
         let stamp: FileStamp
     }
 
+    /// Said when the password was tried and refused.
     static let passwordNoLongerOpens = "That password no longer opens this file."
+    /// Said when the file changed and nothing has tried the password on it, which may still open it.
+    static let changedSincePasswordTyped = "This file has changed. Type its password again."
 
     /// Something is being typed for the row: why it was asked again has been read.
     func passwordTyped(for id: ToolJob.ID) {
-        if passwordRefusals[id] == Self.passwordNoLongerOpens { passwordRefusals[id] = nil }
+        if [Self.passwordNoLongerOpens, Self.changedSincePasswordTyped].contains(passwordRefusals[id]) {
+            passwordRefusals[id] = nil
+        }
     }
 
     /// Whether the row waits for a password. One can be typed when no run is on.
@@ -1944,7 +1949,7 @@ final class QueueViewModel: ObservableObject {
         guard found.needsPassword else { return Protection(password: nil) }
         guard let unlocked = unlockedFiles[id] else { throw CompressError.encrypted }
         guard unlocked.stamp == FileStamp(url) else {
-            passwordRefusals[id] = Self.passwordNoLongerOpens
+            passwordRefusals[id] = Self.changedSincePasswordTyped
             throw CompressError.encrypted
         }
         return Protection(password: unlocked.password)
@@ -2078,7 +2083,7 @@ final class QueueViewModel: ObservableObject {
               let now = FileStamp(job.url), now != unlocked.stamp else { return false }
         unlockedFiles[job.id] = nil
         // Taken back if the new file turns out to need none.
-        passwordRefusals[job.id] = Self.passwordNoLongerOpens
+        passwordRefusals[job.id] = Self.changedSincePasswordTyped
         // Until it has been looked at, so that no run takes it.
         inspections[job.id] = RowInspection(problem: .locked)
         return true

@@ -332,6 +332,12 @@ final class LockedQueueTests: XCTestCase {
 
             XCTAssertEqual(env.row(first)?.shipped?.variant, .plain)
             XCTAssertTrue(env.model.needsPassword(second), "date kept: \(keepsDate)")
+            // Only where nothing on the file showed the change was the old password tried on it.
+            XCTAssertEqual(env.model.passwordRefusals[second],
+                           keepsDate ? "That password no longer opens this file."
+                                     : "This file has changed. Type its password again.", "date kept: \(keepsDate)")
+            env.model.passwordTyped(for: second)
+            XCTAssertNil(env.model.passwordRefusals[second], "it has been read once something is typed")
             XCTAssertEqual(env.history.batches.first?.failureNote, "one was password-locked")
             try env.assertEverythingIsLocked(.password, files: 2)
 

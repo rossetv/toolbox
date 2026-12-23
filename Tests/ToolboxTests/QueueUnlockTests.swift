@@ -121,6 +121,8 @@ final class QueueUnlockTests: XCTestCase {
 
     // MARK: - Forgetting
 
+    private let changed = "This file has changed. Type its password again."
+
     func testRemovingClearingOrChangingTheFileForgetsThePassword() async throws {
         let ways: [(String, @MainActor (QueueViewModel, ToolJob) throws -> Void)] = [
             ("removed", { model, job in model.remove(job) }),
@@ -134,6 +136,10 @@ final class QueueUnlockTests: XCTestCase {
             XCTAssertNotNil(env.model.password(for: id), name)
             try forget(env.model, try XCTUnwrap(env.model.jobs.first))
             XCTAssertNil(env.model.password(for: id), name)
+            if name == "another file" {
+                // Nothing tried the old password on it, so the row does not say it was refused.
+                XCTAssertEqual(env.model.passwordRefusals[id], changed, name)
+            }
         }
     }
 
@@ -162,6 +168,7 @@ final class QueueUnlockTests: XCTestCase {
             look(env.model, job.url)
             XCTAssertFalse(env.model.needsPassword(id), "\(name): not changed yet")
 
+            // Saved again, with the same password.
             try Data(contentsOf: LockedFixtures.pdf(pages: 5)).write(to: job.url)
             XCTAssertNil(env.model.currentPassword(for: job), name)
             look(env.model, job.url)
@@ -170,7 +177,7 @@ final class QueueUnlockTests: XCTestCase {
             XCTAssertNil(env.model.password(for: id), name)
             // Once the file has been looked at again, the reason is still there.
             try await Task.sleep(nanoseconds: 300_000_000)
-            XCTAssertEqual(env.model.passwordRefusals[id], "That password no longer opens this file.", name)
+            XCTAssertEqual(env.model.passwordRefusals[id], changed, name)
             env.model.clearList()
         }
     }
@@ -187,7 +194,7 @@ final class QueueUnlockTests: XCTestCase {
         try replacement.write(to: url)
         try await waitUntil(timeout: 5) { !env.model.isRunning && env.model.needsPassword(id) }
 
-        XCTAssertEqual(env.model.passwordRefusals[id], "That password no longer opens this file.")
+        XCTAssertEqual(env.model.passwordRefusals[id], changed)
         env.model.passwordTyped(for: id)
         XCTAssertNil(env.model.passwordRefusals[id], "it has been read once something is typed")
 
