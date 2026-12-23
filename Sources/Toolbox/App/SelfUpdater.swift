@@ -318,7 +318,8 @@ final class SelfUpdater: NSObject, ObservableObject, URLSessionTaskDelegate {
             return
         }
         await fetch(dmgURL, version: version, into: workdir, session: session, beside: sweep)
-        if prepared?.workdir != workdir { await removeWorkDirectory(workdir) }
+        // Not waited for: a disk image can be slow to let go, and Update must answer meanwhile.
+        if prepared?.workdir != workdir { Task { await removeWorkDirectory(workdir) } }
     }
 
     /// Off the main thread, as listing the attached disk images can take seconds.

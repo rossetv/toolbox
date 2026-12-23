@@ -581,15 +581,38 @@ final class SelfUpdaterTests: XCTestCase {
                 return LaunchSweep.hdiutil($0)
             })
             await updater.update(release: release(dmgURL: server.url("/Toolbox.dmg")))
-            // A refused download is removed as the update ends, a checked one on Cancel.
+            // A refused download is removed after the update ends, a checked one on Cancel.
             if let download = updater.preparedDownload {
                 updater.cancel()
                 try await waitUntil(timeout: 10) { !FileManager.default.fileExists(atPath: download.path) }
             }
+            try await waitUntil(timeout: 10) { !looks.wasOnMain.isEmpty }
 
             XCTAssertFalse(looks.wasOnMain.isEmpty, "refused: \(isRefused)")
             XCTAssertFalse(looks.wasOnMain.contains(true), "refused: \(isRefused)")
         }
+    }
+
+    /// Listing or detaching a disk image can take a long time.
+    @MainActor
+    func testAFailedDownloadCanBeTriedAgainWhileItsFolderIsStillBeingRemoved() async throws {
+        let server = try startDMGServer()
+        server.route("/Toolbox.dmg", .init(status: 500, body: Data()))
+        let held = DispatchSemaphore(value: 0)
+        let looked = ThreadLog()
+        let updater = try makeUpdater(bundle: makeInstalledApp(), relaunches: RelaunchLog(), hdiutil: {
+            _ = held.wait(timeout: .now() + 5)
+            looked.note()
+            return LaunchSweep.hdiutil($0)
+        })
+        let available = release(dmgURL: server.url("/Toolbox.dmg"))
+
+        await updater.update(release: available)
+
+        XCTAssertTrue(looked.wasOnMain.isEmpty, "the button waited for the tidy-up")
+        await updater.update(release: available)
+        XCTAssertEqual(server.servedPaths.filter { $0 == "/Toolbox.dmg" }.count, 2)
+        for _ in 0..<20 { held.signal() }
     }
 
     @MainActor
