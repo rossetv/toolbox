@@ -34,6 +34,8 @@ final class QueueViewModel: ObservableObject {
             // the message there would mean an explicit button press failed silently.
             recompressErrors = [:]
             restingRows = []
+            // A change still going clears them itself, as each file is made.
+            if !isRunning, !isPuttingKeptVersionsBack { replacedSettings = [:] }
             forgetStopsForAnotherQuality()
             // Cleared BEFORE the reestimate, which is the only republish this observer needs:
             // `reestimatePendingJobs()`'s whole body is `publishJobs()`, so a trailing call would
@@ -712,9 +714,8 @@ final class QueueViewModel: ObservableObject {
     ///
     /// `announcing` has the footer say so, for a choice made where nothing else shows it.
     func setScanPreference(_ preference: ScanPreference, announcing: Bool = false) async {
-        let others = isUpdating() ? 0 : waitingScans.count
         scanPreference = preference
-        scanNotice = announcing ? preference.variant.map { ScanNotice(kept: $0, alsoWaiting: others) } : nil
+        scanNotice = announcing ? preference.variant.map { ScanNotice(kept: $0, alsoWaiting: 0) } : nil
         guard let kept = preference.variant, !isUpdating() else { return }
         defer { lookForWaitingScans() }
         // A file being read or made again can take minutes, which the others need not wait for.
@@ -724,7 +725,10 @@ final class QueueViewModel: ObservableObject {
             // Chosen again while an earlier file waited its turn.
             guard scanPreference == preference else { return }
             if isScanUnanswered(id) {
-                await settle(id, keeping: kept)
+                // Nothing is said again once something newer has dropped the note.
+                if await settle(id, keeping: kept), scanPreference == preference {
+                    scanNotice?.alsoWaiting += 1
+                }
             } else {
                 // Another version is in use by now, which no preference takes away.
                 pendingConsents.removeAll { $0 == id }
@@ -734,18 +738,19 @@ final class QueueViewModel: ObservableObject {
 
     /// Answers a waiting question by the saved preference. The question stays until that is done, so
     /// that a version chosen by hand meanwhile can answer it first.
-    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async {
+    private func settle(_ id: ToolJob.ID, keeping kept: EngineVariant) async -> Bool {
         await waitToSwitch(id)
         guard pendingConsents.contains(id), scanPreference.variant == kept, isFinishedFileThere(id),
               let pair = versionStore.versions(for: id)?.scanPair,
               pair.shipped.variant == kept || FileManager.default.fileExists(
                 atPath: (kept == .mrc ? pair.sharp : pair.paper).url.path) else {
             endSwitch(id)
-            return
+            return false
         }
         settlingByPreference.insert(id)
-        _ = await keep(kept, for: id)
+        let isKept = await keep(kept, for: id)
         settlingByPreference.remove(id)
+        return isKept
     }
 
     /// Puts back a question whose answer did not take effect, while there is still a choice.
@@ -1279,6 +1284,11 @@ final class QueueViewModel: ObservableObject {
         return overrides[id]?.preset ?? batch ?? activeSettings.preset
     }
 
+    /// For the batch quality having moved while a change was still going.
+    private func dropReplacedSettingsForAnotherQuality() {
+        replacedSettings = replacedSettings.filter { $0.value == preset }
+    }
+
     private func clearReplacedSetting(_ id: ToolJob.ID, madeAt quality: CompressPreset) {
         guard replacedSettings[id] == quality, var own = overrides[id] else { return }
         replacedSettings[id] = nil
@@ -1354,13 +1364,15 @@ final class QueueViewModel: ObservableObject {
     func setOverride(_ override: RowOverride?, for id: ToolJob.ID) {
         let collapsed = override.map(collapsingBatchMatches)
         let normalised = (collapsed?.isEmpty ?? true) ? nil : collapsed
+        // Any pick here is what the file uses from now, even the one it already had.
+        let wasReplaced = replacedSettings.removeValue(forKey: id) != nil
         // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
-        let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
+        let isWantedAgain = (wasReplaced || override?.preset != overrides[id]?.preset)
+            && restingRows.remove(id) != nil
         if isWantedAgain { failedChanges[id] = nil }
-        // A quality chosen now is the file's own again.
-        if override?.preset != overrides[id]?.preset { replacedSettings[id] = nil }
         guard overrides[id] != normalised else {
-            if isWantedAgain { publishJobs() }
+            if wasReplaced { forgetStopsForAnotherQuality() }
+            if wasReplaced || isWantedAgain { publishJobs() }
             return
         }
         let rebuildChanged = (overrides[id]?.rebuildScan ?? true) != (normalised?.rebuildScan ?? true)
@@ -1636,6 +1648,7 @@ final class QueueViewModel: ObservableObject {
         // which would otherwise be handed to the engine as if it were a local path.
         let dropped = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "pdf" }
         guard !dropped.isEmpty else { return }
+        scanNotice = nil
         // A finished row still to be read, or not yet done with by this run, would give the same
         // file a second output.
         let waiting = Set(unreadJobs.map(\.id))
@@ -1871,6 +1884,7 @@ final class QueueViewModel: ObservableObject {
         // A row being redone or switched still shows as done in the queue, and removing it would
         // discard the files that work is using.
         guard !isRunning, !switchesInFlight.contains(job.id) else { return }
+        scanNotice = nil
         queue.remove(job.id)
     }
 
@@ -2113,6 +2127,7 @@ final class QueueViewModel: ObservableObject {
             lastRun = runCancelled ? nil : batchStartTime.map { (Date().timeIntervalSince($0), Set(runIDs)) }
             heldNames.subtract(planned)
             lockedRun = nil
+            dropReplacedSettingsForAnotherQuality()
             runIDs = []
             runQueuedIDs = []
             runWeights = [:]
@@ -2148,8 +2163,8 @@ final class QueueViewModel: ObservableObject {
             publishJobs()
             return
         }
-        for id in changing where overrides[id]?.preset != nil { replacedSettings[id] = target }
         preset = target
+        for id in changing where overrides[id]?.preset != nil { replacedSettings[id] = target }
         restingRows = Set(files.map(\.id)).subtracting(changing)
         stoppedRedos = stoppedRedos.filter { !restingRows.contains($0.key) }
         qualityRun = QualityRun(target: target, files: files.filter { changing.contains($0.id) },
@@ -2239,6 +2254,7 @@ final class QueueViewModel: ObservableObject {
     private func startChanges(_ changes: [Change], isQualityChange: Bool, engine: any Compressing) {
         guard !isChangeStopped, !isUpdating() else {
             for (id, target) in changes { stoppedRedos[id] = target }
+            dropReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }
@@ -2248,6 +2264,7 @@ final class QueueViewModel: ObservableObject {
             return (job, change.target)
         }
         guard !redos.isEmpty || (!isQualityChange && (healthyQueuedCount > 0 || !unreadJobs.isEmpty)) else {
+            dropReplacedSettingsForAnotherQuality()
             publishJobs()
             return
         }

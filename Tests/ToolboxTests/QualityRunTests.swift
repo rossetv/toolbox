@@ -309,6 +309,29 @@ final class QualityRunTests: XCTestCase {
                        "another batch quality leaves the file its own")
     }
 
+    func testAfterAFailedChangeAPickForTheFileOrTheBatchGivesItItsOwnSettingAgain() async throws {
+        let env = try env(), model = env.model
+        let files = try await finished(1, env)
+        let file = id(0, model), own = RowOverride(preset: .maximumQuality)
+        model.setOverride(own, for: file)
+        env.engine.failing = [files[0]]
+        func failTheChange() async throws {
+            await model.changeQuality(to: .smallestSize, ids: [file])
+            try await finish(model)
+            XCTAssertEqual(model.effectivePreset(for: file), .smallestSize, "precondition")
+        }
+
+        try await failTheChange()
+        model.setOverride(own, for: file)
+        XCTAssertEqual(model.effectivePreset(for: file), .maximumQuality)
+        XCTAssertEqual(model.recompressState(for: model.jobs[0]), .armed(.maximumQuality))
+
+        try await failTheChange()
+        model.preset = .balanced
+        model.preset = .smallestSize
+        XCTAssertEqual(model.effectivePreset(for: file), .maximumQuality)
+    }
+
     func testAFilesOwnQualityIsClearedWhenItsKeptVersionIsPutBack() async throws {
         let env = try env(), model = env.model
         _ = try await changedOnce(1, env)

@@ -166,6 +166,31 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertEqual(model.scanNotice, ScanNotice(kept: .plain, alsoWaiting: 1))
     }
 
+    func testAPostponedScanSettledAlongWithAnAnswerIsCounted() async throws {
+        let env = try env(), model = env.model
+        let first = try await finishedRow(env)
+        let second = try await finishedRow(env, try Fixtures.blankPDF())
+        model.postponeScan(second)
+
+        await model.resolveConsent(first, keeping: .plain)
+        await model.setScanPreference(.realPaper, announcing: true)
+
+        XCTAssertEqual(model.scanNotice?.alsoWaiting, 1)
+    }
+
+    func testAScanThatCouldNotBeSettledIsNotCounted() async throws {
+        let env = try env(), model = env.model
+        let first = try await finishedRow(env)
+        let second = try await finishedRow(env, try Fixtures.blankPDF())
+        let paper = try XCTUnwrap(try row(model, second).runnerUp?.url)
+
+        await model.resolveConsent(first, keeping: .plain)
+        try FileManager.default.removeItem(at: paper)
+        await model.setScanPreference(.realPaper, announcing: true)
+
+        XCTAssertEqual(model.scanNotice?.alsoWaiting, 0)
+    }
+
     func testWhatWasSaidGoesOnceItIsOutOfDate() async throws {
         let env = try env()
         let model = env.model
@@ -185,6 +210,11 @@ final class ScanChoiceTests: XCTestCase {
         XCTAssertNil(after, "a version chosen by hand")
         after = try await says { _ = try await finishedRow(env, try Fixtures.blankPDF()) }
         XCTAssertNil(after, "a new run reports itself")
+        let added = try Fixtures.blankPDF()
+        after = try await says { model.add([added]) }
+        XCTAssertNil(after, "files added, whose estimate it would hide")
+        after = try await says { model.remove(try XCTUnwrap(model.jobs.last)) }
+        XCTAssertNil(after, "a file removed")
         after = try await says { model.clearList() }
         XCTAssertNil(after, "the list it spoke of has gone")
     }
