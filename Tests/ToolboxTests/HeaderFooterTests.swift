@@ -177,6 +177,25 @@ final class HeaderFooterTests: XCTestCase {
         XCTAssertFalse(names.contains { $0.localizedCaseInsensitiveContains("arrow") || $0.contains("+") }, tree)
     }
 
+    func testACutFolderNameIsStillSpokenInFull() async throws {
+        let env = try HeavyEnv()
+        try await env.addRow()
+        let folder = "Household paperwork and receipts to keep for the accountant, second half"
+        env.model.outputFolder = URL(fileURLWithPath: "/nowhere/\(folder)", isDirectory: true)
+        XCTAssertNotEqual(QueueHeaderView.shortFolderName(folder), folder)
+        ViewProbe.listen(true)
+        let window = offScreenWindow(QueueHeaderView(
+            model: env.model, state: .ready, onAdd: {}, onClear: {}, onChooseFolder: {}, onRecentBatches: {},
+            onAbout: {}, onCancel: {}, qualityPresented: .constant(false), ocrPresented: .constant(false)))
+        defer { ViewProbe.close(window) }
+        window.orderBack(nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let tree = ViewProbe.dump(window)
+
+        XCTAssertTrue(tree.contains(folder), tree)
+    }
+
     /// A card may wrap its line of facts, but only between them.
     func testARecentBatchsFactsAreNeverBrokenInTwo() {
         XCTAssertEqual(BatchCard.unbroken("11:25 \u{00B7} 1 password-locked"),

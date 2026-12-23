@@ -400,8 +400,15 @@ struct CompareView: View {
         // The title's words are the same for the next scan, so its name is said. `load` may have
         // moved on again, and said that one.
         if !isFirst, jobID == id, !isLeaving, let name = loaded?.name {
-            AccessibilityNotification.Announcement("Next scan: \(name)").post()
+            AccessibilityNotification.Announcement(Self.nextScanAnnouncement(name)).post()
         }
+    }
+
+    static func nextScanAnnouncement(_ name: String) -> AttributedString {
+        var words = AttributedString("Next scan: \(name)")
+        // Focus moves to the title in the same breath, and would cut a plain announcement off.
+        words.accessibilitySpeechAnnouncementPriority = .high
+        return words
     }
 
     /// Reads the facts again, from the queue and the disk.

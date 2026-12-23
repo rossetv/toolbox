@@ -250,6 +250,13 @@ final class CompareSidesTests: XCTestCase {
         try await waitUntil(timeout: 2) { held.geometry.line > 50 }
     }
 
+    func testTheNextScansNameIsNotCutOffByTheMoveOfFocus() {
+        let words = CompareView.nextScanAnnouncement("Lease.pdf")
+
+        XCTAssertEqual(String(words.characters), "Next scan: Lease.pdf")
+        XCTAssertEqual(words.accessibilitySpeechAnnouncementPriority, .high)
+    }
+
     func testReturnIsDoneWhenChangingAVersionAndAnswersNoQuestion() async throws {
         let env = try HeavyEnv()
         let job = try await env.runToDone()
