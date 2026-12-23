@@ -562,6 +562,26 @@ final class QueuePassTests: XCTestCase {
         XCTAssertEqual(model.settled.mark, .same)
     }
 
+    func testAFileNotAllowedInTheRunIsStillCountedAsOneThatCantBeOpened() async throws {
+        let env = try HeavyEnv()
+        let model = env.model
+        let files = try copies(of: env.input, count: 2)
+        env.stub.errorToThrow = OpenGuardError.notAllowed
+        env.stub.throwOnCall = 1
+        let first = try await env.addRow(files[0])
+        try await run(env, files: 1)
+        env.stub.throwOnCall = 2
+        let second = try await env.addRow(files[1])
+        try await run(env, files: 1)
+
+        XCTAssertEqual(model.settled.details.map(\.text), ["2 can't be opened"])
+        // With its permissions put right, the row is still the way to try it again.
+        model.remove(try job(model, second))
+        let row = QueueRowsView.describe(job: try job(model, first), model: model, state: .problems)
+        XCTAssertEqual(row.actions.button?.title, "Try Again")
+        XCTAssertEqual(model.settled.nextStep, .rowHasIt)
+    }
+
     /// The rescued row is warn/degraded, never "failed" — the Problems footer's promise ("Files
     /// that failed were not touched at all") has to stay true.
     func testRescuedRowClassifiedWarnNotFailed() async throws {

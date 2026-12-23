@@ -38,6 +38,8 @@ struct SettledList: Equatable {
         var hasNote = false
         /// A failed switch left the row with no new file it can point at.
         var lost = false
+        /// The row offers to try again, although its failure has a known cause.
+        var offersRetry = false
         /// Not read yet because Start has not been pressed since it was asked for again.
         var readQueued = false
         /// A scan's question is unanswered, whatever group the row is in.
@@ -232,8 +234,9 @@ struct SettledList: Equatable {
             headline = !fruitless.isEmpty ? (look?.text ?? "Nothing new was made")
                 : rows.skipped.count == total ? "\(QueueByteFormat.count(total, "file")) skipped"
                 : total == 1 ? "This file couldn't be done"
-                // A file still waiting for its password has not been tried.
-                : !rows.same.isEmpty || !rows.awaitingPassword.isEmpty ? (look?.text ?? "Finished")
+                // A file skipped, or still waiting for its password, has not been tried.
+                : !rows.same.isEmpty || !rows.awaitingPassword.isEmpty || !rows.skipped.isEmpty
+                ? (look?.text ?? "Finished")
                 : "None of the \(total) files could be done"
             line = total == 1 ? lines("Your original hasn't been changed")
                 : rows.blocked.isEmpty ? lines("Your originals haven't been changed")
@@ -521,7 +524,7 @@ struct SettledList: Equatable {
         if canStart, !rows.notRead.isEmpty { return run("Finish Reading") }
         if !rows.made.isEmpty { return .showInFinder }
         if rows.files.count == 1, let only = rows.blocked.first,
-           only.problem == .missing || (only.problem == nil && !only.lost) {
+           only.offersRetry || only.problem == .missing || (only.problem == nil && !only.lost) {
             return .rowHasIt
         }
         return .addFiles

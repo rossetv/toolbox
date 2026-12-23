@@ -60,6 +60,7 @@ enum RowProblem: Equatable {
         case lockedMessage: return .locked
         case missingMessage: return .missing
         case unreadableMessage: return .unreadable
+        case OpenGuardError.notAllowed.errorDescription ?? "": return .notAllowed
         default: return nil
         }
     }

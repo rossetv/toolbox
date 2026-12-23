@@ -257,6 +257,13 @@ final class SettledListTests: XCTestCase {
         XCTAssertEqual(SettledList(files: [blocked("a", .unreadable)]).nextStep, .addFiles)
     }
 
+    func testASkippedFileIsNotCountedAsOneThatCouldNotBeDone() {
+        let list = SettledList(files: [row("a", .skipped), blocked("b", .missing)])
+
+        XCTAssertEqual(list.headline, "1 file needs a look")
+        XCTAssertEqual(texts(list), ["1 moved or renamed", "1 skipped"])
+    }
+
     private func waiting(_ name: String) -> SettledList.File {
         var file = blocked(name, .locked)
         file.awaitsPassword = true

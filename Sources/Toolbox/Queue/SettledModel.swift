@@ -140,6 +140,7 @@ extension QueueViewModel {
             file.problem = RowProblem.fromRunTimeFailure(message)
             file.awaitsPassword = file.problem == .locked
             file.lost = switchFailures[job.id] != nil
+            file.offersRetry = file.problem == .notAllowed
         }
         return file
     }

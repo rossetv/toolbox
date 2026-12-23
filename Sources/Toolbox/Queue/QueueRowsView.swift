@@ -1343,9 +1343,10 @@ struct QueueRowsView: View {
     /// path, never the raw engine string. A genuine run-time-only failure (Ghostscript,
     /// validation, the save folder) keeps its own message, and trying again can help.
     private static func describeFailed(job: ToolJob, model: QueueViewModel, message: String) -> RowDescriptor {
-        if let problem = RowProblem.fromRunTimeFailure(message) {
-            // `fromRunTimeFailure` only ever produces .locked/.missing/.unreadable, so
-            // `problemCopy` is never nil here — `message` is a defensive fallback only, never live.
+        // A file that may not be read keeps "Try Again": its permissions can be put right.
+        if let problem = RowProblem.fromRunTimeFailure(message), problem != .notAllowed {
+            // None of these is a compress failure, so `problemCopy` is never nil here — `message`
+            // is a defensive fallback only, never live.
             return describeProblem(job: job, model: model, problem: problem, meta: problem.problemCopy ?? message)
         }
         // A switch that lost its file: the message says where the file is, so it is never cut, and
