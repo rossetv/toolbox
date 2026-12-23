@@ -15,13 +15,14 @@ struct AttachmentTooLargeError: LocalizedError {
     var errorDescription: String? { "Has an attached file too large to check. Left unchanged." }
 }
 
-/// Re-validates a compressed/OCR'd output before it is called done (spec §5.4). Asserts the
-/// output opens, has the **same page count** as the input, and that N sample pages **render
-/// without error and are non-blank** — catching blank-page / stream corruption that "it opens"
-/// alone would miss. An output whose pages PDFKit returns in another order than its page tree is
+/// Re-validates a compressed/OCR'd output before it is called done (spec §5.4). Asserts the output
+/// opens, has the **same page count** as the input, and that N sample pages **render without error
+/// and are non-blank** — catching blank-page / stream corruption that "it opens" alone would miss.
+/// So is a page on which something drawn is gone, however little of the page it was; what only came
+/// out paler is not. An output whose pages PDFKit returns in another order than its page tree is
 /// refused too: the user would see one page twice and another not at all. So is one that does not
-/// hold every attached file of the input, byte for byte. It does **not**
-/// pixel-compare against the input: lossy compression legitimately changes appearance.
+/// hold every attached file of the input, byte for byte. It does **not** pixel-compare against the
+/// input: lossy compression legitimately changes appearance.
 struct OutputValidator {
     let service: PDFService
 
@@ -72,8 +73,13 @@ struct OutputValidator {
                 // yet is valid, so a fixed floor falsely rejects it. Instead: if the input page
                 // carried real content and the output kept less than `minRetainedInk` of it, the
                 // output lost its content → corrupt.
-                let inInk = try Self.inkRatio(service.render(inPage, maxDimension: 800))
-                let outInk = try Self.inkRatio(service.render(outPage, maxDimension: 800))
+                let inImage = try service.render(inPage, maxDimension: 800)
+                let outImage = try service.render(outPage, maxDimension: 800)
+                let inSquares = Squares(inImage), outSquares = Squares(outImage)
+                if inSquares.haveLostAMark(in: outSquares, within: Self.visible(inPage, in: inImage)) {
+                    return (compared, false)
+                }
+                let inInk = Self.inkRatio(inImage), outInk = Self.inkRatio(outImage)
                 // An input page with no ink to lose gets no RELATIVE test — every ratio against a
                 // near-zero denominator is noise — but it still gets the absolute one. Skipping the
                 // page outright is how an inverted page hid: the corruption the ceiling exists for
@@ -81,11 +87,12 @@ struct OutputValidator {
                 // `compared`: surviving a flood check is not evidence the page carried content, so
                 // it must not suppress the widened pass below.
                 guard inInk >= Self.contentFloor else {
-                    if outInk > Self.floodedInkCeiling { return (compared, false) }
+                    if outInk > Self.floodedInkCeiling, !Self.keepsInkOnItsPaper(inSquares, outSquares) {
+                        return (compared, false)
+                    }
                     continue
                 }
                 compared += 1
-                if outInk < inInk * Self.minRetainedInk { return (compared, false) }
                 // Bounded upwards too, by whichever of the two ceilings binds first. A one-sided
                 // floor passes the worst corruption there is: an inverted or ink-flooded page
                 // measures near 1.0 and sails through, so any future polarity or bitstream
@@ -94,9 +101,9 @@ struct OutputValidator {
                 // alone is blind on a dense page — its headroom grows with the denominator, so the
                 // denser the page the bigger the flood it tolerates — which is what `maxInkGain`
                 // closes.
-                if outInk > min(inInk * Self.maxRetainedInk, inInk + Self.maxInkGain) {
-                    return (compared, false)
-                }
+                let kept = outInk >= inInk * Self.minRetainedInk
+                    && outInk <= min(inInk * Self.maxRetainedInk, inInk + Self.maxInkGain)
+                if !kept, !Self.keepsInkOnItsPaper(inSquares, outSquares) { return (compared, false) }
             }
             return (compared, true)
         }
@@ -132,9 +139,8 @@ struct OutputValidator {
     private static let contentFloor = 0.005
     /// The output must retain at least this fraction of the input page's ink; below it, the page
     /// has effectively lost its content (compression corruption). Lossy downsampling preserves the
-    /// bulk of dark ink on white paper; paper near the limit in `inkRatio` can cross it, and a good
-    /// page is then refused.
-    private static let minRetainedInk = 0.3
+    /// bulk of dark ink on white paper. A mark that keeps less than this of its darkness is gone.
+    fileprivate static let minRetainedInk = 0.3
     /// The ceiling half of the same test. Deliberately generous — binarising a soft greyscale scan
     /// legitimately thickens strokes — while still an order of magnitude below an inversion, which
     /// turns a sparse page's ink ratio from roughly 0.02 to roughly 0.98.
@@ -165,6 +171,33 @@ struct OutputValidator {
     /// document is not an option on the thousand-page scans this tool exists for; a spread sample
     /// this size is ample to find one comparable page in a document that has any.
     private static let maxWidenedPages = 64
+
+    /// The most a page's paper may change, in levels of 255, for its ink to be measured from the
+    /// paper. Paper this close to white may come back white; a page with more tint may not.
+    private static let maxPaperChange = 10.0
+
+    /// The ink test again, for a page that failed it, with ink measured from each page's own paper.
+    ///
+    /// Paper about as bright as the limit in `inkRatio` counts as all ink or as none after a change
+    /// nobody can see, and grain has the same effect.
+    private static func keepsInkOnItsPaper(_ input: Squares, _ output: Squares) -> Bool {
+        guard let before = input.paper, let after = output.paper,
+              abs(before - after) <= maxPaperChange else { return false }
+        let depth = input.inkDepth
+        let inInk = input.share(darkerThanPaperBy: depth), outInk = output.share(darkerThanPaperBy: depth)
+        if inInk >= contentFloor, outInk < inInk * minRetainedInk { return false }
+        return outInk <= min(max(inInk, contentFloor) * maxRetainedInk, inInk + maxInkGain)
+    }
+
+    /// The part of a page's image that viewers show. Ghostscript drops what lies outside it.
+    private static func visible(_ page: PDFPage, in image: CGImage) -> CGRect {
+        let toImage = page.transform(for: .mediaBox)
+        let whole = page.bounds(for: .mediaBox).applying(toImage)
+        let shown = page.bounds(for: .cropBox).applying(toImage)
+        let scale = CGFloat(image.height) / whole.height
+        return CGRect(x: (shown.minX - whole.minX) * scale, y: (whole.maxY - shown.maxY) * scale,
+                      width: shown.width * scale, height: shown.height * scale)
+    }
 
     /// Fraction of sampled pixels that carry ink (are not near-white).
     ///
@@ -201,5 +234,146 @@ struct OutputValidator {
             y += step
         }
         return total > 0 ? Double(nonWhite) / Double(total) : 0
+    }
+}
+
+/// A rendered page as the average brightness of small squares, by the darkest channel. Averages
+/// hold through JPEG and through resampling, and they even out grain.
+private struct Squares {
+    /// In pixels of the 800 a page is rendered at: 1.5 mm on A4, about one JPEG block of the result.
+    private static let side = 4
+    /// How far a square looks for paper, in squares: an inch on A4.
+    private static let paperReach = 17
+    /// The least a mark is darker than its paper, in levels of 255. A strong JPEG moves pale areas
+    /// by six.
+    private static let markDepth = 12.0
+    /// How far below the page's paper a square counts as ink, however smooth the paper.
+    private static let leastInkDepth = 6.0
+    /// The least of both on a grainy page, as a multiple of how much its plain squares differ.
+    private static let grainMargin = 6.0
+    /// Fewest connected squares that make a mark; dust covers fewer.
+    private static let smallestMark = 5
+
+    private let columns: Int
+    private let rows: Int
+    private let levels: [Double]
+
+    init(_ image: CGImage) {
+        let side = Self.side, width = image.width, height = image.height, rowBytes = image.bytesPerRow
+        let bytesPerPixel = image.bitsPerPixel / 8
+        columns = width / side
+        rows = height / side
+        guard bytesPerPixel >= 3, columns > 0, rows > 0, let data = image.dataProvider?.data,
+              let pixels = CFDataGetBytePtr(data), CFDataGetLength(data) >= rowBytes * height else {
+            levels = []
+            return
+        }
+        var sums = [Int](repeating: 0, count: columns * rows)
+        for y in 0..<rows * side {
+            for column in 0..<columns {
+                var sum = 0
+                var o = y * rowBytes + column * side * bytesPerPixel
+                for _ in 0..<side {
+                    sum += Int(min(pixels[o], pixels[o + 1], pixels[o + 2]))
+                    o += bytesPerPixel
+                }
+                sums[y / side * columns + column] += sum
+            }
+        }
+        levels = sums.map { Double($0) / Double(side * side) }
+    }
+
+    /// The brightness three quarters of the squares do not pass: between lines and in margins, there
+    /// is that much paper on a page of text. Nil for a page too narrow to measure.
+    var paper: Double? { levels.isEmpty ? nil : Self.value(at: 0.75, of: levels.sorted()) }
+
+    /// How far below the paper a square is ink and not grain.
+    var inkDepth: Double { max(Self.leastInkDepth, Self.grainMargin * depths().grain) }
+
+    func share(darkerThanPaperBy depth: Double) -> Double {
+        let limit = (paper ?? 0) - depth
+        return Double(levels.filter { $0 < limit }.count) / Double(max(1, levels.count))
+    }
+
+    /// Whether something drawn within `area`, in pixels of the image, is gone from `output`.
+    ///
+    /// It is gone when connected squares, darker than the paper on both sides of them, have come
+    /// back about as bright as their paper. A shadow at the edge has paper on one side only.
+    func haveLostAMark(in output: Squares, within area: CGRect) -> Bool {
+        guard columns == output.columns, rows == output.rows, levels.count == output.levels.count else { return false }
+        // Nearly every page ends here: a mark cannot go without its squares getting brighter.
+        let leastRise = Self.markDepth * (1 - OutputValidator.minRetainedInk)
+        guard levels.indices.lazy.filter({ output.levels[$0] - levels[$0] >= leastRise })
+            .prefix(Self.smallestMark).count == Self.smallestMark else { return false }
+
+        let before = depths(), after = output.depths()
+        let limit = max(Self.markDepth, Self.grainMargin * before.grain)
+        /// What is left of a square's mark. Paper that got brighter or darker around it can mislead
+        /// either measure, so the kinder one counts.
+        func left(_ square: Int) -> Double {
+            max(after.depths[square], before.depths[square] - (output.levels[square] - levels[square]))
+        }
+        let shown = area.applying(CGAffineTransform(scaleX: 1 / CGFloat(Self.side), y: 1 / CGFloat(Self.side)))
+        var gone = before.depths.indices.map { square in
+            before.depths[square] > limit
+                && left(square) < before.depths[square] * OutputValidator.minRetainedInk
+                && shown.contains(CGRect(x: square % columns, y: square / columns, width: 1, height: 1))
+        }
+        for start in gone.indices where gone[start] {
+            var pending = [start], size = 0, around = Set<Int>()
+            gone[start] = false
+            while let square = pending.popLast() {
+                size += 1
+                for next in neighbours(of: square) {
+                    around.insert(next)
+                    guard gone[next] else { continue }
+                    gone[next] = false
+                    pending.append(next)
+                }
+            }
+            // The squares around count too, as a mark may have moved or blurred into them.
+            guard size >= Self.smallestMark else { continue }
+            let had = around.reduce(0) { $0 + before.depths[$1] }
+            if around.reduce(0, { $0 + left($1) }) < had * OutputValidator.minRetainedInk { return true }
+        }
+        return false
+    }
+
+    /// The square itself and those that touch it.
+    private func neighbours(of square: Int) -> [Int] {
+        let row = square / columns, column = square % columns
+        return (max(0, row - 1)...min(rows - 1, row + 1)).flatMap { y in
+            (max(0, column - 1)...min(columns - 1, column + 1)).map { y * columns + $0 }
+        }
+    }
+
+    /// How far each square is below the paper on both sides of it, along its row or its column. Plain
+    /// paper reads about 0; `grain` says how much it varies.
+    private func depths() -> (depths: [Double], grain: Double) {
+        func paper(from column: Int, _ row: Int, _ dx: Int, _ dy: Int) -> Double {
+            var brightest = 0.0
+            for step in 1...Self.paperReach {
+                let x = column + dx * step, y = row + dy * step
+                guard x >= 0, y >= 0, x < columns, y < rows else { break }
+                brightest = max(brightest, levels[y * columns + x])
+            }
+            return brightest
+        }
+        var depths = levels
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let around = max(min(paper(from: column, row, 1, 0), paper(from: column, row, -1, 0)),
+                                 min(paper(from: column, row, 0, 1), paper(from: column, row, 0, -1)))
+                depths[row * columns + column] = around - levels[row * columns + column]
+            }
+        }
+        // Read from the brighter squares, as the others may hold ink.
+        let sorted = depths.sorted()
+        let usual = Self.value(at: 0.25, of: sorted)
+        return (depths.map { $0 - usual }, usual - Self.value(at: 0.05, of: sorted))
+    }
+
+    private static func value(at share: Double, of sorted: [Double]) -> Double {
+        sorted[min(sorted.count - 1, Int(Double(sorted.count) * share))]
     }
 }

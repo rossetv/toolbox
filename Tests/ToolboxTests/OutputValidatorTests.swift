@@ -236,6 +236,140 @@ final class OutputValidatorTests: XCTestCase {
         XCTAssertTrue(try validator.validate(input: input, output: output, samplePages: 2))
     }
 
+    /// Paper about as bright as the ink limit counts as all ink or as none after a change nobody sees.
+    func testPaperThatCrossesTheInkLimitIsNoLoss() throws {
+        for marks in [[], Self.lines] {
+            for (paper, grain, after) in [(246, 4, 242), (248, 0, 242), (246, 4, 255)] {
+                let input = try Self.scanPDF(paper: paper, grain: grain, marks: marks)
+                XCTAssertTrue(try validator.validate(input: input, output: Self.scanPDF(paper: after, marks: marks)),
+                              "paper \(paper) to \(after), \(marks.count) marks")
+            }
+        }
+    }
+
+    func testPaperWithMoreTintMayNotComeBackWhite() throws {
+        let input = try Self.scanPDF(paper: 240, marks: Self.lines)
+        XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(paper: 255, marks: Self.lines)))
+    }
+
+    /// On paper at the ink limit, too, the page must neither lose a broad pale panel nor fill up.
+    func testPaperThatCrossesTheInkLimitExcusesNoDamage() throws {
+        let panel = Mark(CGRect(x: 60, y: 60, width: 500, height: 330), 236)
+        let input = try Self.scanPDF(paper: 246, grain: 4, marks: [panel])
+        XCTAssertTrue(try validator.validate(input: input, output: Self.scanPDF(paper: 250, marks: [panel])))
+        XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(paper: 250)))
+
+        let sparse = try Self.scanPDF(paper: 248, grain: 4, marks: Self.lines)
+        let flood = Mark(CGRect(x: 60, y: 60, width: 500, height: 660), 0)
+        XCTAssertFalse(try validator.validate(input: sparse, output: Self.scanPDF(paper: 255, marks: Self.lines + [flood])))
+    }
+
+    func testAMarkThatIsGoneIsCaughtOnAnyPaper() throws {
+        for (paper, grain) in [(255, 0), (246, 4), (225, 4)] {
+            func scan(_ depth: Int?, lighter: Int = 0) throws -> URL {
+                let stamp = depth.map { [Mark(Self.stamp, paper + lighter - $0)] } ?? []
+                return try Self.scanPDF(paper: paper + lighter, grain: grain, marks: Self.lines + stamp)
+            }
+            let input = try scan(24)
+            XCTAssertFalse(try validator.validate(input: input, output: scan(nil)), "gone from paper \(paper)")
+            XCTAssertTrue(try validator.validate(input: input, output: scan(12)), "paler on paper \(paper)")
+        }
+        // Paler on paper that got lighter: the stamp is close to what the paper was.
+        let input = try Self.scanPDF(paper: 230, marks: Self.lines + [Mark(Self.stamp, 210)])
+        let output = try Self.scanPDF(paper: 240, marks: Self.lines + [Mark(Self.stamp, 228)])
+        XCTAssertTrue(try validator.validate(input: input, output: output))
+    }
+
+    func testGrainAndDustThatAreGoneAreNoLoss() throws {
+        let smooth = try Self.scanPDF(paper: 225, marks: Self.lines)
+        let grainy = try Self.scanPDF(paper: 225, grain: 14, grainSize: 12, marks: Self.lines)
+        XCTAssertTrue(try validator.validate(input: grainy, output: smooth))
+
+        let dust = (0..<12).map { Mark(CGRect(x: 40 + $0 * 44, y: 200, width: 8, height: 8), 60) }
+        let dusty = try Self.scanPDF(paper: 225, marks: Self.lines + dust)
+        XCTAssertTrue(try validator.validate(input: dusty, output: smooth))
+    }
+
+    func testAShadowAtThePagesEdgeMayGo() throws {
+        let shadow = Mark(CGRect(x: 0, y: 0, width: 40, height: 800), 205)
+        let input = try Self.scanPDF(paper: 255, marks: Self.lines + [shadow])
+        XCTAssertTrue(try validator.validate(input: input, output: Self.scanPDF(paper: 255, marks: Self.lines)))
+    }
+
+    func testAMarkMayBlurOrMoveALittle() throws {
+        func scan(_ line: Mark...) throws -> URL { try Self.scanPDF(paper: 255, marks: Self.lines + line) }
+        let input = try scan(Mark(CGRect(x: 100, y: 200, width: 300, height: 4), 200))
+        XCTAssertTrue(try validator.validate(input: input, output: scan(Mark(CGRect(x: 100, y: 196, width: 300, height: 4), 200))))
+
+        // The blurred edge of the block leaves no clean paper beside the line, which is still there.
+        let block = Mark(CGRect(x: 0, y: 208, width: 616, height: 120), 40)
+        let gap = CGRect(x: 0, y: 204, width: 616, height: 4), line = CGRect(x: 0, y: 200, width: 616, height: 4)
+        XCTAssertTrue(try validator.validate(input: scan(block, Mark(line, 210)),
+                                             output: scan(block, Mark(gap, 221), Mark(line, 220))))
+    }
+
+    /// Ghostscript drops what lies outside the crop box, where no viewer shows it.
+    func testOnlyWhatThePageShowsCanBeLost() throws {
+        for rotation in [0, 90] {
+            func scan(_ marks: [Mark]) throws -> URL {
+                let url = try Self.scanPDF(paper: 255, marks: Self.lines + marks)
+                let document = try XCTUnwrap(PDFDocument(url: url)), page = try XCTUnwrap(document.page(at: 0))
+                page.setBounds(CGRect(x: 0, y: 160, width: 616, height: 640), for: .cropBox)
+                page.rotation = rotation
+                let cropped = try Fixtures.uniqueURL("cropped.pdf")
+                XCTAssertTrue(document.write(to: cropped))
+                return cropped
+            }
+            let output = try scan([])
+            let outside = Mark(CGRect(x: 100, y: 40, width: 200, height: 60), 200)
+            XCTAssertTrue(try validator.validate(input: scan([outside]), output: output), "turned by \(rotation)")
+            XCTAssertFalse(try validator.validate(input: scan([Mark(Self.stamp, 200)]), output: output),
+                           "turned by \(rotation)")
+        }
+    }
+
+    private struct Mark {
+        let rect: CGRect, level: Int
+        init(_ rect: CGRect, _ level: Int) { (self.rect, self.level) = (rect, level) }
+    }
+    private static let lines = (0..<14).map { Mark(CGRect(x: 80, y: 420 + $0 * 24, width: 440, height: 8), 40) }
+    private static let stamp = CGRect(x: 340, y: 220, width: 160, height: 60)
+
+    /// One scanned sheet: grey paper whose brightness varies by up to `grain` either way, with flat
+    /// marks on it. Its pixels are the ones the validator renders.
+    private static func scanPDF(paper: Int, grain: Int = 0, grainSize: Int = 1, marks: [Mark] = []) throws -> URL {
+        let width = 616, height = 800
+        var sheet = CGRect(x: 0, y: 0, width: width, height: height)
+        let url = try Fixtures.uniqueURL("scan.pdf")
+        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                     space: CGColorSpaceCreateDeviceGray(),
+                                     bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let ctx = CGContext(url as CFURL, mediaBox: &sheet, nil) else {
+            throw Fixtures.FixtureError.contextCreation
+        }
+        func fill(_ rect: CGRect, _ level: Int) {
+            bitmap.setFillColor(gray: CGFloat(level) / 255, alpha: 1)
+            bitmap.fill(rect)
+        }
+        fill(sheet, paper)
+        if grain > 0 {
+            var rng = Fixtures.RNG()
+            for y in stride(from: 0, to: height, by: grainSize) {
+                for x in stride(from: 0, to: width, by: grainSize) {
+                    let level = paper + Int(rng.next() * Double(2 * grain + 1)) - grain
+                    fill(CGRect(x: x, y: y, width: grainSize, height: grainSize), min(255, level))
+                }
+            }
+        }
+        for mark in marks { fill(mark.rect, mark.level) }
+        guard let image = bitmap.makeImage() else { throw Fixtures.FixtureError.contextCreation }
+        ctx.beginPDFPage(nil)
+        ctx.draw(image, in: sheet)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return url.canonical
+    }
+
     private static let block = CGRect(x: 100, y: 100, width: 400, height: 500)   // ink 0.41
     private static let bar = CGRect(x: 100, y: 400, width: 400, height: 20)      // ink 0.015
     private static let folio = CGRect(x: 300, y: 40, width: 12, height: 10)      // ink 0.0003

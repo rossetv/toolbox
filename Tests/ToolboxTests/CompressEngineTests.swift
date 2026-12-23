@@ -266,7 +266,8 @@ final class CompressEngineTests: XCTestCase {
     /// An engine whose gs run yields a smaller, valid result, so delivery is what gets exercised.
     private func deliveringEngine() throws -> (CompressEngine, URL) {
         let input = try Fixtures.bornDigitalPDF(pages: 1)
-        let smaller = try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1, lines: 6))
+        let smaller = try Data(contentsOf: input)
+        try (smaller + Data("\n%\(String(repeating: "x", count: 500))\n".utf8)).write(to: input)
         return (CompressEngine(runner: RecordingRunner(bytes: smaller)), input)
     }
 
@@ -928,11 +929,9 @@ extension CompressEngineTests {
         XCTAssertNotNil(rebuild.range(of: ccitt),
                         "Rung 2 must win the race against a large gs candidate and ship CCITT")
 
-        // (b) gs stubbed to a valid, ink-compatible, non-CCITT PDF SMALLER than that CCITT rebuild
-        //     but still smaller than the input. `OutputValidator` checks page count + per-page ink
-        //     ratio (not visual identity), so a small born-digital page with comparable ink passes
-        //     as the gs delivery. The rebuild (larger) must lose the race; gs must ship.
-        let gsCandidate = try Data(contentsOf: Fixtures.bornDigitalPDF(pages: 1))
+        // (b) gs stubbed to a valid non-CCITT PDF of the same page, SMALLER than that CCITT rebuild
+        //     and than the input. The rebuild (larger) must lose the race; gs must ship.
+        let gsCandidate = try TestSupport.tinyValidPDF(matching: scan)
         XCTAssertLessThan(gsCandidate.count, rebuild.count,
                           "precondition: the gs candidate is smaller than the CCITT rebuild")
         XCTAssertLessThan(gsCandidate.count, TestSupport.fileSize(scan),
