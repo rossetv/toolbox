@@ -138,10 +138,8 @@ struct PrimaryButton: View {
         .buttonStyle(MotionButtonStyle(lifts: true, hoverOpacity: Theme.Motion.hoverOpacity))
         .clearsClickFocus()
         .opacity(isEnabled ? 1 : 0.4)
+        .pointingHandCursor()
         .disabled(!isEnabled)
-        // Only offer the "clickable" cursor when the button can actually be pressed — a hand
-        // over a disabled control promises something that will not happen.
-        .modifier(HandCursorWhen(isEnabled: isEnabled))
     }
 }
 
@@ -687,7 +685,8 @@ extension View {
         modifier(ClearsClickFocusModifier())
     }
 
-    /// Show the hand ("this is clickable") cursor while the pointer is inside.
+    /// Show the hand ("this is clickable") cursor while the pointer is inside, unless the view
+    /// is disabled: put `.disabled` after it.
     ///
     /// SwiftUI leaves the arrow in place for a tappable card, so a control built from a card
     /// rather than a `Button` gives the user no hover affordance at all.
@@ -733,13 +732,14 @@ private struct ClearsClickFocusModifier: ViewModifier {
 /// changes nothing. Re-asserting per move also fixes the synthetic/warped pointer that never
 /// crosses an AppKit tracking area at all (see `continuousHover`'s own note).
 private struct PointingHandCursorModifier: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
     @State private var isShowingHandCursor = false
 
     func body(content: Content) -> some View {
         content
             .continuousHover { isInside in
-                isShowingHandCursor = isInside
-                (isInside ? NSCursor.pointingHand : NSCursor.arrow).set()
+                isShowingHandCursor = isInside && isEnabled
+                (isShowingHandCursor ? NSCursor.pointingHand : NSCursor.arrow).set()
             }
             .onDisappear {
                 if isShowingHandCursor {
@@ -747,14 +747,5 @@ private struct PointingHandCursorModifier: ViewModifier {
                     NSCursor.arrow.set()
                 }
             }
-    }
-}
-
-/// Applies the hand cursor only when a control is enabled.
-private struct HandCursorWhen: ViewModifier {
-    let isEnabled: Bool
-
-    func body(content: Content) -> some View {
-        if isEnabled { content.pointingHandCursor() } else { content }
     }
 }
