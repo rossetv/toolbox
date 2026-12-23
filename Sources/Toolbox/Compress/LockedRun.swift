@@ -14,9 +14,13 @@ struct TextOnLockedFileError: LocalizedError {
 
     var errorDescription: String? { Self.message(isLimitsOnly: isLimitsOnly) }
 
+    /// How a protected file is named to the person: "locked" only where a password opens it.
+    static func kind(isLimitsOnly: Bool) -> String {
+        isLimitsOnly ? "a file with limits on its use" : "a locked file"
+    }
+
     private static func message(isLimitsOnly: Bool) -> String {
-        "Toolbox can't add text to a \(isLimitsOnly ? "file that limits changes" : "locked file"). "
-            + "This file hasn't been changed."
+        "Toolbox can't add text to \(kind(isLimitsOnly: isLimitsOnly)). This file hasn't been changed."
     }
 
     /// Whether a failed row's message is this one.
@@ -42,11 +46,12 @@ struct LockedRun {
         case lockedWithTypedPassword
         case noTextAdded
 
-        var text: String {
+        func text(isLimitsOnly: Bool) -> String {
             switch self {
             case .weakerLock: return "Weaker lock than the original."
             case .lockedWithTypedPassword: return "Locked with the password you typed."
-            case .noTextAdded: return "No text could be added to a locked file."
+            case .noTextAdded:
+                return "No text could be added to \(TextOnLockedFileError.kind(isLimitsOnly: isLimitsOnly))."
             }
         }
     }

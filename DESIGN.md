@@ -586,7 +586,9 @@ look", each tinted `danger` 7% with its reason and its way out. "Needs a passwor
 offers a `PasswordEntry` and "Skip", and reads "Opening…" while the password is tried. The
 right one turns the row ordinary, along with any other row it opens, and the row says the new
 file will have the same password (a weaker lock for an AES original). A file that opens for
-anyone but limits printing or copying has no field, and says the new file keeps those limits.
+anyone but limits its use has no field, and says the new file keeps those limits. "Locked" is
+said only of a file a password opens. Neither kind can take text, which the row says before
+Start, and its settings offer neither sharp text nor OCR.
 No password is taken during a run. A file that cannot be read offers "Skip"; a moved file
 offers "Locate…" and "Skip"; any other failure offers "Try Again" and "Skip" (not a lost version switch, whose
 message says where the file is). "Locate…" and "Try Again" run the file at once
@@ -691,8 +693,11 @@ stands for.
 | Problems — locked | "Needs a password to open" / "Opening…" / "Needs a password to open. You can type it when this run finishes." |
 | Password field | "Password" / "Unlock" (spoken "Password for {name}", row action "Enter password") |
 | Unlocked | "{n} pages, {kind}. The new file will have the same password." / "…, with a weaker lock than the original." (spoken "{name} unlocked", "{n} files unlocked") |
-| Limits only | "{n} pages, {kind}. The new file keeps its printing and copying limits." |
-| Finished — locked | "Same password." / "Weaker lock than the original." / "Locked with the password you typed." / "No text could be added to a locked file." |
+| Limits only | "{n} pages, {kind}. The new file keeps the same limits on its use." |
+| Locked or limited, with text asked for | "It will be compressed with no text added." / "Toolbox can't add text to a locked file." (or "a file with limits on its use") |
+| Settings of a locked or limited file | "A locked file gets no sharp text or OCR." (or "A file with limits on its use") |
+| Password field, after the file was replaced | "That password no longer opens this file." (until something is typed) |
+| Finished — locked | "Same password." / "Weaker lock than the original." / "Locked with the password you typed." / "No text could be added to a locked file." (or "a file with limits on its use") |
 | Problems — moved/renamed | "Moved or renamed since you added it" |
 | Problems — fix affordances | "Locate…" / "Try Again" / "Skip" / "Undo" |
 | Row menu — remove | "Remove from List" / "Files on your Mac stay where they are." |

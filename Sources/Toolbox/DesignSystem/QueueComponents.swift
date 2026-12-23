@@ -669,7 +669,7 @@ struct QueueRow<Trailing: View>: View {
                 PasswordEntry(fileName: name, id: password.id, isChecking: password.isChecking,
                               refusal: password.refusal, focus: password.focus,
                               onSubmit: { takesFocus = true; password.submit($0) },
-                              onEscape: { isFocused = true })
+                              onEscape: { isFocused = true }, onType: password.typing)
             }
             if let actions { actions }
             if controls == .settled { openAndMore }
@@ -931,6 +931,7 @@ struct RowPassword {
     /// Why the last try was not taken, in words for the row.
     let refusal: String?
     let focus: FocusState<ToolJob.ID?>.Binding
+    let typing: () -> Void
     let submit: (String) -> Void
 }
 
@@ -944,6 +945,7 @@ struct PasswordEntry: View {
     let focus: FocusState<ToolJob.ID?>.Binding
     let onSubmit: (String) -> Void
     let onEscape: () -> Void
+    var onType: () -> Void = {}
     @State private var typed = ""
 
     var body: some View {
@@ -981,6 +983,9 @@ struct PasswordEntry: View {
         .onChange(of: isChecking) { _, isChecking in
             guard !isChecking, refusal != nil else { return }
             DispatchQueue.main.async { if focus.wrappedValue == nil { focus.wrappedValue = id } }
+        }
+        .onChange(of: typed) { _, typed in
+            if !typed.isEmpty { onType() }
         }
         .onDisappear { typed = "" }
     }

@@ -270,7 +270,9 @@ struct SettledList: Equatable {
     private static func readyTitle(_ rows: Rows) -> (Mark, String, [Detail]) {
         let headline = rows.finished.isEmpty ? QueueByteFormat.count(rows.files.count, "file")
             : QueueByteFormat.count(rows.ready.count, "new file")
-        let bytes = rows.ready.compactMap(\.originalBytes).reduce(0, +)
+        // The size of the files the headline counts.
+        let counted = rows.finished.isEmpty ? rows.files : rows.ready
+        let bytes = counted.compactMap(\.originalBytes).reduce(0, +)
         let toRead = rows.notStarted.isEmpty || rows.notRead.isEmpty ? nil
             : "\(rows.notRead.count) still to be read"
         let line = lines(bytes > 0 ? QueueByteFormat.string(bytes) : nil,

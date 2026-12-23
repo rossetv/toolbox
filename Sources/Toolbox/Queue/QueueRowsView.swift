@@ -539,7 +539,8 @@ struct QueueRowsView: View {
             filePassword: model.password(for: job.id),
             password: descriptor.password.map { asked in
                 RowPassword(id: job.id, isChecking: asked.isChecking, refusal: asked.refusal,
-                            focus: $passwordFocus, submit: { unlock(job, with: $0) })
+                            focus: $passwordFocus, typing: { model.passwordTyped(for: job.id) },
+                            submit: { unlock(job, with: $0) })
             },
             emphasis: descriptor.emphasis,
             metaLineLimit: descriptor.metaLineLimit,
@@ -953,24 +954,39 @@ struct QueueRowsView: View {
             meta: inspection?.metaLine ?? "Queued",
             metaAccent: isOverridden ? (text: "Its own settings", colour: Theme.Colors.accent) : nil,
             trailing: trailing, canOpen: true, canConfigure: true, canRemove: true, isOverridden: isOverridden)
-        // Only a compressed file is made from a protected one.
-        if model.effectiveVerbs(for: job.id).compress, let line = inspection?.metaLine, !line.isEmpty {
-            if model.password(for: job.id) != nil {
-                let isKept = inspection?.lock?.resultIsWeaker == false
-                let promise = inspection?.isOpenedByOwner == true
-                    ? "The new file opens only with the password you typed"
-                    : "The new file will have the same password"
-                descriptor.meta = "\(line). \(promise)"
-                    + (isKept ? "." : ", with a weaker lock than the original.")
-            } else if inspection?.keepsLimits == true {
-                descriptor.meta = "\(line). The new file keeps its printing and copying limits."
+        let isLimitsOnly = inspection?.keepsLimits == true
+        if isLimitsOnly || model.password(for: job.id) != nil, let line = inspection?.metaLine, !line.isEmpty {
+            var sentences = ["\(line)."]
+            let text = noTextWords(job, model: model, isLimitsOnly: isLimitsOnly)
+            if let text { sentences.append(text) }
+            // Only a compressed file is made from a protected one.
+            if model.effectiveVerbs(for: job.id).compress {
+                if isLimitsOnly {
+                    sentences.append("The new file keeps the same limits on its use.")
+                } else {
+                    let isKept = inspection?.lock?.resultIsWeaker == false
+                    let promise = inspection?.isOpenedByOwner == true
+                        ? "The new file opens only with the password you typed"
+                        : "The new file will have the same password"
+                    sentences.append(promise + (isKept ? "." : ", with a weaker lock than the original."))
+                }
             }
+            descriptor.meta = sentences.joined(separator: " ")
+            descriptor.metaLineLimit = 3
         }
         if model.standing(of: job) == .notStarted {
             descriptor.meta = "Not started"
             descriptor.spokenState = "Not started"
         }
         return descriptor
+    }
+
+    /// What becomes of the text asked for on a protected file, which none can be added to.
+    private static func noTextWords(_ job: ToolJob, model: QueueViewModel, isLimitsOnly: Bool) -> String? {
+        let verbs = model.effectiveVerbs(for: job.id)
+        guard verbs.ocr else { return nil }
+        return verbs.compress ? "It will be compressed with no text added."
+            : "Toolbox can't add text to \(TextOnLockedFileError.kind(isLimitsOnly: isLimitsOnly))."
     }
 
     /// Locked/moved/unreadable rows (spec §6.6/§7). A locked row asks for its password, a moved
@@ -988,7 +1004,12 @@ struct QueueRowsView: View {
             descriptor.meta = "Needs a password to open. You can type it when this run finishes."
         } else {
             let isChecking = model.passwordChecks[job.id] != nil
-            if isChecking { descriptor.meta = "Opening…" }
+            if isChecking {
+                descriptor.meta = "Opening…"
+            } else if let text = noTextWords(job, model: model, isLimitsOnly: false) {
+                descriptor.meta = "\(meta). \(text)"
+                descriptor.metaLineLimit = 3
+            }
             descriptor.password = .init(isChecking: isChecking, refusal: model.passwordRefusals[job.id])
         }
         return descriptor
@@ -1125,6 +1146,7 @@ struct QueueRowsView: View {
         // An original brought back has its own lock, not the new file's.
         let lock = lockWords(hasPassword: hasNewFile && row?.shipped?.variant != .original
                                 && model.password(for: job.id) != nil,
+                             isLimitsOnly: model.password(for: job.id) == nil,
                              remarks: model.lockRemarks(for: job.id))
         let more = [lacks, notRedone, moved, forms, lock].compactMap { $0 }
         let emphasis: QueueRow<AnyView>.Emphasis = compare != nil ? .question
@@ -1144,10 +1166,11 @@ struct QueueRowsView: View {
     }
 
     /// What a finished row says about the lock of its new file.
-    static func lockWords(hasPassword: Bool, remarks: [LockedRun.Remark]) -> String? {
+    static func lockWords(hasPassword: Bool, isLimitsOnly: Bool = false,
+                          remarks: [LockedRun.Remark]) -> String? {
         // An owner password typed replaces the one others may have been given.
         let same = hasPassword && !remarks.contains(.lockedWithTypedPassword) ? ["Same password."] : []
-        let words = same + remarks.map(\.text)
+        let words = same + remarks.map { $0.text(isLimitsOnly: isLimitsOnly) }
         return words.isEmpty ? nil : words.joined(separator: " ")
     }
 

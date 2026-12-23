@@ -54,7 +54,7 @@ final class LockedQueueTests: XCTestCase {
 
             try await env.run()
 
-            let words = kind == .password ? "a locked file" : "a file that limits changes"
+            let words = kind == .password ? "a locked file" : "a file with limits on its use"
             XCTAssertEqual(env.failure(id)?.contains("can't add text to \(words)"), true, kind.rawValue)
             XCTAssertNil(env.model.reservedDelivery(for: id), kind.rawValue)
             XCTAssertEqual(env.ocr.recogniseCallCount, 0, kind.rawValue)

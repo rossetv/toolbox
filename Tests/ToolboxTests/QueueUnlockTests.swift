@@ -168,8 +168,32 @@ final class QueueUnlockTests: XCTestCase {
 
             XCTAssertTrue(env.model.needsPassword(id), name)
             XCTAssertNil(env.model.password(for: id), name)
+            // Once the file has been looked at again, the reason is still there.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(env.model.passwordRefusals[id], "That password no longer opens this file.", name)
             env.model.clearList()
         }
+    }
+
+    func testARowWhoseFileWasReplacedBeforeTheRunSaysWhyItAsksAgain() async throws {
+        let env = try LockedEnv()
+        let id = try await env.addLocked()
+        _ = await env.model.unlock(id, with: password)
+        let url = try XCTUnwrap(env.model.jobs.first).url
+        let replacement = try Data(contentsOf: LockedFixtures.pdf(user: "madeup-pass-2"))
+
+        env.model.compress()
+        // Before the run has read the file: Start itself looks first.
+        try replacement.write(to: url)
+        try await waitUntil(timeout: 5) { !env.model.isRunning && env.model.needsPassword(id) }
+
+        XCTAssertEqual(env.model.passwordRefusals[id], "That password no longer opens this file.")
+        env.model.passwordTyped(for: id)
+        XCTAssertNil(env.model.passwordRefusals[id], "it has been read once something is typed")
+
+        _ = await env.model.unlock(id, with: password)
+        env.model.passwordTyped(for: id)
+        XCTAssertNotNil(env.model.passwordRefusals[id], "what was wrong with the last one typed stays")
     }
 
     func testAFileReplacedByOneThatNeedsNoPasswordIsTakenWhateverIsTyped() async throws {

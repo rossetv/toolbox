@@ -1760,9 +1760,10 @@ final class QueueViewModel: ObservableObject {
               queue.jobs.contains(where: { $0.id == id }) else { return }
         queue.rebind(id, to: url)
         // The same file, tried again, does not ask for its password again.
-        if unlockedFiles[id]?.stamp != FileStamp(url) { unlockedFiles[id] = nil }
+        let isAnotherFile = unlockedFiles[id].map { $0.stamp != FileStamp(url) } == true
+        if isAnotherFile { unlockedFiles[id] = nil }
         passwordChecks[id] = nil
-        passwordRefusals[id] = nil
+        passwordRefusals[id] = isAnotherFile ? Self.passwordNoLongerOpens : nil
         inspections[id] = nil
         skippedRows.remove(id)
         stoppedRows.remove(id)
@@ -1886,6 +1887,13 @@ final class QueueViewModel: ObservableObject {
         let stamp: FileStamp
     }
 
+    static let passwordNoLongerOpens = "That password no longer opens this file."
+
+    /// Something is being typed for the row: why it was asked again has been read.
+    func passwordTyped(for id: ToolJob.ID) {
+        if passwordRefusals[id] == Self.passwordNoLongerOpens { passwordRefusals[id] = nil }
+    }
+
     /// Whether the row waits for a password. One can be typed when no run is on.
     func needsPassword(_ id: ToolJob.ID) -> Bool {
         guard !isShutDown, let job = queue.jobs.first(where: { $0.id == id }),
@@ -1934,7 +1942,11 @@ final class QueueViewModel: ObservableObject {
         }
         guard found.isProtected else { return nil }
         guard found.needsPassword else { return Protection(password: nil) }
-        guard let unlocked = unlockedFiles[id], unlocked.stamp == FileStamp(url) else { throw CompressError.encrypted }
+        guard let unlocked = unlockedFiles[id] else { throw CompressError.encrypted }
+        guard unlocked.stamp == FileStamp(url) else {
+            passwordRefusals[id] = Self.passwordNoLongerOpens
+            throw CompressError.encrypted
+        }
         return Protection(password: unlocked.password)
     }
 
@@ -1967,6 +1979,7 @@ final class QueueViewModel: ObservableObject {
             return Made(outcome: finished.outcome, remarks: finished.remarks)
         } catch LockedPDF.Failure.needsPassword, LockedPDF.Failure.wrongPassword {
             // Another file has taken its place since it was looked at.
+            if protection.password != nil { passwordRefusals[id] = Self.passwordNoLongerOpens }
             throw CompressError.encrypted
         }
     }
@@ -2064,6 +2077,8 @@ final class QueueViewModel: ObservableObject {
         guard isStillQueued(job), let unlocked = unlockedFiles[job.id],
               let now = FileStamp(job.url), now != unlocked.stamp else { return false }
         unlockedFiles[job.id] = nil
+        // Taken back if the new file turns out to need none.
+        passwordRefusals[job.id] = Self.passwordNoLongerOpens
         // Until it has been looked at, so that no run takes it.
         inspections[job.id] = RowInspection(problem: .locked)
         return true

@@ -25,15 +25,36 @@ struct PerFileSettingsPopover: View {
     }
 
     private func content(for job: ToolJob) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // A protected file is only ever compressed, so it is offered no more than that.
+        let isLimitsOnly = model.inspections[jobID]?.keepsLimits == true
+        let isProtected = isLimitsOnly || model.password(for: jobID) != nil
+        let compresses = model.effectiveVerbs(for: jobID).compress
+        return VStack(alignment: .leading, spacing: 14) {
             header(job)
-            VStack(alignment: .leading, spacing: 4) {
-                SectionLabel("Quality")
-                SegmentedRow(options: CompressPreset.allCases.map(\.title), selection: presetIndex)
-                Text(qualityCaption).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+            if !isProtected || compresses {
+                VStack(alignment: .leading, spacing: 4) {
+                    SectionLabel("Quality")
+                    SegmentedRow(options: CompressPreset.allCases.map(\.title), selection: presetIndex)
+                    Text(qualityCaption).themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+                }
             }
-            rebuildToggle(for: job)
-            ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
+            if isProtected {
+                let kind = TextOnLockedFileError.kind(isLimitsOnly: isLimitsOnly)
+                Text(compresses ? "\(kind.prefix(1).uppercased() + kind.dropFirst()) gets no sharp text or OCR."
+                                : "Toolbox can't add text to \(kind).")
+                    .themeFont(.caption).foregroundStyle(Theme.Colors.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                rebuildToggle(for: job)
+                ToggleRow(title: "Read the text (OCR)", stateLine: ocrStateLine, isOn: ocrBinding)
+            }
+            if !isProtected || compresses { estimate(for: job) }
+        }
+        .padding(10)
+    }
+
+    private func estimate(for job: ToolJob) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             Divider()
             HStack {
                 (Text("Estimate ").themeFont(.body13)
@@ -51,7 +72,6 @@ struct PerFileSettingsPopover: View {
                     .accessibilityHidden(!hasOverride)
             }
         }
-        .padding(10)
     }
 
     /// The same question the row's mark asks (`QueueViewModel.differsFromBatch`), not "is there an
