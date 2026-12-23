@@ -42,7 +42,7 @@ Only Latin letters can be added for now, so a page in Chinese, for example, stay
 | **Choose Folder…** is offered | Pick another folder for the files not saved yet. Finished files stay where they are. |
 | This file can't be read as a PDF | **Skip** |
 | This copy's form fields can't be filled in any more | Use your original to fill in the form. |
-| Has files attached that compressing would lose | To still make it searchable, turn **Compress** off and **OCR** on. |
+| Has files attached that compressing would lose | Turn **OCR** on for a searchable copy that keeps them. |
 | Toolbox was moved or changed | Quit Toolbox and open it again. |
 
 Open a second copy of Toolbox while one is running and it passes your PDFs to the first, then quits. If it can't, it tells you.

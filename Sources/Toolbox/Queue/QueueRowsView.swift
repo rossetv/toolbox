@@ -1356,8 +1356,12 @@ struct QueueRowsView: View {
         // A switch that lost its file: the message says where the file is, so it is never cut, and
         // starting again would discard what it points to.
         let isLost = model.switchFailures[job.id] != nil
-        // With text alone asked for, another try could only be refused again.
-        let isFutile = TextOnLockedFileError.isMessage(message) && !model.effectiveVerbs(for: job.id).compress
+        // Another try on the same settings could only be refused again.
+        let verbs = model.effectiveVerbs(for: job.id)
+        // Only a file that isn't protected gets its text when compressing is refused.
+        let isProtected = model.password(for: job.id) != nil || model.inspections[job.id]?.keepsLimits == true
+        let isFutile = TextOnLockedFileError.isMessage(message) && !verbs.compress
+            || message == AttachedFilesError().errorDescription && verbs.compress && (!verbs.ocr || isProtected)
         var retry: RowDescriptor.RowAction?
         if isLost || isFutile {
             retry = nil

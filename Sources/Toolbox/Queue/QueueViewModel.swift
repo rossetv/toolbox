@@ -2859,6 +2859,11 @@ final class QueueViewModel: ObservableObject {
                     // CompressError partition).
                     throw error
                 }
+            } catch is AttachedFilesError where readsText {
+                // Adding text leaves the attached files where they are.
+                let bytes = fileBytes(job.url) ?? 0
+                state = PassState(outcome: RowOutcome(originalBytes: bytes, finalBytes: bytes,
+                                                      compress: .skipped(problem: .compressFailed)))
             }
         } else {
             let bytes = fileBytes(job.url) ?? 0
