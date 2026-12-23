@@ -375,9 +375,9 @@ private struct PaleMarks {
         return brightest
     }
 
-    /// The blank surface around a scan's sheet, lighter than the sheet, with the cells its edge runs
-    /// through: the white of a larger page, or a scanner's lid. None when anything lies on it, as it is
-    /// then paper itself, and none when the sheet may be a tinted area of a lighter page.
+    /// The blank white around a scan placed on a larger page, with the cells its edge runs through. None
+    /// when anything lies on it, as it is then paper itself, and none when it is not pure white, as the
+    /// scan may then be a tinted area of a lighter page.
     private func beyondTheSheet() -> [Bool] {
         let none = [Bool](repeating: false, count: level.count)
         let besideInk = level.indices.filter { black[$0] > 0 && clear[$0] >= 2 * Self.clearShare }
@@ -418,8 +418,7 @@ private struct PaleMarks {
         guard pieces.count == 1 else { return none }
         let blankTotal: Double = blank.reduce(0) { $0 + level[$1] }
         let isWhite = blankTotal / Double(blank.count) >= Self.white
-        let isMostOfThePage = pieces[0].count * 2 > level.count && pieces[0].contains(where: isAtPageEdge)
-        guard isWhite || isMostOfThePage else { return none }
+        guard isWhite else { return none }
         for cell in blank { for edge in around(cell) { beyond[edge] = true } }
         return beyond
     }
