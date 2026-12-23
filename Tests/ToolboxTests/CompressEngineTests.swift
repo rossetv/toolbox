@@ -773,9 +773,15 @@ extension CompressEngineTests {
         try await assertLeftForItsAttachedFiles(PageOrderTests.associating("/AF [6 0 R]"), engine: makeEngine())
     }
 
+    func testAFileAttachedOnlyToAPageOrAnImageIsNeverLost() async throws {
+        for input in [try PageOrderTests.associating(page: "/AF [6 0 R]"), try PageOrderTests.associating(image: "/AF [6 0 R]")] {
+            try await assertLeftForItsAttachedFiles(input, engine: makeEngine())
+        }
+    }
+
     /// As in an electronic invoice, whose one file is listed both ways.
     func testAnAssociatedFileThatIsAlsoListedIsDelivered() async throws {
-        let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)")
+        let input = try PageOrderTests.associating("/AF [6 0 R] \(PageOrderTests.listed)", page: "/AF [6 0 R]")
         let output = input.deletingLastPathComponent().appendingPathComponent("invoice-out.pdf")
 
         let outcome = try await makeEngine().compress(input, preset: .balanced, to: output) { _ in }

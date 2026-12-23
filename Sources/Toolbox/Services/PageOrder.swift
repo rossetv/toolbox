@@ -73,7 +73,7 @@ extension PDFDocument {
         return CGPDFDictionaryGetDictionary(catalog, "Collection", &collection)
     }
 
-    /// How many files are attached to the document as a whole (not through an annotation on a page).
+    /// How many files are attached to the document as a whole (not through a page or anything on it).
     var attachedFileCount: Int {
         Self.holdingFiles(fileSpecifications)
     }
@@ -89,8 +89,9 @@ extension PDFDocument {
 
     static var largestComparedFile: Int { 200_000_000 }
 
-    /// Whether every file attached to `source`, as a whole or as a note on a page, is in this
-    /// document byte for byte. Ghostscript can cut one short and still report success.
+    /// Whether every file attached to `source`, as a whole, as a note on a page or by association with
+    /// any object, is in this document byte for byte. Ghostscript can cut one short, or drop it, and
+    /// still report success.
     ///
     /// - Parameter largest: comparing a file holds all of it in memory, so one that unpacks to more
     ///   bytes than this counts as not kept.
@@ -108,7 +109,7 @@ extension PDFDocument {
     private func attachedFileDigests(largest: Int) -> Set<Data>? {
         var digests: Set<Data> = []
         var seen: Set<CGPDFStreamRef> = []
-        for stream in (fileSpecifications + noteSpecifications).flatMap(Self.fileStreams)
+        for stream in (listedSpecifications + noteSpecifications + associatedSpecifications).flatMap(Self.fileStreams)
         where seen.insert(stream).inserted {
             let small = autoreleasepool { () -> Bool in
                 // The size the file states, where it does, saves unpacking one that is too large.
@@ -143,16 +144,68 @@ extension PDFDocument {
     private var fileSpecifications: [CGPDFDictionaryRef] {
         let listed = listedSpecifications
         var seen = Set(listed)
-        return listed + associatedSpecifications.filter { seen.insert($0).inserted }
+        // Those the catalogue associates with the document need not be listed among its attached files.
+        let associated = documentRef?.catalog.map { Self.specifications(in: $0, key: "AF") } ?? []
+        return listed + associated.filter { seen.insert($0).inserted }
     }
 
-    /// Those the catalogue associates with the document. They need not be listed among its attached files.
+    /// Those associated with any object: the catalogue, a page, an image, a tag and so on.
     private var associatedSpecifications: [CGPDFDictionaryRef] {
         guard let catalog = documentRef?.catalog else { return [] }
+        var specifications: [CGPDFDictionaryRef] = []
+        // Objects refer back to each other, so each is read once. A list of what is left to read, as
+        // recursion could run out of stack.
+        var seenDictionaries: Set<CGPDFDictionaryRef> = [catalog]
+        var seenArrays: Set<CGPDFArrayRef> = []
+        var dictionaries = [catalog]
+        var arrays: [CGPDFArrayRef] = []
+
+        func add(_ value: CGPDFObjectRef) {
+            switch CGPDFObjectGetType(value) {
+            case .dictionary:
+                var dictionary: CGPDFDictionaryRef?
+                if CGPDFObjectGetValue(value, .dictionary, &dictionary), let dictionary,
+                   seenDictionaries.insert(dictionary).inserted { dictionaries.append(dictionary) }
+            case .stream:
+                var stream: CGPDFStreamRef?
+                if CGPDFObjectGetValue(value, .stream, &stream), let stream,
+                   let dictionary = CGPDFStreamGetDictionary(stream),
+                   seenDictionaries.insert(dictionary).inserted { dictionaries.append(dictionary) }
+            case .array:
+                var array: CGPDFArrayRef?
+                if CGPDFObjectGetValue(value, .array, &array), let array,
+                   seenArrays.insert(array).inserted { arrays.append(array) }
+            default:
+                break
+            }
+        }
+        while true {
+            if let dictionary = dictionaries.popLast() {
+                CGPDFDictionaryApplyBlock(dictionary, { key, value, _ -> Bool in
+                    // The second is for a stretch of a page's content.
+                    if strcmp(key, "AF") == 0 || strcmp(key, "MCAF") == 0 {
+                        specifications += Self.specifications(in: dictionary, key: String(cString: key))
+                    }
+                    add(value)
+                    return true
+                }, nil)
+            } else if let array = arrays.popLast() {
+                CGPDFArrayApplyBlock(array, { _, value, _ -> Bool in
+                    add(value)
+                    return true
+                }, nil)
+            } else {
+                return specifications
+            }
+        }
+    }
+
+    /// The file specifications `dictionary` has under `key`: one, or a list.
+    private static func specifications(in dictionary: CGPDFDictionaryRef, key: String) -> [CGPDFDictionaryRef] {
         var single: CGPDFDictionaryRef?
-        if CGPDFDictionaryGetDictionary(catalog, "AF", &single), let single { return [single] }
+        if CGPDFDictionaryGetDictionary(dictionary, key, &single), let single { return [single] }
         var several: CGPDFArrayRef?
-        guard CGPDFDictionaryGetArray(catalog, "AF", &several), let several else { return [] }
+        guard CGPDFDictionaryGetArray(dictionary, key, &several), let several else { return [] }
         return (0..<CGPDFArrayGetCount(several)).compactMap { index in
             var specification: CGPDFDictionaryRef?
             return CGPDFArrayGetDictionary(several, index, &specification) ? specification : nil

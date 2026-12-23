@@ -14,7 +14,7 @@ Click the arrow on **Compress**. Each choice shows the size to expect before you
 
 A file that can't be made smaller is left alone. To treat one file differently, point at its row and click the gear.
 
-The smaller file keeps the document's language, how it opens and is shown, and the files attached to the document. If one of those files would be lost, your PDF is left alone.
+The smaller file keeps the document's language, how it opens and is shown, and the files attached to the document or to anything in it, such as a page or an image. If one of those files would be lost, your PDF is left alone.
 
 ## Choose how a colour scan looks
 
