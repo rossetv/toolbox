@@ -69,8 +69,9 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         /// A release from before the app opened PDFs closes its window, and quits, when sent one.
         var takesFiles: Bool
         var bringForward: @MainActor () -> Void
-        /// Answers true only when a copy other than this one was given the files.
-        var open: @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Void
+        /// Returns false, and never answers, when it sent nothing. Otherwise answers true only when a
+        /// copy other than this one was given the files.
+        var open: @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Bool
     }
 
     /// The longest a hand-over is waited for.
@@ -82,13 +83,9 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     private let quit: @MainActor () -> Void
     private let later: (TimeInterval, @escaping @MainActor () -> Void) -> Void
     private let leaveDock: @MainActor () -> Void
-    private let noneRunning: @MainActor () -> Bool
-    private let startOwn: @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Void
     private var waiting: [URL] = []
-    private var passed: Set<URL> = []
+    private var sent: Set<URL> = []
     private var hasTold = false
-    /// Stays true: the copy this one then starts is running, but later files must not go to the old path.
-    private var firstHasQuit = false
 
     init(running: Running, version: String?,
          leaveDock: @escaping @MainActor () -> Void = { NSApp.setActivationPolicy(.accessory) },
@@ -96,10 +93,6 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
          quit: @escaping @MainActor () -> Void = { exit(0) },
          later: @escaping (TimeInterval, @escaping @MainActor () -> Void) -> Void = { delay, block in
              DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { block() } }
-         },
-         noneRunning: @escaping @MainActor () -> Bool = SecondCopy.noCopyIsRunning,
-         startOwn: @escaping @MainActor ([URL], @escaping @MainActor (Bool) -> Void) -> Void = {
-             SecondCopy.send($0, to: Bundle.main.bundleURL, asNewInstance: true, answer: $1)
          }) {
         self.running = running
         self.version = version
@@ -107,14 +100,6 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
         self.tell = tell
         self.quit = quit
         self.later = later
-        self.noneRunning = noneRunning
-        self.startOwn = startOwn
-    }
-
-    private static func noCopyIsRunning() -> Bool {
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
-        return runningCopy(among: apps.map { ($0.processIdentifier, $0.activationPolicy) },
-                           me: ProcessInfo.processInfo.processIdentifier) == nil
     }
 
     /// The copy to yield to: the earliest launched, so no two later ones pick each other. Not one
@@ -144,75 +129,76 @@ final class SecondCopy: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // First, while this copy is still the active one and may hand that on.
         running.bringForward()
-        // No other copy may yield to this one, which is on its way out; nor, should the running copy
-        // just have quit, the one the hand-over then starts.
+        // No other copy may yield to this one, which is on its way out.
         leaveDock()
         handOver()
     }
 
     private func handOver() {
-        let files = waiting.filter { passed.insert($0).inserted }
+        let files = waiting.filter { sent.insert($0).inserted }
         waiting = []
-        guard !files.isEmpty else { return finish(lost: 0) }
-        firstHasQuit = firstHasQuit || noneRunning()
-        guard firstHasQuit || running.takesFiles else {
-            // Opened again, a file that did not get through is tried and said again.
-            passed.subtract(files)
-            return finish(lost: files.count)
-        }
+        guard !files.isEmpty else { return finish(mayBeMissing: false) }
         var answered = false
-        let answer: @MainActor (Bool, Bool) -> Void = { delivered, timedOut in
+        let answer: @MainActor (Bool) -> Void = { delivered in
             guard !answered else { return }
             answered = true
             // More may have been opened while these were on their way.
-            if delivered { return self.handOver() }
-            // Not after a timeout: the files may still arrive, and would be in the list twice.
-            if !timedOut { self.passed.subtract(files) }
-            self.finish(lost: files.count, mayArrive: timedOut)
+            if delivered { self.handOver() } else { self.finish(mayBeMissing: true) }
         }
-        later(Self.limit) { answer(false, true) }
-        let open = firstHasQuit ? startOwn : running.open
-        open(files) { answer($0, false) }
+        guard running.takesFiles, running.open(files, answer) else {
+            // Only files that were never sent are forgotten: macOS may give a sent one back to this
+            // copy, which would then tell of it for ever, or deliver it late, and then twice.
+            sent.subtract(files)
+            return finish(mayBeMissing: true)
+        }
+        later(Self.limit) { answer(false) }
     }
 
-    private func finish(lost: Int, mayArrive: Bool = false) {
-        let otherVersion = firstHasQuit ? nil
-            : ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
+    private func finish(mayBeMissing: Bool) {
+        let otherVersion = ToolboxApp.alreadyRunningNotice(running: running.version, opening: version)
         var notice = hasTold ? nil : otherVersion
-        if lost > 0 {
-            let (files, was, them) = lost == 1 ? ("Your PDF", "was", "it") : ("Your PDFs", "were", "them")
-            // An answer that is only late leaves the files on their way.
-            let fate = mayArrive ? "may not have been" : "\(was) not"
-            let advice = mayArrive ? "Add any that are missing from the Toolbox window."
-                : "Add \(them) in the Toolbox window."
-            notice = (otherVersion?.title ?? "Toolbox is already running",
-                      "\(files) \(fate) passed to it. \(otherVersion?.detail ?? advice)")
+        if mayBeMissing {
+            // True whether the running copy is still there or not, and whether or not the files arrive late.
+            var advice = "Open Toolbox"
+            if otherVersion != nil, let old = running.version, let new = version {
+                advice = "Quit Toolbox \(old) if it is still open. Then open version \(new)"
+            }
+            notice = ("A PDF may be missing from Toolbox", "\(advice) and add any PDF that isn't in its list.")
         }
         if let notice {
             hasTold = true
             tell(notice.title, notice.detail)
             running.bringForward()
         }
-        // The notice runs the event loop, so more may have been opened under it. Each further notice
-        // takes files opened since the last, so this ends.
+        // The notice runs the event loop, so more may have been opened under it.
         if waiting.isEmpty { quit() } else { handOver() }
     }
 
     /// Hands `files` to the copy at `app`, and answers whether a copy other than this one got them.
-    static func send(_ files: [URL], to app: URL?, asNewInstance: Bool = false,
-                     answer: @escaping @MainActor (Bool) -> Void) {
-        guard let app else { return answer(false) }
+    /// Returns false when it sent nothing.
+    static func send(_ files: [URL], to app: URL?, answer: @escaping @MainActor (Bool) -> Void) -> Bool {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { runningCopy(among: [($0.processIdentifier, $0.activationPolicy)], me: me) != nil }
+        guard let app, canSend(to: app, from: Bundle.main.bundleURL, running: others.compactMap(\.bundleURL))
+        else { return false }
         let configuration = NSWorkspace.OpenConfiguration()
         // Otherwise any running app with this bundle id may be given them, this one included.
         configuration.allowsRunningApplicationSubstitution = false
         configuration.addsToRecentItems = false
-        // To the app this copy runs from, they would otherwise come back here.
-        configuration.createsNewApplicationInstance = asNewInstance
-        let me = ProcessInfo.processInfo.processIdentifier
         NSWorkspace.shared.open(files, withApplicationAt: app, configuration: configuration) { opened, error in
             let delivered = error == nil && opened != nil && opened?.processIdentifier != me
             DispatchQueue.main.async { MainActor.assumeIsolated { answer(delivered) } }
         }
+        return true
+    }
+
+    /// Not to the app this copy runs from, as macOS may give the files straight back; nor to one that
+    /// has quit, which would start it again.
+    static func canSend(to app: URL, from own: URL, running: [URL]) -> Bool {
+        let path = app.resolvingSymlinksInPath().path
+        return path != own.resolvingSymlinksInPath().path
+            && running.contains { $0.resolvingSymlinksInPath().path == path }
     }
 
     private static func alert(title: String, detail: String) {
