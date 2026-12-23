@@ -373,7 +373,7 @@ final class ScanChoiceTests: XCTestCase {
         try await env.waitForEveryEstimate()
 
         let job = try job(model, id)
-        XCTAssertEqual(model.recompressPrediction(for: job, at: .smallestSize),
+        XCTAssertEqual(model.prediction(for: job, at: .smallestSize),
                        model.analysis(for: job)?.estimates[.smallestSize]?.predictedBytes)
     }
 

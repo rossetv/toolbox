@@ -85,6 +85,9 @@ final class QueueViewModel: ObservableObject {
     /// Finished rows a change of quality left out or failed on. Start leaves them alone too, until
     /// the batch's quality changes or the row is given one of its own.
     private var restingRows: Set<ToolJob.ID> = []
+    /// Files with a quality of their own that a change of quality stands in for. The setting is
+    /// cleared only once the file has been made, so a stop or a failure leaves it.
+    private var replacedSettings: [ToolJob.ID: CompressPreset] = [:]
     /// The last change of quality, until an ordinary run begins.
     @Published private(set) var qualityRun: QualityRun?
     /// Rows a change of quality failed on, each with the quality it was for.
@@ -1271,7 +1274,16 @@ final class QueueViewModel: ObservableObject {
     /// displayed estimate and the provenance recorded against the delivered version — so an
     /// overridden row can never be measured against a preset it was not compressed at.
     func effectivePreset(for id: ToolJob.ID, batch: CompressPreset? = nil) -> CompressPreset {
-        overrides[id]?.preset ?? batch ?? activeSettings.preset
+        // Only while the batch is still at the quality the change was for.
+        if let target = replacedSettings[id], target == (batch ?? activeSettings.preset) { return target }
+        return overrides[id]?.preset ?? batch ?? activeSettings.preset
+    }
+
+    private func clearReplacedSetting(_ id: ToolJob.ID, madeAt quality: CompressPreset) {
+        guard replacedSettings[id] == quality, var own = overrides[id] else { return }
+        replacedSettings[id] = nil
+        own.preset = nil
+        overrides[id] = own.isEmpty ? nil : own
     }
 
     /// The verbs this row will run, with the per-row floor applied (spec §6.1): an override may
@@ -1345,6 +1357,8 @@ final class QueueViewModel: ObservableObject {
         // Compared as it was asked for: the batch's own quality, chosen for this row, counts too.
         let isWantedAgain = override?.preset != overrides[id]?.preset && restingRows.remove(id) != nil
         if isWantedAgain { failedChanges[id] = nil }
+        // A quality chosen now is the file's own again.
+        if override?.preset != overrides[id]?.preset { replacedSettings[id] = nil }
         guard overrides[id] != normalised else {
             if isWantedAgain { publishJobs() }
             return
@@ -1357,14 +1371,14 @@ final class QueueViewModel: ObservableObject {
         // §6.7), so a flip must re-price the row — the sibling of the reservation invalidation
         // above. Only a `rebuildScan` change: a preset change is priced from the same analysis
         // (every preset is predicted in one pass), and re-analysing on one would blank the whole
-        // list back into its "analysing" state on every click. Unlike the reservation, a row that
-        // has already shipped is re-priced too: `recompressPrediction` reads these same estimates
-        // for the armed re-run, and a stale rebuild-path figure there is exactly the over-promise
-        // the calibration exists to remove.
+        // list back into its "analysing" state on every click.
         if rebuildChanged, !isRunning, let job = queue.jobs.first(where: { $0.id == id }) {
-            // A finished row's figures only predict its re-run, so the other path's must not stay.
-            if case .done = job.state { analyses[id] = nil }
-            scheduleEstimate(for: job)
+            // A finished row's figures only predict its re-run, so the other path's must not stay,
+            // and new ones are for when they are asked for.
+            if isDone(job) {
+                analyses[id] = CompressEstimator.Analysis(contentType: analyses[id]?.contentType)
+            }
+            if !isDone(job) || isShowingPrices || estimationTasks[id] != nil { scheduleEstimate(for: job) }
         } else {
             // A finished file's figures wait until they are asked for.
             priceTheChosenQuality(of: queue.jobs.filter { $0.id == id && !isDone($0) })
@@ -1731,6 +1745,7 @@ final class QueueViewModel: ObservableObject {
         readOutcomes[id] = nil
         refusedReads.remove(id)
         restingRows.remove(id)
+        replacedSettings[id] = nil
         failedChanges[id] = nil
         qualityRun = qualityRun?.keeping { $0 != id }
         versionStore.discardRow(id)
@@ -2133,11 +2148,7 @@ final class QueueViewModel: ObservableObject {
             publishJobs()
             return
         }
-        for id in changing {
-            guard var own = overrides[id], own.preset != nil else { continue }
-            own.preset = nil
-            setOverride(own, for: id)
-        }
+        for id in changing where overrides[id]?.preset != nil { replacedSettings[id] = target }
         preset = target
         restingRows = Set(files.map(\.id)).subtracting(changing)
         stoppedRedos = stoppedRedos.filter { !restingRows.contains($0.key) }
@@ -2206,7 +2217,11 @@ final class QueueViewModel: ObservableObject {
                     continue
                 }
                 settled.insert(id)
-                if await !putInUse(.previous, for: job) { noteFailedChange(id, to: target) }
+                if await putInUse(.previous, for: job) {
+                    clearReplacedSetting(id, madeAt: target)
+                } else {
+                    noteFailedChange(id, to: target)
+                }
             }
             let rest = changes.filter { !settled.contains($0.id) }
             // A switch asked for meanwhile on one of these is let finish, as both write its files.
@@ -3173,6 +3188,9 @@ final class QueueViewModel: ObservableObject {
                 try Task.checkCancellation()
                 try await commit(outcome, plan: plan, source: source, report: capturedReport,
                                  searchable: searchable, lost: lost)
+                if case .compressed = outcome.compress, !runRedoFailed.contains(plan.id) {
+                    clearReplacedSetting(plan.id, madeAt: plan.target)
+                }
                 if outcome.isDegraded { runRedoDegraded.insert(plan.id) }
             }
             // R13: a result larger than the version they had still ships — they chose the quality —
@@ -3478,9 +3496,13 @@ final class QueueViewModel: ObservableObject {
         return chosenAlone.contains(job.id) && analysis.estimates[effectivePreset(for: job.id)] == nil
     }
 
+    /// Whether a view is showing what another quality would make of the finished files.
+    private var isShowingPrices = false
+
     /// Prices the finished files at every quality, where that is not done yet: for a view that
     /// shows what another quality would make of them.
     func priceFinishedRows() {
+        isShowingPrices = true
         guard !isRunning else { return }
         for job in queue.jobs where hasQualityToChange(job) && estimationTasks[job.id] == nil
             && (analyses[job.id]?.isFinal != true || chosenAlone.contains(job.id))
@@ -3493,6 +3515,7 @@ final class QueueViewModel: ObservableObject {
 
     /// That view has gone. The figures it got are kept, and the rest are owed again.
     func stopPricingFinished() {
+        isShowingPrices = false
         for job in queue.jobs where isDone(job) {
             guard let task = estimationTasks.removeValue(forKey: job.id) else { continue }
             task.cancel()
@@ -3575,6 +3598,7 @@ final class QueueViewModel: ObservableObject {
         cutShortEntries.formIntersection(liveEntries)
         totalHolds = totalHolds.filter { liveIDs.contains($0.key) }
         restingRows = restingRows.filter { liveIDs.contains($0) }
+        replacedSettings = replacedSettings.filter { liveIDs.contains($0.key) }
         failedChanges = failedChanges.filter { liveIDs.contains($0.key) }
         if let run = qualityRun, !liveIDs.isSuperset(of: run.before.keys) {
             qualityRun = run.keeping { liveIDs.contains($0) }
@@ -3720,44 +3744,18 @@ final class QueueViewModel: ObservableObject {
     /// asserted against the same numbers the row displays.
     func analysis(for job: ToolJob) -> CompressEstimator.Analysis? { analyses[job.id] }
 
-    /// R10's arming half: a recompress always reads the ORIGINAL input (D2), so a row whose input
-    /// has gone cannot be recompressed at all — and must not advertise a prediction, or offer the
-    /// armed pill, as if it could. Checked on every read rather than cached, exactly like the
-    /// arming state itself: there is no file watcher, so a stored answer would go stale silently.
-    /// The view turns this into the R10 error lead; the model refuses the number.
-    ///
-    /// At least THREE `stat`s per armed row per body evaluation, not one: `lead(for:)` calls this
-    /// directly in its `.armed` arm, then calls `recompressPrediction(for:at:)`, whose first line
-    /// calls this again; `armedSummary` (read from body via `model.armedSummary`) calls
-    /// `recompressPrediction` once per armed row too, hitting the same guard a third time. Still
-    /// bounded by the armed count, not the queue length — every call site is reached only for an
-    /// armed row. Not cached, because there is no file watcher to invalidate a stored answer; if
-    /// the armed count ever grows large enough for the repeated stats to matter, the fix is a
-    /// file-presence watcher, not a stale cache.
+    /// A recompress reads the original, so a row without it cannot be made again. Looked for on
+    /// every call: there is no file watcher, and a stored answer would go stale.
     func isOriginalMissing(for job: ToolJob) -> Bool {
         !FileManager.default.fileExists(atPath: job.url.path)
     }
 
-    /// The armed row's predicted size at `target`, or nil when no confident number can be given —
-    /// the row then reads "may not shrink" (R16). The "≈" marker is the view's, and stays whatever
-    /// this returns: the figure is always approximate.
+    /// The row's predicted size at `target`, or nil when no confident number can be given.
     ///
-    /// The estimator's figure is calibrated by what the engine actually did — but ONLY when the
-    /// same path is expected to run again. The path test is the engine's own `wantsMRC`
-    /// conjunction, all three terms (`attemptsScanRebuild` reads the same three for the leg
-    /// label): the row's `rebuildScan` opt-out, `.scanColour`, and a preset other than
-    /// `.maximumQuality`. So an MRC-shipped row crossing to Maximum quality, a gs-shipped row
-    /// moving to an MRC-eligible preset, and an MRC-shipped row whose rebuild has since been
-    /// turned OFF all change path and take the raw estimate: a ratio learned on one path does not
-    /// transfer to the other.
-    func recompressPrediction(for job: ToolJob, at target: CompressPreset) -> Int? {
-        // Ahead of everything: a confident number for a row that cannot run is the one thing R10
-        // names explicitly ("and before arming shows a confident estimate").
-        guard !isOriginalMissing(for: job) else { return nil }
-        return prediction(for: job, at: target)
-    }
-
-    /// The same figure without looking for the original on disk.
+    /// The estimator's figure is calibrated by what the engine actually did, but only when the
+    /// same path is expected to run again: the row's `rebuildScan` opt-out, `.scanColour` and a
+    /// preset other than `.maximumQuality`. A ratio learned on one path does not transfer to the
+    /// other.
     func prediction(for job: ToolJob, at target: CompressPreset) -> Int? {
         guard let analysis = analyses[job.id],
               let raw = analysis.estimates[target]?.predictedBytes,
@@ -3790,33 +3788,6 @@ final class QueueViewModel: ObservableObject {
         // A prediction that does not beat the original is never shown as a confident number.
         guard predicted < row.originalBytes else { return nil }
         return predicted
-    }
-
-    /// R4's banner data: how much the armed set is predicted to save on top of what the rows
-    /// already shipped. `extraSaving` is summed over armed rows with a CONFIDENT prediction only —
-    /// a "may not shrink" row contributes nothing — and is nil when no armed row has one, so the
-    /// banner shows no detail line at all rather than a fabricated zero.
-    struct ArmedSummary: Equatable {
-        let armedCount: Int
-        let queuedCount: Int
-        let extraSaving: Int?
-    }
-
-    var armedSummary: ArmedSummary? {
-        let armed = armedJobs
-        guard !armed.isEmpty else { return nil }
-        var total = 0
-        var confident = false
-        for job in armed {
-            // Each row's own effective preset — the same one it armed against, so the banner's
-            // arithmetic and the row's pill can never describe different runs.
-            guard let predicted = recompressPrediction(for: job, at: effectivePreset(for: job.id)),
-                  let row = versions(for: job) else { continue }
-            confident = true
-            total += (row.shipped?.bytes ?? row.originalBytes) - predicted
-        }
-        return ArmedSummary(armedCount: armed.count, queuedCount: pendingCount,
-                            extraSaving: confident ? total : nil)
     }
 
     // MARK: heavy-version switch (R8–R11)
