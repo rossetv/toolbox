@@ -209,6 +209,14 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertFalse(OCRPopover.fastDisabled(languages: []), "auto-detect never disables Fast")
     }
 
+    func testOCRLanguageCanBeSetBackToAutomatic() {
+        XCTAssertEqual(OCRPopover.languageName(for: []), "Automatic")
+        XCTAssertEqual(OCRPopover.languageName(for: ["de-DE"]), "German")
+        XCTAssertEqual(OCRPopover.languages(named: "German"), ["de-DE"])
+        XCTAssertTrue(OCRPopover.languageDisplayNames.contains("Automatic"))
+        XCTAssertEqual(OCRPopover.languages(named: "Automatic"), [])
+    }
+
     // MARK: PerFileSettingsPopover — rebuild-toggle domain (spec §7, pinned)
 
     func testRebuildToggleHiddenOnNonScanColourRows() {
