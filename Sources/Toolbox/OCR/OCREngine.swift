@@ -86,7 +86,7 @@ extension OCREngine: OCRing {}
 
 /// Makes image-only PDFs searchable by adding an invisible Vision text layer (spec §6).
 ///
-/// Per page: pages that already carry extractable text are skipped (`PDFService.pageHasText`);
+/// Per page: pages that already carry text, or a layer of ours, are skipped;
 /// image pages are rendered upright at 300 DPI (**per-page render/release** — one raster resident
 /// at a time, whatever the page count), recognised with `VisionOCR`, and the results handed to
 /// `PDFWriter` to embed. The recognised *text* is not per-page — it accumulates for the whole
@@ -262,7 +262,7 @@ struct OCREngine {
             guard let page = doc.page(at: i) else { throw OCRError.corrupt }
             geometry[i] = PageGeometry(mediaBox: page.bounds(for: .mediaBox), rotation: page.rotation)
 
-            if service.pageHasText(page) {
+            if service.pageHasText(page) || Self.hasTextLayer(page) {
                 skipped += 1                                   // already searchable — leave it (spec §6)
             } else {
                 // A page that cannot be rasterised cannot be recognised, so the file is declined
@@ -314,11 +314,17 @@ struct OCREngine {
         guard !doc.isEncrypted else { throw OCRError.validationFailed }
 
         let unwritable = recognised.unwritablePages
-        let pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
+        var pageText = recognised.pageText.filter { !unwritable.contains($0.key) }
         var geometry: [Int: PageGeometry] = [:]
         var pages: [Int: CGPDFDictionaryRef] = [:]
         for index in pageText.keys {
             guard let page = doc.page(at: index) else { throw OCRError.corrupt }
+            // The target may be a copy that was given the text before: it gets no second layer. Other
+            // text is no reason to skip it, since compressing draws the values of form fields in.
+            guard !Self.hasTextLayer(page) else {
+                pageText[index] = nil
+                continue
+            }
             geometry[index] = PageGeometry(mediaBox: page.bounds(for: .mediaBox),
                                            rotation: page.rotation)
             pages[index] = page.pageRef?.dictionary
@@ -342,11 +348,25 @@ struct OCREngine {
               try validator.keepsInk(of: doc, in: result) else {
             throw OCRError.validationFailed
         }
-        try validateOCROutput(result, input: target, output: output,
+        try validateOCROutput(result, addedTo: doc, input: target, output: output,
                               textPages: Set(pageText.keys))
         sound = true
     }
 
+    /// Whether the page already draws a layer of ours, by the name `PDFWriter` gives its font.
+    /// `page.string` leaves out words outside the crop box, so it cannot tell.
+    private static func hasTextLayer(_ page: PDFPage) -> Bool {
+        var contents: CGPDFArrayRef?
+        var stream: CGPDFStreamRef?
+        var format = CGPDFDataFormat.raw
+        guard let dictionary = page.pageRef?.dictionary,
+              CGPDFDictionaryGetArray(dictionary, "Contents", &contents), let contents,
+              CGPDFArrayGetStream(contents, CGPDFArrayGetCount(contents) - 1, &stream), let stream,
+              // Ours says only how long it is, so no packed stream is ever unpacked here.
+              let entries = CGPDFStreamGetDictionary(stream), CGPDFDictionaryGetCount(entries) == 1,
+              let data = CGPDFStreamCopyData(stream, &format) else { return false }
+        return (data as Data).range(of: Data("/PDFTBox".utf8)) != nil
+    }
 
     /// OCR-specific fail-loud net, run before the output is ever placed.
     ///
@@ -356,7 +376,8 @@ struct OCREngine {
     /// a plausible-looking but structurally corrupt document. Any failure here discards the output
     /// and fails that file — a skipped file is always preferable to a silently corrupt one, and it
     /// is the same visible outcome the object-stream limitation already produces.
-    func validateOCROutput(_ result: PDFDocument, input: URL, output: URL, textPages: Set<Int>) throws {
+    func validateOCROutput(_ result: PDFDocument, addedTo source: PDFDocument, input: URL, output: URL,
+                           textPages: Set<Int>) throws {
         // 1. The incremental-update invariant, and the strongest check available: the original
         //    file must be the output's verbatim prefix. That proves every original object — and
         //    so every image XObject — is byte-identical, and catches any writer desync that
@@ -368,12 +389,24 @@ struct OCREngine {
         //    proves the page object still parses, extraction proves the layer actually landed.
         //    Checking all of them (not a sample) is what makes single-page corruption fail loud.
         for i in textPages.sorted() {
-            guard let page = result.page(at: i) else { throw OCRError.validationFailed }
+            guard let page = result.page(at: i), let original = source.page(at: i) else {
+                throw OCRError.validationFailed
+            }
             _ = try service.render(page, maxDimension: 200)      // per-page render, then released
-            guard !(page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            // Text the target already had proves nothing, so there must be more of it now.
+            if Self.letterCount(page.string) > Self.letterCount(original.string) { continue }
+            // The new words may all lie outside the crop box.
+            guard let before = ScanTextLayer.uncropped(original, { Self.letterCount($0.string) }),
+                  let after = ScanTextLayer.uncropped(page, { Self.letterCount($0.string) }),
+                  after > before else {
                 throw OCRError.validationFailed
             }
         }
+    }
+
+    /// Without the spaces, which PDFKit puts in by itself.
+    private static func letterCount(_ text: String?) -> Int {
+        (text ?? "").unicodeScalars.lazy.filter { !$0.properties.isWhitespace }.count
     }
 
     /// Byte-compares `input` against the head of `output` in bounded chunks — never loads either

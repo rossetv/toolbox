@@ -53,41 +53,35 @@ struct ToolboxApp: App {
     /// Single-instance guard. LaunchServices already refuses to launch the same bundle
     /// twice, but a second COPY at another path (an old build in /Applications beside a
     /// fresh one, a mounted DMG) runs happily alongside — two instances writing
-    /// `-compressed` siblings into the same folders. The newcomer bows out: bring the
-    /// running instance forward and exit before any window appears.
+    /// `-compressed` siblings into the same folders. The newcomer bows out before any window
+    /// appears: it passes on the files it was opened with, brings the running instance forward
+    /// and exits.
     private static func yieldToExistingInstance() {
         // The hosted XCTest runner launches this app as its test host while a user copy
         // may legitimately be open — killing the host would kill the suite.
         guard !isTestHost,
               let bundleID = Bundle.main.bundleIdentifier else { return }
-        // Accessory-activation instances are XCTest hosts (see `init`), not user copies —
-        // yielding to one would make a normal launch during a test run silently "open"
-        // an invisible scaffolding process instead of a real window.
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
-                      && $0.activationPolicy == .regular }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
         // Two copies launched in the same instant can tie (both see each other and both
         // yield, or neither is registered yet and both survive) — unhandled by design:
         // launch-timing-only, no data at risk, a relaunch recovers.
-        guard let existing = others.first else { return }
-        existing.activate()
-        if let notice = alreadyRunningNotice(running: version(at: existing.bundleURL),
-                                             opening: version(at: Bundle.main.bundleURL)) {
-            NSApplication.shared.setActivationPolicy(.regular)
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = notice.title
-            alert.informativeText = notice.detail
-            alert.runModal()
-            existing.activate()
-        }
-        exit(0)
+        guard let pid = SecondCopy.runningCopy(among: apps.map { ($0.processIdentifier, $0.activationPolicy) },
+                                               me: ProcessInfo.processInfo.processIdentifier),
+              let existing = apps.first(where: { $0.processIdentifier == pid }) else { return }
+        let theirs = info(of: existing.bundleURL)
+        SecondCopy(
+            running: .init(
+                version: theirs?["CFBundleShortVersionString"] as? String,
+                takesFiles: theirs?["CFBundleDocumentTypes"] != nil,
+                bringForward: { existing.activate() },
+                open: { SecondCopy.send($0, to: existing.bundleURL, answer: $1) }),
+            version: info(of: Bundle.main.bundleURL)?["CFBundleShortVersionString"] as? String
+        ).run()
     }
 
-    private static func version(at bundle: URL?) -> String? {
+    private static func info(of bundle: URL?) -> NSDictionary? {
         guard let bundle else { return nil }
-        let plist = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
-        return plist?["CFBundleShortVersionString"] as? String
+        return NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
     }
 
     /// Nil when there is nothing to tell: the same version, or one of the two is unreadable.

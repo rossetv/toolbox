@@ -14,6 +14,8 @@ Click the arrow on **Compress**. Each choice shows the size to expect before you
 
 A file that can't be made smaller is left alone. To treat one file differently, point at its row and click the gear.
 
+The smaller file keeps the document's language, how it opens and is shown, and the files attached to the document. If one of those files would be lost, your PDF is left alone.
+
 ## Choose how a colour scan looks
 
 ![The compare screen: the same page as Sharp text and as Real paper, with a line to drag between them](images/two-ways.svg)
@@ -22,7 +24,7 @@ This can happen on Smallest and Balanced. Until you choose, you have the smaller
 
 ## Make a scan searchable
 
-Turn on **OCR**. Pages look the same, but you can search and copy their words; pages that already have text are skipped. **Accurate** is slower than **Fast**, and better for handwriting and faint print.
+Turn on **OCR**. Pages look the same, but you can search and copy their words; pages that already have text are skipped. On a cropped page, words outside the crop are read too. **Accurate** is slower than **Fast**, and better for handwriting and faint print.
 
 Only Latin letters can be added for now, so a page in Chinese, for example, stays unsearchable.
 
@@ -40,6 +42,10 @@ Only Latin letters can be added for now, so a page in Chinese, for example, stay
 | **Choose Folder…** is offered | Pick another folder for the files not saved yet. Finished files stay where they are. |
 | This file can't be read as a PDF | **Skip** |
 | This copy's form fields can't be filled in any more | Use your original to fill in the form. |
+| Has files attached that compressing would lose | To still make it searchable, turn **Compress** off and **OCR** on. |
+| Toolbox was moved or changed | Quit Toolbox and open it again. |
+
+Open a second copy of Toolbox while one is running and it passes your PDFs to the first, then quits. If it can't, it tells you.
 
 ## Find your new files
 

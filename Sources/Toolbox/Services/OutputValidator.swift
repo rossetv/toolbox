@@ -126,13 +126,14 @@ struct OutputValidator {
         return wideOk
     }
 
-    /// Ink fraction above which an INPUT page is deemed to carry real content. With row padding
-    /// no longer miscounted (see `inkRatio`), a truly empty page measures 0.0, so this sits just
-    /// above zero: measured fixtures are blank 0.0, sparse scan 0.020, text page 0.086, photo 0.90.
+    /// Ink fraction above which an INPUT page is deemed to carry real content. A blank white page
+    /// measures 0.0, so this sits just above zero: measured fixtures are blank 0.0, sparse scan
+    /// 0.020, text page 0.086, photo 0.90. Paper darker than the limit in `inkRatio` counts as ink.
     private static let contentFloor = 0.005
     /// The output must retain at least this fraction of the input page's ink; below it, the page
     /// has effectively lost its content (compression corruption). Lossy downsampling preserves the
-    /// bulk of a page's ink coverage, so a genuine compressed page stays well above this.
+    /// bulk of dark ink on white paper; paper near the limit in `inkRatio` can cross it, and a good
+    /// page is then refused.
     private static let minRetainedInk = 0.3
     /// The ceiling half of the same test. Deliberately generous — binarising a soft greyscale scan
     /// legitimately thickens strokes — while still an order of magnitude below an inversion, which

@@ -82,6 +82,10 @@ and drives the batch UI.
   preserve incrementally (unlike OCR's `PDFWriter`, see [Services](services.md)). Page
   geometry is emitted as PDF reals (not rounded) so the image is never stretched to a
   rounded box.
+- **What the document says about itself is carried over** (`SourceDetails`): both
+  composers write its language and listed viewer preferences (among other details), and
+  `SourceDetails.postScript` puts those two back into gs output. The attached-file check
+  (`PageOrder.swift`) counts the catalogue's `/AF` files, not a page's own `/AF`.
 - **A scan's OCR text layer survives the Rung-2 rebuild** (`BilevelPDFComposer.Page.text`
   + `CompressEngine.extractTextLayer`): before binarising, `bilevelCompress` extracts each
   page's line runs (`PDFSelection.selectionsByLine`), normalises them to the composed
