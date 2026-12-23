@@ -976,7 +976,6 @@ final class EstimatorTests: XCTestCase {
                 [(60, "<< /Length \(filler.count) >>\nstream\n\(filler)\nendstream")],
                 to: LockedFixtures.pdf(.aes(bits: 256), user: password ?? "", pages: 3, hasImage: true))
             let runner = WatchingRunner(real: try GhostscriptRunner(), password: password)
-            let before = temporaryFolders()
 
             var last = CompressEstimator.Analysis()
             for await analysis in CompressEstimator(engine: CompressEngine(runner: runner)).analyse(
@@ -988,7 +987,8 @@ final class EstimatorTests: XCTestCase {
             XCTAssertEqual(runner.samples.map(\.pages), [2, 2, 2], what)
             XCTAssertTrue(runner.samples.allSatisfy(\.isLocked), "\(what): an unlocked file was written")
             XCTAssertFalse(runner.arguments.joined().contains(LockedFixtures.password))
-            XCTAssertTrue(temporaryFolders().subtracting(before).isEmpty, what)
+            // The estimate's own folder, not a listing of the one every process shares.
+            XCTAssertEqual(runner.folders.filter { FileManager.default.fileExists(atPath: $0.path) }, [], what)
         }
     }
 
@@ -1017,6 +1017,7 @@ final class EstimatorTests: XCTestCase {
         private let real: GhostscriptRunner
         private(set) var samples: [(pages: Int, isLocked: Bool)] = []
         private(set) var arguments: [String] = []
+        private(set) var folders: [URL] = []
 
         private let password: String?
 
@@ -1033,6 +1034,7 @@ final class EstimatorTests: XCTestCase {
         func run(arguments: [String], script: Data, readPaths: [URL], writePaths: [URL],
                  onProgress: ((Int) -> Void)?) async throws -> ProcessResult {
             self.arguments += arguments
+            folders.append(writePaths[0])
             let files = try FileManager.default.contentsOfDirectory(at: writePaths[0], includingPropertiesForKeys: nil)
             let isLocked = files.allSatisfy {
                 guard let file = PDFDocument(url: $0) else { return false }
