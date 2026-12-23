@@ -62,10 +62,9 @@ struct QualityPopover: View {
             guard finished != nil || !runsAt.isEmpty else { return nil }
             let analysis = model.analysis(for: job)
             let own = model.overrides[job.id]?.preset
-            let original = FileStamp(job.url)
             var claims: [CompressPreset: SizeClaim] = [:]
             for quality in CompressPreset.allCases {
-                claims[quality] = model.forecast(for: job, at: quality, original: original)
+                claims[quality] = model.forecast(for: job, at: quality)
             }
             var kept: [CompressPreset: Int] = [:]
             if let finished, let held = model.held(finished, original: job.url), held.quality != finished.madeAt {

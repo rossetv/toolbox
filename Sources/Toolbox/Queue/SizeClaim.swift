@@ -13,21 +13,24 @@ enum SizeClaim: Equatable, Sendable {
     case exact(Int)
     /// A rough figure.
     case about(Int)
-    /// The original's size. A run delivers only what is smaller, so nothing it gives is above this.
+    /// The original's size, or that of a larger file in use. A run delivers only what is smaller
+    /// than the original, or leaves the file in use, so neither gives anything above this.
     case atMost(Int)
-    /// The original's size, where the run also adds text: that goes on top, so this is no limit.
+    /// The same, where the run also adds text: that goes on top, so this is no limit.
     case atMostBeforeText(Int)
 
     /// - Parameters:
     ///   - estimate: what the sample gave.
     ///   - scaled: the same, corrected by what the file's last run did against its own estimate.
     ///   - original: the size of the file the estimate was made from.
-    init(estimate: Int, scaled: Int, original: Int, addsText: Bool) {
+    ///   - inUse: the size of the file a finished row has now, which is what stays if nothing is gained.
+    init(estimate: Int, scaled: Int, original: Int, inUse: Int = 0, addsText: Bool) {
         // Nearer the original than an estimate's error, whether a run gains anything is anyone's guess.
         if max(estimate, scaled) * 100 < original * 85 {
             self = .about(scaled)
         } else {
-            self = addsText ? .atMostBeforeText(original) : .atMost(original)
+            let most = max(original, inUse)
+            self = addsText ? .atMostBeforeText(most) : .atMost(most)
         }
     }
 
@@ -53,6 +56,8 @@ struct SizeTotal: Equatable, Sendable {
     /// Files that may come to less than they are counted at.
     private(set) var ceilings = 0
     private(set) var isRough = false
+    /// Some files get text, which can take them above what they are counted at.
+    private(set) var mayGrow = false
 
     mutating func add(_ claim: SizeClaim) {
         bytes += claim.bytes
@@ -63,6 +68,7 @@ struct SizeTotal: Equatable, Sendable {
         case .atMostBeforeText:
             ceilings += 1
             isRough = true
+            mayGrow = true
         }
     }
 

@@ -31,8 +31,6 @@ struct QualityChange: Equatable, Sendable {
         /// Qualities already tried that made it no smaller.
         var tried: Set<CompressPreset> = []
         var isOriginalMissing = false
-        /// The original as it was when the disk was last looked at.
-        var original: FileStamp?
         /// What making it again is expected to give, at each quality that has an estimate.
         var claims: [CompressPreset: SizeClaim] = [:]
         /// More estimates are still coming.
@@ -235,7 +233,9 @@ struct QualityChange: Equatable, Sendable {
             let gap = abs(totals.size.bytes - now)
             let isLarger = totals.size.bytes > now
             if totals.size.ceilings > 0 {
-                difference = isLarger ? "may be larger"
+                // With text on top, a total no lower than the size now is no reason to say smaller.
+                let mayBeLarger = isLarger || (totals.size.mayGrow && totals.size.bytes == now)
+                difference = mayBeLarger ? "may be larger"
                     : totals.size.isRough ? "may be smaller" : "no larger than now"
             } else if gap * 100 < now {
                 difference = "about the same size"

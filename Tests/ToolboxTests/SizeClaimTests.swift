@@ -112,6 +112,25 @@ final class SizeClaimOnScreenTests: XCTestCase {
         XCTAssertEqual(popover(model, model.preset), delivered)
     }
 
+    func testAFileAlreadyAboveItsOriginalsSizeIsNeverHeldToLess() async throws {
+        let ocr = StubOCREngine(document: added)
+        ocr.growthBytes = 2_000_000
+        let env = try env(ocr: ocr), model = env.model
+        let original = TestSupport.fileSize(env.input)
+        env.stub.script = { _, _ in .init(outcome: .noGain(bytes: original), shippedBytes: nil, runnerUpBytes: nil) }
+        try await env.addRow()
+        model.compress()
+        try await waitUntil(timeout: 10) { !model.isRunning }
+        model.ocrOn = false
+        try await env.waitForEveryEstimate()
+
+        let delivered = QueueByteFormat.string(original + 2_000_000)
+        let change = change(model)
+        XCTAssertEqual(change.rows[0].newSize, "≤\(delivered)")
+        XCTAssertEqual(change.footer.title, "\(delivered) → up to \(delivered)")
+        XCTAssertEqual(popover(model), "up to \(delivered)")
+    }
+
     func testAnOriginalEditedSinceClaimsNothingUntilItIsEstimatedAfresh() async throws {
         let env = try env(), model = env.model
         try await env.runToDone()
@@ -128,19 +147,47 @@ final class SizeClaimOnScreenTests: XCTestCase {
         XCTAssertEqual(change(model).rows[0].newSize, "≤\(QueueByteFormat.string(TestSupport.fileSize(env.input)))")
     }
 
+    /// Drawing never looks at the disk, which a slow volume would stall.
     func testAWaitingFileEditedSinceIsEstimatedAfreshWhenTheAppComesForward() async throws {
         let env = try env(), model = env.model
         try await env.addRow()
         try await env.waitForEveryEstimate(asking: false)
         try await waitUntil(timeout: 5) { model.analysis(for: model.jobs[0])?.isFinal == true }
 
+        // Added up, not read again: a URL holds on to the size it first gave until the run loop turns.
+        let original = TestSupport.fileSize(env.input)
+        let before = QueueByteFormat.string(original), now = QueueByteFormat.string(original + 3_000_000)
         try grow(env.input)
-        let now = QueueByteFormat.string(TestSupport.fileSize(env.input))
-        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "—"))
+        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "≤\(before)"))
 
         model.lookForReturnedFiles()
+        XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "—"))
         try await waitUntil(timeout: 5) { model.analysis(for: model.jobs[0])?.isFinal == true }
         XCTAssertEqual(try waitingRow(model), .sizeColumn(current: now, target: "≤\(now)"))
+    }
+
+    func testAFinishedFilesEditIsFoundWhenTheAppComesForward() async throws {
+        let env = try env(), model = env.model
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
+
+        try grow(env.input)
+        model.lookForReturnedFiles()
+
+        XCTAssertNil(model.forecast(for: model.jobs[0], at: .maximumQuality))
+    }
+
+    func testAnEditIsFoundWhenARunStarts() async throws {
+        let env = try env(), model = env.model
+        try await env.runToDone()
+        try await env.waitForEveryEstimate()
+        try await env.addRow(try Fixtures.imagePDF())
+
+        try grow(env.input)
+        model.compress()
+
+        XCTAssertNil(model.forecast(for: model.jobs[0], at: .maximumQuality))
+        try await waitUntil(timeout: 10) { !model.isRunning }
     }
 
     func testAFirstRunThatMayGainNothingSaysTheSameInTheRowAndThePopover() async throws {
