@@ -23,15 +23,15 @@ final class PaleMarkTests: XCTestCase {
         }
     }
 
-    /// The check on the finished file samples three pages of forty, and the fifth is none of them.
+    /// The check on the finished file samples three pages, and the third of five is none of them.
     /// Ghostscript's result is a copy of the source here, so a rebuild would be what is delivered.
     func testAStampOnAPageNobodySamplesIsKept() async throws {
-        let input = try scanPDF(pages: 40, stamped: 4)
+        let input = try scanPDF(pages: 5, stamped: 2)
         XCTAssertEqual(try PDFService().classify(input), .scanBilevel, "or the black and white rebuild is not tried")
-        XCTAssertFalse(PDFService.sampleIndices(count: 40, sample: 3).contains(4))
+        XCTAssertFalse(PDFService.sampleIndices(count: 5, sample: 3).contains(2))
         let runner = TestSupport.BytesRunner(bytes: try Data(contentsOf: input))
         if let output = try await compressed(input, .balanced, runner) {
-            try assertStamped(output, page: 4, "page 5 of 40")
+            try assertStamped(output, page: 2, "page 3 of 5")
         }
     }
 
