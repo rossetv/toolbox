@@ -36,7 +36,6 @@ struct CompareView: View {
         var preference: ScanPreference?
     }
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var isTitleFocused: Bool
     @State private var jobID: ToolJob.ID
     @State private var isAsking = false
@@ -70,6 +69,7 @@ struct CompareView: View {
         if isSwitching, !model.isRunning, case .running(let fraction) = job?.state { remaking = fraction }
         return CompareSides(CompareSides.Situation(
             isAsking: isAsking, facts: loaded.facts, originalBytes: loaded.originalBytes,
+            originalBytesNow: loaded.stamps[.originalReference]?.size,
             searchable: loaded.searchable, compareWith: compareWith,
             isFinishedFileThere: loaded.isThere, isRunning: model.isRunning,
             isSwitching: isSwitching || pressed != nil, isUpdating: model.isUpdatingNow,
