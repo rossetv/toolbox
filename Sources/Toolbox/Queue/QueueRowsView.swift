@@ -1088,7 +1088,9 @@ struct QueueRowsView: View {
             return run.before[job.id].map { "Now \(now), was \($0.quality?.title ?? "Original")" }
         case .noSmaller: return "\(run.target.title) couldn't make it any smaller, so it's still \(now)"
         case .notReached: return "Not reached, still \(now)"
-        case .stayed: return "Stayed \(now)"
+        case .stayed:
+            return model.isOriginalMissing(for: job)
+                ? "The original was moved or deleted, so it's still \(now)" : "Stayed \(now)"
         case .waiting: return "Waiting. Still \(now)"
         case .remaking, .failed: return nil
         }
