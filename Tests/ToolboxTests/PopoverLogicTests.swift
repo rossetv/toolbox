@@ -437,6 +437,26 @@ final class PopoverLogicTests: XCTestCase {
         XCTAssertTrue(EmptyStateView.subtitle(for: batch).contains("needs attention"))
     }
 
+    func testNoTotalIsShownUntilSomethingHasBeenSaved() {
+        XCTAssertNil(RecentBatchesSheet.totalSaved(0))
+        XCTAssertNotNil(RecentBatchesSheet.totalSaved(21_200_000))
+    }
+
+    func testAFolderThatIsGoneIsSaidToBeMissing() throws {
+        let folder = try Fixtures.uniqueURL("Contracts")
+        func message() -> String? {
+            EmptyStateView.missingFolderMessage(for: HistoryBatch(
+                folderName: "Contracts", folderURL: folder, fileCount: 1, presetTitle: nil, compressOn: true,
+                ocrOn: false, savedBytes: 0, searchableCount: 0, successCount: 1, failureNote: nil,
+                partial: false, problem: false, cancelled: false))
+        }
+        XCTAssertEqual(message()?.contains("Contracts"), true)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        XCTAssertNil(message())
+    }
+
     /// Screen 01's icon parallax is driven by the pointer's offset from the centre of the whole
     /// content area, normalised to ±1 — the handoff's own normalisation, which is what bounds the
     /// tilt to ±11°/±13° and the drift to ±7pt. A shipped build once fed this the 76pt icon frame

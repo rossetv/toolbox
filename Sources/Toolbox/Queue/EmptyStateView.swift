@@ -23,6 +23,7 @@ struct EmptyStateView: View {
     /// handoff's `[data-parallax-stage]`), `nil` while the pointer is away — written by
     /// `parallaxStage(_:)`, which also owns the Reduce Motion gate.
     @State private var pointer: CGPoint?
+    @State private var missingFolder: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -35,6 +36,7 @@ struct EmptyStateView: View {
             }
         }
         .background(Theme.Colors.surface)
+        .missingFolderAlert($missingFolder)
     }
 
     private var stage: some View {
@@ -57,6 +59,7 @@ struct EmptyStateView: View {
                 Text("Nothing leaves this Mac").themeFont(.micro)
             } icon: {
                 Image(systemName: "lock.fill").font(.system(size: 10))
+                    .accessibilityHidden(true)
             }
             .foregroundStyle(Theme.Colors.textTertiary)
         }
@@ -79,9 +82,11 @@ struct EmptyStateView: View {
                 SectionLabel(recentBatches.contains { Calendar.current.isDateInToday($0.date) }
                              ? "Earlier Today" : "Recent")
                 Spacer(minLength: Theme.Spacing.small)
-                Text("\(QueueByteFormat.string(history.lifetimeSavedBytes)) saved since you installed Toolbox")
-                    .themeFont(.caption)
-                    .foregroundStyle(Theme.Colors.textTertiary)
+                if let total = RecentBatchesSheet.totalSaved(history.lifetimeSavedBytes) {
+                    Text("\(total) saved since you installed Toolbox")
+                        .themeFont(.caption)
+                        .foregroundStyle(Theme.Colors.textTertiary)
+                }
             }
             HStack(spacing: 10) {
                 ForEach(recentBatches) { batch in
@@ -94,6 +99,8 @@ struct EmptyStateView: View {
                     )
                 }
             }
+            // Out by the cards' own padding, so their badges line up with the heading.
+            .padding(.horizontal, -10)
         }
         .padding(.horizontal, Theme.Spacing.large)
         .padding(.vertical, 14)
@@ -126,8 +133,42 @@ struct EmptyStateView: View {
         batch.problem ? .warn : batch.cancelled ? .unchanged : .finished
     }
 
+    /// Nil when the batch's folder is still there to be opened.
+    static func missingFolderMessage(for batch: HistoryBatch) -> String? {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: batch.folderURL.path, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            return nil
+        }
+        return "“\(batch.folderName)” can't be found. It may have been moved or deleted, "
+            + "or its disk is not connected."
+    }
+
     private func openFolder(_ batch: HistoryBatch) {
-        NSWorkspace.shared.activateFileViewerSelecting([batch.folderURL])
+        missingFolder = Self.missingFolderMessage(for: batch)
+        if missingFolder == nil { NSWorkspace.shared.activateFileViewerSelecting([batch.folderURL]) }
+    }
+}
+
+extension View {
+    func missingFolderAlert(_ message: Binding<String?>) -> some View {
+        let isPresented = Binding(get: { message.wrappedValue != nil },
+                                  set: { if !$0 { message.wrappedValue = nil } })
+        return alert("Folder not found", isPresented: isPresented) {
+            Button("OK") {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+        .escapeAnswersAlert(isPresented)
+    }
+
+    /// Escape would otherwise go to whatever is under the alert, and close that instead.
+    func escapeAnswersAlert(_ isPresented: Binding<Bool>) -> some View {
+        background {
+            if isPresented.wrappedValue {
+                Color.clear.escapeToDismiss(depth: .popover) { isPresented.wrappedValue = false }
+            }
+        }
     }
 }
 
