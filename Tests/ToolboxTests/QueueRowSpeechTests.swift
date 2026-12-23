@@ -51,6 +51,11 @@ final class QueueRowSpeechTests: XCTestCase {
         XCTAssertTrue(entered)
     }
 
+    func testARowWaitingForItsPasswordIsNotSaidToNeedAttention() {
+        XCTAssertEqual(speech(.locked(link: action("Skip"))).value, "Waiting for a password")
+        XCTAssertEqual(speech(.locked(link: action("Skip"))).actions.map(\.title), ["Open", "Skip"])
+    }
+
     func testPressingAFinishedRowOpensItsResult() {
         var opened = false
         let done = QueueRowsView.speech(

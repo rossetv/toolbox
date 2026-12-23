@@ -32,21 +32,22 @@ private struct RowPoof: ViewModifier {
 enum QueueByteFormat {
     /// Views ask on every redraw, so each file is read once. The URL is part of the key because
     /// "Locate…" points a row at another file; a failed read is not remembered.
-    @MainActor private static var sizes: [ToolJob.ID: (url: URL, bytes: Int)] = [:]
+    @MainActor private static var stamps: [ToolJob.ID: (url: URL, stamp: FileStamp)] = [:]
 
-    /// For a row pointed at another file that may sit at the same path.
+    /// For a file that changed, or a row pointed at another one that may sit at the same path.
     @MainActor static func forgetSize(of id: ToolJob.ID) {
-        sizes[id] = nil
+        stamps[id] = nil
     }
 
     @MainActor static func size(of job: ToolJob) -> Int? {
-        if let known = sizes[job.id], known.url == job.url { return known.bytes }
-        // A fresh URL value, as `URL` caches resource values of its own, and not a link, which
-        // reports its own size.
-        let url = job.url.canonical
-        guard let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return nil }
-        sizes[job.id] = (job.url, bytes)
-        return bytes
+        stamp(of: job)?.size
+    }
+
+    @MainActor static func stamp(of job: ToolJob) -> FileStamp? {
+        if let known = stamps[job.id], known.url == job.url { return known.stamp }
+        guard let stamp = FileStamp(job.url) else { return nil }
+        stamps[job.id] = (job.url, stamp)
+        return stamp
     }
 
     static func string(_ bytes: Int) -> String {
@@ -536,6 +537,7 @@ struct QueueRowsView: View {
             meta: descriptor.meta,
             metaAccent: descriptor.metaAccent,
             fileURL: job.url,
+            fileStamp: QueueByteFormat.stamp(of: job),
             filePassword: model.password(for: job.id),
             password: descriptor.password.map { asked in
                 RowPassword(id: job.id, isChecking: asked.isChecking, refusal: asked.refusal,
@@ -563,6 +565,7 @@ struct QueueRowsView: View {
             actions: actions(for: descriptor),
             isWide: isWide,
             onRemove: remove,
+            onReveal: reveal,
             versionsCapsuleTitle: descriptor.capsuleTitle,
             onVersionsCapsule: versions,
             versionsOffReason: descriptor.versionsOffReason
@@ -650,6 +653,11 @@ struct QueueRowsView: View {
                     QueueRowSizeColumn(current: current, target: target, sameSize: false)
                     StatusIndicator(kind: .warn)
                 }
+            case .locked:
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.Colors.textTertiary)
+                    .frame(width: 18, height: 18)
             case .skipped:
                 Color.clear.frame(width: 18, height: 18)
             }
@@ -661,7 +669,7 @@ struct QueueRowsView: View {
         let (button, link) = descriptor.actions
         guard button != nil || link != nil else { return nil }
         return AnyView(HStack(spacing: 14) {
-            if let button { SecondaryButton(title: button.title, action: button.action) }
+            if let button { SecondaryButton(title: button.title, action: button.action).help(button.help ?? "") }
             if let link { LinkButton(title: link.title, action: link.action) }
         }
         .id(descriptor.trailing.shape)
@@ -679,6 +687,8 @@ struct QueueRowsView: View {
             case working(Double, secondsLeft: Int?)
             /// `button` puts the problem right; `link` leaves the file out.
             case problem(button: RowAction?, link: RowAction?)
+            /// Waiting for its file's password: nothing has failed yet.
+            case locked(link: RowAction?)
             case question(RowAction, current: String, target: String)
             case skipped(onUndo: RowAction?)
 
@@ -691,6 +701,7 @@ struct QueueRowsView: View {
                 case .problem: return 3
                 case .question: return 4
                 case .skipped: return 5
+                case .locked: return 6
                 }
             }
 
@@ -698,7 +709,7 @@ struct QueueRowsView: View {
                 switch self {
                 case .problem(let button, let link): return (button, link)
                 case .question(let compare, _, _): return (compare, nil)
-                case .skipped(let undo): return (nil, undo)
+                case .skipped(let link), .locked(let link): return (nil, link)
                 case .sizeColumn, .status, .working: return (nil, nil)
                 }
             }
@@ -713,7 +724,7 @@ struct QueueRowsView: View {
                     return a == c && b == d
                 case (.question(let a, let b, let c), .question(let d, let e, let f)):
                     return a.title == d.title && b == e && c == f
-                case (.problem, .problem), (.skipped, .skipped):
+                case (.problem, .problem), (.skipped, .skipped), (.locked, .locked):
                     return lhs.actions.button?.title == rhs.actions.button?.title
                         && lhs.actions.link?.title == rhs.actions.link?.title
                 default:
@@ -726,12 +737,14 @@ struct QueueRowsView: View {
         /// all a descriptor-shape test needs.
         struct RowAction {
             let title: String
+            /// What pressing it does beyond what the title says.
+            var help: String? = nil
             let action: () -> Void
         }
 
         var meta: String
         var metaLineLimit: Int? = 2
-        /// The colour is the register: `.accent` for a remark such as "Its own settings"; any other
+        /// The colour is the register: `.link` for a remark such as "Its own settings"; any other
         /// is a note about what happened (red for a failure), which gets lines of its own and stays
         /// while a version is being chosen. Nil when the row has no such text.
         var metaAccent: (text: String, colour: Color)? = nil
@@ -852,7 +865,7 @@ struct QueueRowsView: View {
         let sections: [[PopUpMenu.Item]] = [
             [savedAs.map { .heading("Saved as \($0)") }].compactMap { $0 },
             [item("Open", open), item("Show in Finder", reveal)].compactMap { $0 },
-            [button, link].compactMap { $0.map { .action(title: $0.title, run: $0.action) } },
+            [button, link].compactMap { $0.map { .action(title: $0.title, detail: $0.help, run: $0.action) } },
             [item("Settings…", settings), item("Versions…", versions)].compactMap { $0 },
             [item("Remove from List", detail: "Files on your Mac stay where they are.", remove)].compactMap { $0 },
         ].filter { !$0.isEmpty }
@@ -877,6 +890,8 @@ struct QueueRowsView: View {
         case .question(_, let current, let target):
             parts += spokenSizes(current: current, target: target, sameSize: false)
             parts.append("Needs a choice")
+        case .locked:
+            parts.append("Waiting for a password")
         case .skipped:
             parts.append("Skipped")
         }
@@ -954,7 +969,7 @@ struct QueueRowsView: View {
         }
         var descriptor = RowDescriptor(
             meta: inspection?.metaLine ?? "Queued",
-            metaAccent: isOverridden ? (text: "Its own settings", colour: Theme.Colors.accent) : nil,
+            metaAccent: isOverridden ? (text: "Its own settings", colour: Theme.Colors.link) : nil,
             trailing: trailing, canOpen: true, canConfigure: true, canRemove: true, isOverridden: isOverridden)
         let isLimitsOnly = inspection?.keepsLimits == true
         if isLimitsOnly || model.password(for: job.id) != nil, let line = inspection?.metaLine, !line.isEmpty {
@@ -1002,6 +1017,10 @@ struct QueueRowsView: View {
                                        trailing: .problem(button: locate, link: skip(job, model: model)),
                                        canRemove: isRemovable(job, model: model), controls: .none)
         guard problem == .locked else { return descriptor }
+        if model.isWaitingForPassword(job) {
+            descriptor.emphasis = .none
+            descriptor.trailing = .locked(link: descriptor.trailing.actions.link)
+        }
         // A password is only taken between runs.
         if model.isRunning {
             descriptor.meta = "Needs a password to open. You can type it when this run finishes."
@@ -1053,6 +1072,21 @@ struct QueueRowsView: View {
     private static func locateViaOpenPanel(_ job: ToolJob, model: QueueViewModel) {
         guard let url = FilePicker.choosePDFs().first else { return }
         model.locate(job.id, at: url)
+    }
+
+    /// "Choose Folder…": a sheet on our own window, unlike `FilePicker`'s free-standing panel.
+    private static func chooseFolderViaSheet(for id: ToolJob.ID, model: QueueViewModel) {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+        let panel = NSOpenPanel()
+        panel.message = "Choose where to save the files in this list."
+        panel.prompt = "Use Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let folder = panel.url else { return }
+            model.tryAgain(id, savingIn: folder)
+        }
     }
 
     // MARK: running
@@ -1224,6 +1258,7 @@ struct QueueRowsView: View {
         guard let shipped = row?.shipped else {
             // Only text was added, so there is no saving to speak of.
             if outcome.compress == nil { return ("Made searchable", false) }
+            if outcome.compress == .skipped(problem: .compressTimedOut) { return (tookTooLongButRead, true) }
             return ("Now searchable, but couldn't be made smaller", true)
         }
         // Text was wanted and the version in use has none.
@@ -1253,9 +1288,21 @@ struct QueueRowsView: View {
         return percent < 1 ? nil : "\(min(percent, 99))% smaller"
     }
 
+    private static let tookTooLongButRead = "Compressing took too long, but the text was added"
+
     /// Finished rows where one of the two legs did not do its part (spec §6.5/§7).
     private static func degradedWords(_ outcome: RowOutcome, hasNewFile: Bool, canStillBeRead: Bool,
                                       readQueued: Bool, start: String?) -> String {
+        if outcome.compress == .skipped(problem: .compressTimedOut) {
+            switch outcome.ocr {
+            case .added: return tookTooLongButRead
+            case .alreadySearchable: return "Compressing took too long. It was already searchable"
+            case .tooFaint: return "Compressing took too long, and too faint to read"
+            case .failed(QueueViewModel.somePagesUnwritable):
+                return "Compressing took too long. \(QueueViewModel.somePagesUnwritable)"
+            default: return "Compressing took too long"
+            }
+        }
         if case .skipped = outcome.compress {
             switch outcome.ocr {
             case .added: return "Now searchable, but couldn't be made smaller"
@@ -1314,7 +1361,16 @@ struct QueueRowsView: View {
         let isLost = model.switchFailures[job.id] != nil
         // With text alone asked for, another try could only be refused again.
         let isFutile = TextOnLockedFileError.isMessage(message) && !model.effectiveVerbs(for: job.id).compress
-        let retry = isLost || isFutile ? nil : idleAction("Try Again", model: model) { model.tryAgain(job.id) }
+        var retry: RowDescriptor.RowAction?
+        if isLost || isFutile {
+            retry = nil
+        } else if model.offersAnotherFolder(for: job) {
+            // Choosing the same folder again tries it again, once it has been put right.
+            retry = idleAction("Choose Folder…", model: model) { chooseFolderViaSheet(for: job.id, model: model) }
+            retry?.help = "Saves the whole list there, and tries this file again."
+        } else {
+            retry = idleAction("Try Again", model: model) { model.tryAgain(job.id) }
+        }
         return RowDescriptor(meta: message, metaLineLimit: isLost ? nil : 3, emphasis: .problemDanger,
                              trailing: .problem(button: retry, link: skip(job, model: model)),
                              canRemove: isRemovable(job, model: model), controls: .none)

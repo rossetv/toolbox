@@ -771,6 +771,60 @@ final class QueueViewStateTests: XCTestCase {
         }
     }
 
+    func testARescuedRowSaysCompressingTookTooLongAndItsTextWasAdded() async throws {
+        let text = PositionedText(text: "HELLO", boundingBox: CGRect(x: 0.1, y: 0.8, width: 0.5, height: 0.04))
+        let recognised = RecognisedDocument(pageText: [0: [text]],
+                                            geometry: [0: PageGeometry(mediaBox: Fixtures.letter, rotation: 0)],
+                                            pagesRecognised: 1, pagesSkipped: 0, pageCount: 1)
+        let env = try HeavyEnv(ocrEngine: StubOCREngine(document: recognised))
+        env.model.ocrOn = true
+        env.stub.throwOnCall = 1
+        env.stub.errorToThrow = CompressError.ghostscriptFailed("timed out after 300 seconds")
+        try await env.addRow()
+
+        env.model.compress()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+        let job = try XCTUnwrap(env.model.jobs.first)
+        let row = QueueRowsView.describe(job: job, model: env.model, state: .finished)
+
+        XCTAssertTrue(row.meta.contains("took too long"), row.meta)
+        XCTAssertTrue(row.meta.contains("text was added"), row.meta)
+    }
+
+    func testARowItsFolderRefusedOffersAnotherFolderForTheWholeList() async throws {
+        let env = try HeavyEnv()
+        let gate = Gate()
+        env.stub.gate = gate
+        try await env.addRow()
+        let folder = try XCTUnwrap(env.model.outputFolder)
+        env.model.compress()
+        try await waitUntil(timeout: 10) { env.stub.callCount == 1 }
+        try Fixtures.denyingNewEntries(true, at: folder)
+        defer { try? Fixtures.denyingNewEntries(false, at: folder) }
+        await gate.open()
+        try await waitUntil(timeout: 15) { !env.model.isRunning }
+
+        let job = try XCTUnwrap(env.model.jobs.first)
+        let row = QueueRowsView.describe(job: job, model: env.model, state: .problems)
+
+        XCTAssertEqual(titles(row), ["Choose Folder…", "Skip"])
+        let help = try XCTUnwrap(row.actions.button?.help)
+        XCTAssertTrue(help.contains("whole list"), help)
+    }
+
+    func testARowSeenToHaveBeenSavedOverGetsANewStampAndOnlyThen() throws {
+        let model = QueueViewModel(engine: nil, history: makeHermeticHistory())
+        let job = ToolJob(url: try Fixtures.bornDigitalPDF())
+        model.lookAtOriginal(of: job)
+        let first = try XCTUnwrap(QueueByteFormat.stamp(of: job))
+
+        try Data(count: first.size + 1).write(to: job.url)
+        XCTAssertEqual(QueueByteFormat.stamp(of: job), first, "drawing does not read the disk again")
+        model.lookAtOriginal(of: job)
+
+        XCTAssertNotEqual(QueueByteFormat.stamp(of: job), first, "the preview would stay the old page")
+    }
+
     // MARK: per-file override surfacing (spec §7, DESIGN.md §9 04c)
 
     /// An overridden queued row's meta gets the accent "Its own settings" — the popover's own
@@ -784,6 +838,8 @@ final class QueueViewStateTests: XCTestCase {
         model.setOverride(RowOverride(rebuildScan: false), for: job.id)
         let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
         XCTAssertEqual(descriptor.metaAccent?.text, "Its own settings")
+        // The accent itself is too faint for words on a tinted row, and any other colour is a note.
+        XCTAssertEqual(descriptor.metaAccent?.colour, Theme.Colors.link)
     }
 
     /// A row matching the batch (no override) never gets the accent.
@@ -1317,6 +1373,19 @@ final class QueueViewStateTests: XCTestCase {
         XCTAssertEqual(descriptor.meta, "Needs a password to open")
         XCTAssertEqual(descriptor.password, QueueRowsView.RowDescriptor.PasswordPrompt())
         XCTAssertNotNil(descriptor.actions.link, "Skip stays")
+    }
+
+    func testARowWaitingForItsPasswordDoesNotLookLikeAFailure() async throws {
+        let model = try lockedModel()
+        let job = try await add(LockedFixtures.pdf(), to: model)
+
+        let descriptor = QueueRowsView.describe(job: job, model: model, state: .ready)
+
+        XCTAssertEqual(descriptor.emphasis, .none)
+        guard case .locked(let link) = descriptor.trailing else {
+            return XCTFail("expected no warning mark, got \(descriptor.trailing)")
+        }
+        XCTAssertEqual(link?.title, "Skip")
     }
 
     func testALockedRowSaysItIsOpeningWhileThePasswordIsTried() async throws {

@@ -49,7 +49,7 @@ struct VerbChip: View {
                 Button(action: openOptions) {
                     HStack(spacing: 0) {
                         if let suffix {
-                            Text(" · \(suffix)").themeFont(.body13).opacity(0.75)
+                            Text(" · \(suffix)").themeFont(.body13)
                                 .lineLimit(1).fixedSize()
                                 .foregroundStyle(.white)
                         }
@@ -66,13 +66,14 @@ struct VerbChip: View {
                 .continuousHover($isHoveringOptions)
                 .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHoveringOptions)
                 .accessibilityLabel("\(title) options")
+                .accessibilityValue(suffix ?? "")
                 .accessibilityHint("Opens \(title.lowercased()) settings")
             }
         }
         .padding(.vertical, 7)
         .padding(.horizontal, 12)
         .background(
-            isOn ? Theme.Colors.accent : Color.clear,
+            isOn ? Theme.Colors.accentFill : Color.clear,
             in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         )
         .overlay(
@@ -279,9 +280,10 @@ struct CapsuleProgressBar: View {
         }
         .frame(height: 6)
         .animation(.linear(duration: 0.2), value: fraction)
-        .accessibilityElement()
-        .accessibilityLabel("Progress")
-        .accessibilityValue("\(Int((fraction * 100).rounded())) percent")
+        // Gives VoiceOver the progress role, which drawn shapes have none of.
+        .accessibilityRepresentation {
+            ProgressView(value: max(0, min(1, fraction))) { Text("Progress") }
+        }
     }
 }
 
@@ -568,10 +570,12 @@ struct QueueRow<Trailing: View>: View {
 
     let name: String
     let meta: String
-    /// `.accent` by default (the "Its own settings" register); a caller reporting a failed
-    /// action (R12) passes `.danger` instead. Nil when the row has no accent text at all.
+    /// `.link` for a remark such as "Its own settings"; a caller reporting a failed
+    /// action passes `.danger` instead. Nil when the row has no accent text at all.
     var metaAccent: (text: String, colour: Color)? = nil
     var fileURL: URL? = nil
+    /// What the file is like now, so that its preview is drawn again after it was saved over.
+    var fileStamp: FileStamp? = nil
     /// Opens `fileURL` for its preview when it is locked.
     var filePassword: FilePassword? = nil
     /// Set on a row whose file needs a password: the row then asks for it.
@@ -601,6 +605,8 @@ struct QueueRow<Trailing: View>: View {
     /// In a very wide window the buttons stay beside the words instead of a screen away.
     var isWide = false
     var onRemove: (() -> Void)? = nil
+    /// Shift-Command-R on the focused row.
+    var onReveal: (() -> Void)? = nil
     var versionsCapsuleTitle: String? = nil
     var onVersionsCapsule: (() -> Void)? = nil
     /// Why the versions button is off just now; nil when it works.
@@ -692,14 +698,23 @@ struct QueueRow<Trailing: View>: View {
             }
         }
         .background(backgroundColor, in: RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous)
-                .strokeBorder(Theme.Colors.accent, lineWidth: isFocused ? 2 : 0)
-        )
         .background(alignment: .trailing) {
             if controls != .settled { menuAnchor.marker.frame(width: 26, height: 26) }
         }
+        // A shortcut, not a key press: a Command key is offered to shortcuts first.
+        .background {
+            if isFocused, let onReveal {
+                Button("Show in Finder", action: onReveal)
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .focusable(false)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            }
+        }
         .contentShape(Rectangle())
+        // The system's ring is the only one, shaped to the row. Turning it off to draw another
+        // would take the rings of the row's buttons with it.
+        .contentShape(.focusEffect, RoundedRectangle(cornerRadius: Theme.Radius.row, style: .continuous))
         .focusable(onOpen != nil || !menu.isEmpty)
         .focused($isFocused)
         .continuousHover($isHovering)
@@ -770,7 +785,7 @@ struct QueueRow<Trailing: View>: View {
     /// name and its icon, and the hand cursor sits on that same region rather than the full width.
     private var leading: some View {
         HStack(spacing: 13) {
-            PDFThumbnail(url: fileURL, password: filePassword).accessibilityHidden(true)
+            PDFThumbnail(url: fileURL, password: filePassword, stamp: fileStamp)
                 .modifier(RowOpenModifier(onOpen: onOpen, help: "Open this PDF"))
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).themeFont(.rowName).foregroundStyle(Theme.Colors.text)
@@ -799,7 +814,7 @@ struct QueueRow<Trailing: View>: View {
     }
 
     private var accentIsNote: Bool {
-        metaAccent.map { $0.colour != Theme.Colors.accent } ?? false
+        metaAccent.map { $0.colour != Theme.Colors.link } ?? false
     }
 
     /// A running row keeps the usual layout: it has no buttons to bring closer.
@@ -911,7 +926,7 @@ struct QueueRow<Trailing: View>: View {
     private var metaTextColor: Color {
         switch emphasis {
         case .none: return Theme.Colors.textTertiary
-        case .active: return Theme.Colors.accent
+        case .active: return Theme.Colors.link
         case .degraded, .problemDanger, .question: return Theme.Colors.textSecondary
         }
     }
@@ -1165,16 +1180,18 @@ struct BatchCard: View {
         .pointingHandCursor()
         .animation(Theme.Motion.hoverCurve(reduceMotion: reduceMotion), value: isHovering)
         .accessibilityLabel("\(title), \(subtitle)")
+        .accessibilityValue(trailingValue.map { QueueRowsView.spokenSize($0.text) } ?? "")
     }
 
     /// The 26px tinted rounded-square badge — a filled disc + glyph, distinct from
     /// `StatusIndicator`'s row-level outline glyphs (see `StatusIndicator.warn`'s doc comment).
     private var badge: some View {
-        let (tint, symbol): (Color, String) = {
+        let (tint, symbol, ink): (Color, String, Color) = {
             switch icon {
-            case .finished: return (Theme.Colors.success, "checkmark")
-            case .warn: return (Theme.Colors.warn, "exclamationmark")
-            default: return (Theme.Colors.textTertiary, "checkmark")
+            case .finished: return (Theme.Colors.success, "checkmark", .white)
+            // Dark on orange, as on `StatusIndicator`.
+            case .warn: return (Theme.Colors.warn, "exclamationmark", .black.opacity(0.85))
+            default: return (Theme.Colors.textTertiary, "checkmark", .white)
             }
         }()
         return RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -1183,10 +1200,11 @@ struct BatchCard: View {
             .overlay(
                 ZStack {
                     Circle().fill(tint)
-                    Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                    Image(systemName: symbol).font(.system(size: 9, weight: .bold)).foregroundStyle(ink)
                 }
                 .frame(width: 16, height: 16)
             )
+            .accessibilityHidden(true)
     }
 }
 
@@ -1216,7 +1234,11 @@ struct SegmentedRow: View {
     let options: [String]
     @Binding var selection: Int
 
+    /// Lighter than the track in both appearances, so the chosen segment reads as raised.
+    private static let chosen = Color(light: NSColor(hex: 0xFFFFFF), dark: NSColor(hex: 0x636366))
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
     /// Backs the selection pill's slide: one pill drawn in whichever segment is selected, moved
     /// between them by `matchedGeometryEffect` rather than cross-fading two rectangles. This is
     /// the shape the effect exists for — a single element genuinely travelling between slots.
@@ -1237,7 +1259,7 @@ struct SegmentedRow: View {
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: Theme.Radius.control - 2, style: .continuous)
-                                    .fill(Theme.Colors.surface)
+                                    .fill(Self.chosen)
                                     .shadow(color: .black.opacity(0.12), radius: 1, x: 0, y: 0.5)
                                     .matchedGeometryEffect(id: "selection", in: pill)
                             }
@@ -1255,6 +1277,7 @@ struct SegmentedRow: View {
         }
         .padding(2)
         .background(Theme.Colors.fill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .opacity(isEnabled ? 1 : 0.4)
         .pointingHandCursor()
         // Scoped here, not `withAnimation` on the write: figures elsewhere that follow the choice
         // must change at once, not cross-fade into each other.
@@ -1288,7 +1311,7 @@ struct DropdownRow: View {
                 ForEach(options, id: \.self) { option in
                     Text(option).tag(option)
                 }
-            } label: { EmptyView() }
+            } label: { Text(label) }
             .pickerStyle(.menu)
             .labelsHidden()
             .font(Theme.Typography.body13.font)
@@ -1343,8 +1366,8 @@ struct ToggleRow: View {
 
 // MARK: - RadioRow
 
-/// A single-select row of the quality popover (screen 04). Only the selected row has a glyph, and
-/// an unselected one reserves no space for it: its title sits flush with the row's padding.
+/// A single-select row of the quality popover (screen 04). Only the selected row shows a glyph,
+/// but every row keeps its place, so the titles line up.
 struct RadioRow: View {
     let title: String
     let subtitle: String
@@ -1359,18 +1382,18 @@ struct RadioRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: isSelected ? 10 : 0) {
-                if isSelected { indicator }
+            HStack(spacing: 10) {
+                indicator.opacity(isSelected ? 1 : 0)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 7) {
                         Text(title).font(.system(size: 13, weight: isSelected ? .semibold : .regular)).foregroundStyle(Theme.Colors.text)
                         if let badge {
                             Text(badge)
                                 .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(Theme.Colors.accent)
+                                .foregroundStyle(.white)
                                 .padding(.vertical, 1.5)
                                 .padding(.horizontal, 6)
-                                .background(Theme.Colors.accent.opacity(0.14), in: Capsule())
+                                .background(Theme.Colors.accentFill, in: Capsule())
                         }
                     }
                     Text(subtitle)
@@ -1392,9 +1415,6 @@ struct RadioRow: View {
                     }
                 }
             }
-            // The slot comes and goes, and the labels must jump with it: sliding, the tick crosses
-            // their first letters.
-            .transaction { $0.animation = nil }
             .padding(.vertical, 9)
             .padding(.horizontal, 10)
             // Inside the label so the press scale carries the row (see `MotionButtonStyle`);
@@ -1413,7 +1433,8 @@ struct RadioRow: View {
         // Selection moves the accent tint and the title's weight from one row to the next — one
         // spring so the whole list settles together.
         .animation(Theme.Motion.standardCurve(reduceMotion: reduceMotion), value: isSelected)
-        .accessibilityLabel("\(title), \(subtitle)")
+        // Capitalised, or VoiceOver may spell out the badge's capitals.
+        .accessibilityLabel([title, badge?.capitalized, subtitle].compactMap { $0 }.joined(separator: ", "))
         .accessibilityValue([trailingValue.map(QueueRowsView.spokenSize), trailingDetail]
             .compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -1421,7 +1442,7 @@ struct RadioRow: View {
 
     private var indicator: some View {
         ZStack {
-            Circle().fill(Theme.Colors.accent)
+            Circle().fill(Theme.Colors.accentFill)
             Image(systemName: "checkmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.white)
         }
         .frame(width: 14, height: 14)
@@ -1442,7 +1463,7 @@ struct RadioRow: View {
     .background(Theme.Colors.surface)
 }
 
-// MARK: - Chrome: PopoverChrome / SheetChrome / UpdateBannerChrome
+// MARK: - Chrome: PopoverChrome / SheetChrome
 
 /// Shared popover container — background, corner radius, shadow, and the fade + scale + rise
 /// entrance (Reduce Motion: appears instantly, no transform).
@@ -1589,50 +1610,11 @@ struct SheetTitleRow: View {
     .background(Theme.Colors.background)
 }
 
-/// Shared update-banner container — full-width strip under the titlebar, bottom hairline, and
-/// the slide-down entrance (Reduce Motion: appears instantly, no slide).
-struct UpdateBannerChrome<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hasAppeared = false
-
-    var body: some View {
-        content()
-            .padding(.vertical, 9)
-            .padding(.horizontal, 20)
-            .frame(maxWidth: .infinity)
-            .background(Theme.Colors.accent.opacity(0.09))
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Theme.Colors.hairline).frame(height: 0.5)
-            }
-            .offset(y: hasAppeared || reduceMotion ? 0 : -40)
-            .onAppear {
-                guard !reduceMotion else { hasAppeared = true; return }
-                withAnimation(.easeOut(duration: Theme.Motion.banner).delay(0.15)) { hasAppeared = true }
-            }
-    }
-}
-
-#Preview("UpdateBannerChrome") {
-    UpdateBannerChrome {
-        HStack {
-            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.Colors.accent)
-            Text("A newer version v1.4 is available").themeFont(.body13)
-            Spacer()
-            LinkButton(title: "See what changed", action: {})
-            PrimaryButton(title: "Update", action: {})
-        }
-    }
-    .frame(width: 700)
-    .background(Theme.Colors.surface)
-}
-
 // MARK: - Dark-mode previews
 //
 // Chrome (bg/surface/stroke/shadow) and the `#3a3a3c` SecondaryButton pair are exercised here
-// rather than as individual per-component twins, since three of these are full-bleed dim/overlay
-// containers that don't compose into one small gallery.
+// rather than as individual per-component twins, since the chrome is made of full-bleed containers
+// that don't compose into one small gallery.
 
 #Preview("PopoverChrome – Dark") {
     PopoverChrome(width: 260) {
@@ -1657,21 +1639,6 @@ struct UpdateBannerChrome<Content: View>: View {
     }
     .frame(width: 700, height: 500)
     .background(Theme.Colors.background)
-    .preferredColorScheme(.dark)
-}
-
-#Preview("UpdateBannerChrome – Dark") {
-    UpdateBannerChrome {
-        HStack {
-            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.Colors.accent)
-            Text("A newer version v1.4 is available").themeFont(.body13).foregroundStyle(Theme.Colors.text)
-            Spacer()
-            LinkButton(title: "See what changed", action: {})
-            PrimaryButton(title: "Update", action: {})
-        }
-    }
-    .frame(width: 700)
-    .background(Theme.Colors.surface)
     .preferredColorScheme(.dark)
 }
 
