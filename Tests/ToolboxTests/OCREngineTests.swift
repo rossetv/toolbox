@@ -276,7 +276,7 @@ extension OCREngineTests {
                        "precondition: a re-serialised copy is not a verbatim append")
 
         do {
-            try engine.validateOCROutput(XCTUnwrap(PDFDocument(url: output)), input: input,
+            try engine.validateOCROutput(XCTUnwrap(PDFDocument(url: output)), addedTo: doc, input: input,
                                          output: output, textPages: [])
             XCTFail("an output that is not the input's verbatim prefix must be rejected")
         } catch OCRError.validationFailed {
@@ -616,31 +616,62 @@ extension OCREngineTests {
         XCTAssertEqual(again.outcome, .alreadySearchable)
     }
 
-    func testTextThatWasAlreadyOutsideTheCropDoesNotProveTheLayerLanded() throws {
-        let input = try addText(to: Self.blankPage(crop: "[0 0 300 100]"))
-        let output = input.deletingLastPathComponent().appendingPathComponent("unchanged.pdf")
-        try FileManager.default.copyItem(at: input, to: output)
+    func testTextThatWasAlreadyThereDoesNotProveTheLayerLanded() throws {
+        let outsideTheCrop = try addText(to: Self.blankPage(crop: "[0 0 300 100]"))
+        let visible = outsideTheCrop.deletingLastPathComponent().appendingPathComponent("field.pdf")
+        try Self.blankPage(crop: "[0 0 300 300]", showing: "Field").write(to: visible)
 
-        XCTAssertThrowsError(try OCREngine().validateOCROutput(XCTUnwrap(PDFDocument(url: output)),
-                                                               input: input, output: output, textPages: [0]))
+        for input in [outsideTheCrop, visible] {
+            let output = input.deletingPathExtension().appendingPathExtension("unchanged.pdf")
+            try FileManager.default.copyItem(at: input, to: output)
+
+            XCTAssertThrowsError(try OCREngine().validateOCROutput(
+                XCTUnwrap(PDFDocument(url: output)), addedTo: XCTUnwrap(PDFDocument(url: input)),
+                input: input, output: output, textPages: [0]), input.lastPathComponent)
+        }
+    }
+
+    /// Compressing draws the value of a form field into the page, where it reads as text.
+    func testAPageThatShowsOtherTextGetsItsWordsOnce() throws {
+        for crop in ["[0 0 300 300]", "[0 0 300 100]"] {
+            let once = try addText(to: Self.blankPage(crop: crop, showing: "Field"))
+            let twice = once.deletingLastPathComponent().appendingPathComponent("twice.pdf")
+
+            try OCREngine().append(Self.recognised(["Invoice"], box: Self.upperHalf), to: once, output: twice)
+
+            for file in [once, twice] {
+                let text = try Self.wholeText(of: file)
+                XCTAssertEqual(text.components(separatedBy: "Invoice").count, 2, "\(crop): \(text)")
+                XCTAssertTrue(text.contains("Field"), "\(crop): \(text)")
+            }
+        }
+    }
+
+    func testAWordThatThePageAlreadyShowsInThatPlaceDoesNotFailTheFile() throws {
+        XCTAssertNoThrow(try addText(to: Self.blankPage(crop: "[0 0 300 300]", showing: "Invoice", at: "30 150")))
     }
 
     /// Above the 100-point crop the tests put on a 300-point page.
     private static let upperHalf = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.1)
 
-    private static func blankPage(crop: String) throws -> Data {
+    private static func blankPage(crop: String, showing text: String = "", at place: String = "30 40") throws -> Data {
+        let content = text.isEmpty ? "q Q" : "BT /F1 30 Tf \(place) Td (\(text)) Tj ET"
         var pdf = RevisedPDF()
         try pdf.add([(1, "<< /Type /Catalog /Pages 2 0 R >>"),
                      (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-                     (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox \(crop) >>")],
+                     (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /CropBox \(crop) "
+                         + "/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+                     (4, "<< /Length \(content.utf8.count) >>\nstream\n\(content)\nendstream"),
+                     (5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")],
                     root: 1)
         return pdf.data
     }
 
     private static func wholeText(of url: URL) throws -> String {
-        let page = try XCTUnwrap(PDFDocument(url: url)?.page(at: 0))
-        page.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
-        return (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let document = try XCTUnwrap(PDFDocument(url: url))
+        let page = try XCTUnwrap(document.page(at: 0))
+        let text = withExtendedLifetime(document) { ScanTextLayer.uncropped(page) { $0.string } }
+        return (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func recognised(_ runs: [String], box: CGRect = .zero) -> RecognisedDocument {

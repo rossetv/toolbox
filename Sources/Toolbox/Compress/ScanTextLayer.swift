@@ -36,19 +36,25 @@ enum ScanTextLayer {
         let mediaBox = page.bounds(for: .mediaBox)
         guard page.pageRef?.getBoxRect(.cropBox) != mediaBox else { return visible }
         // PDFKit leaves out what the crop box hides. Those pixels are kept, and so are their words.
-        // Before macOS 27 a wider box only counts once the page has been written and read again.
-        let whole: [TurnedText]? = autoreleasepool {
+        // Writing the page again can cost a font its letters.
+        guard let whole = uncropped(page, read), holds(whole, wordsOf: visible) else { return visible }
+        return whole
+    }
+
+    /// What `read` finds on the page when nothing is cropped away.
+    ///
+    /// Leaves `page` with a crop box as large as its media box: PDFKit's copy of a page shares it.
+    static func uncropped<Value>(_ page: PDFPage, _ read: (PDFPage) -> Value?) -> Value? {
+        autoreleasepool {
             guard let copy = page.copy() as? PDFPage else { return nil }
-            copy.setBounds(mediaBox, for: .cropBox)
+            copy.setBounds(page.bounds(for: .mediaBox), for: .cropBox)
+            // Before macOS 27 a wider box only counts once the page has been written and read again.
             let single = PDFDocument()
             single.insert(copy, at: 0)
             guard let written = single.dataRepresentation().flatMap(PDFDocument.init(data:)) else { return nil }
             // On macOS 15 a page whose document is gone counts its characters one off.
             return withExtendedLifetime(written) { written.page(at: 0).flatMap(read) }
         }
-        // Writing the page again can cost a font its letters.
-        guard let whole, holds(whole, wordsOf: visible) else { return visible }
-        return whole
     }
 
     private static func holds(_ whole: [TurnedText], wordsOf visible: [TurnedText]) -> Bool {
