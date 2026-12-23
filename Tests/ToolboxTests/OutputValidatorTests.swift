@@ -294,8 +294,10 @@ final class OutputValidatorTests: XCTestCase {
 
     func testGrainAndDustThatAreGoneAreNoLoss() throws {
         let smooth = try Self.scanPDF(paper: 225, marks: Self.lines)
-        let grainy = try Self.scanPDF(paper: 225, grain: 14, grainSize: 12, marks: Self.lines)
-        XCTAssertTrue(try validator.validate(input: grainy, output: smooth))
+        for seed: UInt64 in 1...3 {
+            let grainy = try Self.scanPDF(paper: 225, grain: 14, grainSize: 12, seed: seed, marks: Self.lines)
+            XCTAssertTrue(try validator.validate(input: grainy, output: smooth), "seed \(seed)")
+        }
 
         let dust = (0..<12).map { Mark(CGRect(x: 40 + $0 * 44, y: 200, width: 8, height: 8), 60) }
         let dusty = try Self.scanPDF(paper: 225, marks: Self.lines + dust)
@@ -324,13 +326,8 @@ final class OutputValidatorTests: XCTestCase {
     func testOnlyWhatThePageShowsCanBeLost() throws {
         for rotation in [0, 90] {
             func scan(_ marks: [Mark]) throws -> URL {
-                let url = try Self.scanPDF(paper: 255, marks: Self.lines + marks)
-                let document = try XCTUnwrap(PDFDocument(url: url)), page = try XCTUnwrap(document.page(at: 0))
-                page.setBounds(CGRect(x: 0, y: 160, width: 616, height: 640), for: .cropBox)
-                page.rotation = rotation
-                let cropped = try Fixtures.uniqueURL("cropped.pdf")
-                XCTAssertTrue(document.write(to: cropped))
-                return cropped
+                try Self.cropped(to: CGRect(x: 0, y: 160, width: 616, height: 640), rotation: rotation,
+                                 marks: Self.lines + marks)
             }
             let output = try scan([])
             let outside = Mark(CGRect(x: 100, y: 40, width: 200, height: 60), 200)
@@ -338,6 +335,65 @@ final class OutputValidatorTests: XCTestCase {
             XCTAssertFalse(try validator.validate(input: scan([Mark(Self.stamp, 200)]), output: output),
                            "turned by \(rotation)")
         }
+    }
+
+    /// Most of the page's ink lies outside this crop, so it is all gone from a sound result.
+    func testAPageCroppedToASmallPartIsNoLoss() throws {
+        for rotation in [0, 90] {
+            let area = CGRect(x: 60, y: 410, width: 480, height: 56)
+            let input = try Self.cropped(to: area, rotation: rotation, marks: Self.lines)
+            let output = try Self.cropped(to: area, rotation: rotation, marks: Self.lines.filter { area.contains($0.rect) })
+            let blank = try Self.cropped(to: area, rotation: rotation, marks: [])
+            XCTAssertTrue(try validator.validate(input: input, output: output), "turned by \(rotation)")
+            XCTAssertFalse(try validator.validate(input: input, output: blank), "turned by \(rotation)")
+        }
+    }
+
+    /// Dots, like fine print, are so small a part of the paper that they only make it look less white.
+    func testAPageOfFineDotsThatComesBackBlankIsCaught() throws {
+        let dots = stride(from: 40, to: 760, by: 4).flatMap { y in
+            stride(from: 0, to: 616, by: 4).map { Mark(CGRect(x: $0, y: y, width: 1, height: 1), 120) }
+        }
+        let input = try Self.scanPDF(paper: 255, marks: dots)
+        XCTAssertTrue(try validator.validate(input: input, output: input))
+        XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(paper: 255)))
+    }
+
+    func testALargeBlockIsAMarkAndUnevenLightIsNot() throws {
+        let block = Mark(CGRect(x: 60, y: 60, width: 300, height: 300), 60)
+        XCTAssertFalse(try validator.validate(input: Self.scanPDF(paper: 255, marks: Self.lines + [block]),
+                                              output: Self.scanPDF(paper: 255, marks: Self.lines)))
+
+        // A soft shadow across the middle, 13 levels at its deepest and 4.6 inches wide on A4.
+        let light = stride(from: 120, to: 680, by: 8).map { y -> Mark in
+            let depth = 13 * (1 - Double(abs(y + 4 - 400)) / 280)
+            return Mark(CGRect(x: 0, y: y, width: 616, height: 8), 225 - Int(depth.rounded()))
+        }
+        XCTAssertTrue(try validator.validate(input: Self.scanPDF(paper: 225, marks: light + Self.lines),
+                                             output: Self.scanPDF(paper: 225, marks: Self.lines)))
+    }
+
+    func testAMarkThatTouchesInkWhichStaysIsCaughtWhenLost() throws {
+        let line = Mark(CGRect(x: 100, y: 300, width: 400, height: 4), 40)
+        let strokes = (0..<5).map { Mark(CGRect(x: 200 + $0 * 12, y: 280, width: 4, height: 52), 40) }
+        let words = (0..<8).map { Mark(CGRect(x: 100 + $0 * 40, y: 212, width: 28, height: 8), 40) }
+        let box = Mark(CGRect(x: 88, y: 200, width: 328, height: 32), 225)
+        for (what, marks, left) in [("signature", [line] + strokes, [line]), ("box", [box] + words, words)] {
+            let input = try Self.scanPDF(paper: 255, marks: Self.lines + marks)
+            XCTAssertTrue(try validator.validate(input: input, output: input), what)
+            XCTAssertFalse(try validator.validate(input: input, output: Self.scanPDF(paper: 255, marks: Self.lines + left)),
+                           what)
+        }
+    }
+
+    private static func cropped(to area: CGRect, rotation: Int, marks: [Mark]) throws -> URL {
+        let document = try XCTUnwrap(PDFDocument(url: scanPDF(paper: 255, marks: marks)))
+        let page = try XCTUnwrap(document.page(at: 0))
+        page.setBounds(area, for: .cropBox)
+        page.rotation = rotation
+        let url = try Fixtures.uniqueURL("cropped.pdf")
+        XCTAssertTrue(document.write(to: url))
+        return url
     }
 
     private struct Mark {
@@ -349,7 +405,8 @@ final class OutputValidatorTests: XCTestCase {
 
     /// One scanned sheet: grey paper whose brightness varies by up to `grain` either way, with flat
     /// marks on it. Its pixels are the ones the validator renders.
-    private static func scanPDF(paper: Int, grain: Int = 0, grainSize: Int = 1, marks: [Mark] = []) throws -> URL {
+    private static func scanPDF(paper: Int, grain: Int = 0, grainSize: Int = 1, seed: UInt64 = 1,
+                                marks: [Mark] = []) throws -> URL {
         let width = 616, height = 800
         var sheet = CGRect(x: 0, y: 0, width: width, height: height)
         let url = try Fixtures.uniqueURL("scan.pdf")
@@ -365,7 +422,7 @@ final class OutputValidatorTests: XCTestCase {
         }
         fill(sheet, paper)
         if grain > 0 {
-            var rng = Fixtures.RNG()
+            var rng = Fixtures.RNG(seed: seed &* 0x9E3779B97F4A7C15)
             for y in stride(from: 0, to: height, by: grainSize) {
                 for x in stride(from: 0, to: width, by: grainSize) {
                     let level = paper + Int(rng.next() * Double(2 * grain + 1)) - grain

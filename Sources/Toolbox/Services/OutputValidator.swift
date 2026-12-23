@@ -75,10 +75,11 @@ struct OutputValidator {
                 // yet is valid, so a fixed floor falsely rejects it. Instead: if the input page
                 // carried real content and the output kept less than `minRetainedInk` of it, the
                 // output lost its content → corrupt.
-                let inImage = try service.render(inPage, maxDimension: 800)
-                let outImage = try service.render(outPage, maxDimension: 800)
+                let shown = Self.visible(inPage, at: 800)
+                let inImage = try Self.crop(service.render(inPage, maxDimension: 800), to: shown)
+                let outImage = try Self.crop(service.render(outPage, maxDimension: 800), to: shown)
                 let inSquares = Squares(inImage), outSquares = Squares(outImage)
-                if inSquares.haveLostAMark(in: outSquares, within: Self.visible(inPage, in: inImage)) {
+                if inSquares.haveLostAMark(in: outSquares) {
                     return (compared, false)
                 }
                 let inInk = Self.inkRatio(inImage), outInk = Self.inkRatio(outImage)
@@ -105,7 +106,15 @@ struct OutputValidator {
                 // closes.
                 let kept = outInk >= inInk * Self.minRetainedInk
                     && outInk <= min(inInk * Self.maxRetainedInk, inInk + Self.maxInkGain)
-                if !kept, !Self.keepsInkOnItsPaper(inSquares, outSquares) { return (compared, false) }
+                if kept { continue }
+                // Fine print and thin rules are too small a part of a square to show in the second
+                // look, so ink that is dark on any light paper must have been kept.
+                let darkInk = Self.inkRatio(inImage, below: Self.darkInkLimit)
+                if darkInk >= Self.contentFloor,
+                   Self.inkRatio(outImage, below: Self.darkInkLimit) < darkInk * Self.minRetainedInk {
+                    return (compared, false)
+                }
+                if !Self.keepsInkOnItsPaper(inSquares, outSquares) { return (compared, false) }
             }
             return (compared, true)
         }
@@ -177,6 +186,8 @@ struct OutputValidator {
     /// The most a page's paper may change, in levels of 255, for its ink to be measured from the
     /// paper. Paper this close to white may come back white; a page with more tint may not.
     private static let maxPaperChange = 10.0
+    /// Darker than any paper the second look takes, with its grain.
+    private static let darkInkLimit = 215
 
     /// The ink test again, for a page that failed it, with ink measured from each page's own paper.
     ///
@@ -191,14 +202,28 @@ struct OutputValidator {
         return outInk <= min(max(inInk, contentFloor) * maxRetainedInk, inInk + maxInkGain)
     }
 
-    /// The part of a page's image that viewers show. Ghostscript drops what lies outside it.
-    private static func visible(_ page: PDFPage, in image: CGImage) -> CGRect {
+    /// The part of a page that viewers show, in pixels of its image when that is `maxDimension` long.
+    private static func visible(_ page: PDFPage, at maxDimension: CGFloat) -> CGRect {
         let toImage = page.transform(for: .mediaBox)
         let whole = page.bounds(for: .mediaBox).applying(toImage)
         let shown = page.bounds(for: .cropBox).applying(toImage)
-        let scale = CGFloat(image.height) / whole.height
+        let scale = maxDimension / max(whole.width, whole.height, 1)
         return CGRect(x: (shown.minX - whole.minX) * scale, y: (whole.maxY - shown.maxY) * scale,
                       width: shown.width * scale, height: shown.height * scale)
+    }
+
+    /// The pixels whose middle is inside `area`, or the whole image where there are none. Ghostscript
+    /// drops what lies outside the crop box, which would count as lost.
+    private static func crop(_ image: CGImage, to area: CGRect) -> CGImage {
+        let whole = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let inside = area.insetBy(dx: 0.5, dy: 0.5).integral.intersection(whole)
+        guard inside != whole, !inside.isEmpty, let part = image.cropping(to: inside),
+              // A cropped image shares its parent's bytes, so it is drawn into bytes of its own.
+              let context = CGContext(data: nil, width: part.width, height: part.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return image }
+        context.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
+        return context.makeImage() ?? image
     }
 
     /// Fraction of sampled pixels that carry ink (are not near-white).
@@ -208,7 +233,7 @@ struct OutputValidator {
     /// a row), and those padding bytes are zero — walking the buffer flat reads them as black and
     /// counts them as ink. That inflated every ratio by roughly the padding fraction (~1%), which
     /// is the same order as a blank page's true ink, blinding the blank-page check completely.
-    private static func inkRatio(_ image: CGImage) -> Double {
+    private static func inkRatio(_ image: CGImage, below limit: Int = 245) -> Double {
         guard let data = image.dataProvider?.data,
               let ptr = CFDataGetBytePtr(data) else { return 0 }
         let length = CFDataGetLength(data)
@@ -229,7 +254,7 @@ struct OutputValidator {
             while x < width {
                 let o = rowStart + x * bytesPerPixel
                 guard o + 2 < length else { break }
-                if Int(ptr[o]) < 245 || Int(ptr[o + 1]) < 245 || Int(ptr[o + 2]) < 245 { nonWhite += 1 }
+                if Int(ptr[o]) < limit || Int(ptr[o + 1]) < limit || Int(ptr[o + 2]) < limit { nonWhite += 1 }
                 total += 1
                 x += step
             }
@@ -244,8 +269,9 @@ struct OutputValidator {
 private struct Squares {
     /// In pixels of the 800 a page is rendered at: 1.5 mm on A4, about one JPEG block of the result.
     private static let side = 4
-    /// How far a square looks for paper, in squares: an inch on A4.
-    private static let paperReach = 17
+    /// How far a square looks for paper, in squares: 3.5 inches on A4, so that a mark up to seven
+    /// inches across is found. Further, and light that is uneven over the whole page would count.
+    private static let paperReach = 60
     /// The least a mark is darker than its paper, in levels of 255. A strong JPEG moves pale areas
     /// by six.
     private static let markDepth = 12.0
@@ -297,11 +323,11 @@ private struct Squares {
         return Double(levels.filter { $0 < limit }.count) / Double(max(1, levels.count))
     }
 
-    /// Whether something drawn within `area`, in pixels of the image, is gone from `output`.
+    /// Whether something drawn is gone from `output`.
     ///
     /// It is gone when connected squares, darker than the paper on both sides of them, have come
     /// back about as bright as their paper. A shadow at the edge has paper on one side only.
-    func haveLostAMark(in output: Squares, within area: CGRect) -> Bool {
+    func haveLostAMark(in output: Squares) -> Bool {
         guard columns == output.columns, rows == output.rows, levels.count == output.levels.count else { return false }
         // Nearly every page ends here: a mark cannot go without its squares getting brighter.
         let leastRise = Self.markDepth * (1 - OutputValidator.minRetainedInk)
@@ -315,28 +341,29 @@ private struct Squares {
         func left(_ square: Int) -> Double {
             max(after.depths[square], before.depths[square] - (output.levels[square] - levels[square]))
         }
-        let shown = area.applying(CGAffineTransform(scaleX: 1 / CGFloat(Self.side), y: 1 / CGFloat(Self.side)))
         var gone = before.depths.indices.map { square in
             before.depths[square] > limit
                 && left(square) < before.depths[square] * OutputValidator.minRetainedInk
-                && shown.contains(CGRect(x: square % columns, y: square / columns, width: 1, height: 1))
         }
         for start in gone.indices where gone[start] {
-            var pending = [start], size = 0, around = Set<Int>()
+            var pending = [start], patch = Set([start]), around = Set<Int>()
             gone[start] = false
             while let square = pending.popLast() {
-                size += 1
                 for next in neighbours(of: square) {
                     around.insert(next)
                     guard gone[next] else { continue }
                     gone[next] = false
+                    patch.insert(next)
                     pending.append(next)
                 }
             }
-            // The squares around count too, as a mark may have moved or blurred into them.
-            guard size >= Self.smallestMark else { continue }
-            let had = around.reduce(0) { $0 + before.depths[$1] }
-            if around.reduce(0, { $0 + left($1) }) < had * OutputValidator.minRetainedInk { return true }
+            guard patch.count >= Self.smallestMark else { continue }
+            let had = patch.reduce(0) { $0 + before.depths[$1] }
+            // The mark may have moved or blurred into the squares around it, so what they gained
+            // counts. What they had is other ink, such as the line a signature stands on.
+            let gained = around.subtracting(patch).reduce(0) { $0 + max(0, after.depths[$1] - before.depths[$1]) }
+            let kept = patch.reduce(gained) { $0 + max(0, left($1)) }
+            if kept < had * OutputValidator.minRetainedInk { return true }
         }
         return false
     }
@@ -352,9 +379,11 @@ private struct Squares {
     /// How far each square is below the paper on both sides of it, along its row or its column. Plain
     /// paper reads about 0; `grain` says how much it varies.
     private func depths() -> (depths: [Double], grain: Double) {
+        let lightest = levels.max() ?? 0
         func paper(from column: Int, _ row: Int, _ dx: Int, _ dy: Int) -> Double {
             var brightest = 0.0
             for step in 1...Self.paperReach {
+                guard brightest < lightest else { break }
                 let x = column + dx * step, y = row + dy * step
                 guard x >= 0, y >= 0, x < columns, y < rows else { break }
                 brightest = max(brightest, levels[y * columns + x])
